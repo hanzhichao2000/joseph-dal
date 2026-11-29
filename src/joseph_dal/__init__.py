@@ -18,6 +18,7 @@ from joseph_dal.protocols import (
     Transport,
     Window,
 )
+from joseph_dal.publish import publish_revision
 from joseph_dal.verify import AdmittedRevision, admit_revision, verify_revision
 
 __all__ = [
@@ -39,5 +40,6 @@ __all__ = [
     "admit_revision",
     "discover_providers",
     "locate",
+    "publish_revision",
     "verify_revision",
 ]
