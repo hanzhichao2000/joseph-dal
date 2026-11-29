@@ -23,6 +23,7 @@ jobs:
         run: python3 tools/check_keywords.py keywords/public-boundary.txt .
       - run: python3 -m venv .venv
       - run: .venv/bin/pip install -q -e ".[dev]" -e providers/cnequity
+      - run: .venv/bin/pre-commit run --all-files
       - run: .venv/bin/ruff check src tests providers
       - run: .venv/bin/ruff format --check src tests providers
       - run: .venv/bin/mypy
