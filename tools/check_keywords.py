@@ -48,7 +48,7 @@ def read_text(path: Path) -> str:
     return data.decode("utf-8", errors="ignore")
 
 
-def check(keywords: Path, root: Path) -> int:
+def check(keywords: Path, root: Path, private_keywords: Path | None = None) -> int:
     try:
         terms = load_terms(keywords)
     except (OSError, UnicodeError, ValueError):
@@ -58,6 +58,16 @@ def check(keywords: Path, root: Path) -> int:
     try:
         root = root.resolve()
         keywords = keywords.resolve()
+        if private_keywords is not None:
+            private_keywords = private_keywords.resolve()
+            if private_keywords.is_relative_to(root):
+                raise ValueError("private list inside repository")
+            terms += load_terms(private_keywords)
+    except (OSError, UnicodeError, ValueError):
+        print("private keyword list invalid, unreadable, empty, or inside repository", file=sys.stderr)
+        return 2
+
+    try:
         names = tracked_paths(root)
         path_matches = text_matches = 0
         for name in names:
@@ -85,8 +95,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("keywords", type=Path)
     parser.add_argument("root", nargs="?", type=Path, default=Path.cwd())
+    parser.add_argument("--private-keywords", type=Path)
     args = parser.parse_args()
-    return check(args.keywords, args.root)
+    return check(args.keywords, args.root, args.private_keywords)
 
 
 if __name__ == "__main__":

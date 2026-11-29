@@ -11,6 +11,7 @@ Run from the repository root with Python 3.11 or newer. The development checks m
 
 ```sh
 check_dir=$(mktemp -d)
+python3 -m unittest discover -s tools -p test_check_keywords.py -v
 python3 tools/check_keywords.py keywords/public-boundary.txt .
 python3 -m venv "$check_dir/dev"
 "$check_dir/dev/bin/python" -m pip install -e '.[dev]' -e providers/cnequity
@@ -22,7 +23,13 @@ python3 -m venv "$check_dir/dev"
 
 The public keyword check runs offline with the checker and publishable wordlist
 maintained in this repository during rollout. When the public docs source lands,
-record its exact revision before syncing the two files.
+record its exact revision before syncing the two files. The public list only catches
+listed literals, not arbitrary bare vendor names or every internal hostname. For a
+supplementary offline check, supply a UTF-8 exact-marker list outside the repository:
+`python3 tools/check_keywords.py keywords/public-boundary.txt . --private-keywords /path/to/private-list`.
+Use one literal per line; blank and comment lines are ignored. A supplied list must
+be readable and nonempty. Do not commit it or provision it as a CI secret; the hosted
+check uses only the public list. Review for uncovered private material separately.
 
 Run the checker from a clean checkout to reproduce CI. It reads paths from the
 Git index and content from the working tree. A run with local changes cannot

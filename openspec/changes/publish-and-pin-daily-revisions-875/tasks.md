@@ -28,9 +28,9 @@ All tasks are DAL host or cnequity provider only. Existing revision model, verif
 ## 4. DAL integration and real checkpoint
 
 - [x] 4.1 Exercise fixed-input live versus offline strict-local DAL row and coverage parity, zero host live constructions, plus missing-cell and corrupt-file rejection; verify end-to-end tests and manifests.
-- [ ] 4.2 With separately authorized real source access, publish the first real cnequity dataset for a named bounded demand, verify whole revision, and replay it offline with TSL stopped and network access disconnected; record sanitized source version, identity, verified coverage and command results. If unavailable, retain this task unchecked and report the blocker; fixtures do not substitute.
+- [ ] 4.2 With separately authorized real source access, publish the first real cnequity dataset for a named bounded demand, verify whole revision, and replay it offline with the live service stopped and network access disconnected; record sanitized source version, identity, verified coverage and command results. If unavailable, retain this task unchecked and report the blocker; fixtures do not substitute.
 - [x] 4.3 Run repository local checks and fresh wheel installation checks from AGENTS.md, plus the public keyword check; record commands and results and inspect resulting worktree status.
 
 ## Workflow follow-up
 
-- Consumer-side core, TSL and pilot changes are out of scope. Zero-copy and external holds need a separate authorized change.
+- Consumer-side and live service changes are out of scope. Zero-copy and external holds need a separate authorized change.

@@ -40,7 +40,7 @@ Local-first SHALL verify and admit reusable revisions, compute exact gaps, fetch
 Every run SHALL produce a manifest recording policy, full admitted identities, reused versus newly published revisions, exact gap report and host live counters. Strict-local success SHALL record a verifiable assertion of zero host live constructions; missing or unreliable host counters SHALL fail closed. Activity inside trusted callbacks is not asserted.
 
 #### Scenario: Strict local replay offline
-- **WHEN** all demand is covered, TSL is stopped and network access is disconnected
+- **WHEN** all demand is covered, the live service is stopped and network access is disconnected
 - **THEN** replay SHALL succeed from admitted files and its manifest SHALL assert zero host live constructions.
 
 #### Scenario: Unprovable live count

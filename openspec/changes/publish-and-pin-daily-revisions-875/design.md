@@ -8,7 +8,7 @@
 
 **Goals:** Extend the DAL host and existing provider using their existing ownership boundaries; make data and execution evidence independently checkable and portable.
 
-**Non-Goals:** Core consumer integration, TSL changes, pilot changes, orders/fills parity, external zero-copy and holds, a new lake or catalog, and changes to joseph-api. If the pinned API cannot represent the required contract, stop and report the dependency rather than silently changing another repository.
+**Non-Goals:** Consumer integration, live service changes, orders/fills parity, external zero-copy and holds, a new lake or catalog, and changes to joseph-api. If the pinned API cannot represent the required contract, stop and report the dependency rather than silently changing another repository.
 
 ## Decisions
 
@@ -34,7 +34,7 @@ Create a unique private staging directory under the same publication filesystem.
 
 ### Real checkpoint and scope
 
-Use an operator-provided real cnequity source, a named supported dataset and bounded demand for one first publish. Record sanitized source version, full revision identity, actual verified coverage, and commands/results; run pinned replay of the published bytes with TSL stopped and network access disconnected. Fake provider tests establish deterministic failure paths but do not replace real evidence. No remote operation is authorized by this proposal itself; inability or lack of authorization leaves the checkpoint blocked. Consumer wiring, batch CLI, service changes and business-result parity are excluded. External zero-copy and hold require a separately authorized future design and retention/host qualification.
+Use an operator-provided real cnequity source, a named supported dataset and bounded demand for one first publish. Record sanitized source version, full revision identity, actual verified coverage, and commands/results; run pinned replay of the published bytes with the live service stopped and network access disconnected. Fake provider tests establish deterministic failure paths but do not replace real evidence. No remote operation is authorized by this proposal itself; inability or lack of authorization leaves the checkpoint blocked. Consumer wiring, batch CLI, service changes and business-result parity are excluded. External zero-copy and hold require a separately authorized future design and retention/host qualification.
 
 ## Risks / Trade-offs
 

@@ -2,3 +2,6 @@
 /home/
 /Users/
 \Users\
+vendor://
+.internal
+.local
