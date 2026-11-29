@@ -57,9 +57,9 @@ def test_window_before_coverage_start_is_refused_before_any_lake_call(
 def test_window_from_coverage_start_is_accepted(cne: LakeConfigurer, tmp_path: Path) -> None:
     provider = CnequityProvider(cne_bin=cne(default_lake()))
     window = Window(start=COVERAGE_START, end=date(2023, 12, 29))
-    record = provider.export("option_bars", window, tmp_path)
+    record = provider.export("option_bars", window, tmp_path / "revision")
     assert record.window is not None and record.window.start == COVERAGE_START
-    verify_revision(tmp_path, record)
+    verify_revision(tmp_path / "revision", record)
 
 
 @pytest.mark.parametrize("dataset", ["option_bars", "option_greeks"])
@@ -70,14 +70,14 @@ def test_prefix_is_declared_unverified_in_revision_receipt(
     lake["calendar"]["first"] = "2023-11-26"
     provider = CnequityProvider(cne_bin=cne(lake))
     record = provider.export(
-        dataset, Window(start=date(2023, 11, 1), end=date(2026, 11, 26)), tmp_path
+        dataset, Window(start=date(2023, 11, 1), end=date(2026, 11, 26)), tmp_path / "revision"
     )
     declaration = next(f for f in record.files if f.path.endswith(".coverage.json"))
-    assert json.loads((tmp_path / declaration.path).read_text()) == {
+    assert json.loads((tmp_path / "revision" / declaration.path).read_text()) == {
         "calendar_unverified": {"start": "2023-11-01", "end": "2023-11-25"}
     }
-    assert record.to_json() == (tmp_path / f"{dataset}.revision.json").read_text()
-    verify_revision(tmp_path, record)
+    assert record.to_json() == (tmp_path / "revision" / f"{dataset}.revision.json").read_text()
+    verify_revision(tmp_path / "revision", record)
 
 
 def test_calendar_gap_after_unverified_prefix_is_refused(
@@ -151,7 +151,9 @@ def test_after_close_update_makes_the_day_present(cne: LakeConfigurer, tmp_path:
     lake["datasets"]["option_bars"]["dates"].append("2026-11-27")
     provider = CnequityProvider(cne_bin=cne(lake))
     record = provider.export(
-        "option_bars", Window(start=date(2026, 11, 1), end=date(2026, 11, 27)), tmp_path
+        "option_bars",
+        Window(start=date(2026, 11, 1), end=date(2026, 11, 27)),
+        tmp_path / "revision",
     )
     assert record.window is not None and record.window.end == date(2026, 11, 27)
 
@@ -159,7 +161,7 @@ def test_after_close_update_makes_the_day_present(cne: LakeConfigurer, tmp_path:
 def test_window_ending_on_a_weekend_passes(cne: LakeConfigurer, tmp_path: Path) -> None:
     provider = CnequityProvider(cne_bin=cne(default_lake()))
     record = provider.export(
-        "option_bars", Window(start=date(2024, 3, 1), end=date(2024, 3, 31)), tmp_path
+        "option_bars", Window(start=date(2024, 3, 1), end=date(2024, 3, 31)), tmp_path / "revision"
     )
     assert record.window is not None and record.window.end == date(2024, 3, 31)
 
@@ -178,10 +180,10 @@ def test_snapshot_export_passes_no_window_to_the_lake(
     cne: LakeConfigurer, lake_calls: list[list[str]], tmp_path: Path
 ) -> None:
     provider = CnequityProvider(cne_bin=cne(default_lake()))
-    record = provider.export("option_contracts", None, tmp_path)
+    record = provider.export("option_contracts", None, tmp_path / "revision")
     assert record.window is None
     assert all("--start" not in call and "--end" not in call for call in lake_calls)
-    verify_revision(tmp_path, record)
+    verify_revision(tmp_path / "revision", record)
 
 
 def test_two_windows_share_the_lake_id_but_not_the_pin(cne: LakeConfigurer, tmp_path: Path) -> None:

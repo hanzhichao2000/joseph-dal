@@ -60,7 +60,10 @@ class DataProvider(Protocol):
 
 @runtime_checkable
 class Preflight(Protocol):
-    """Admission contract; its implementation is adopted from the core host when it lands."""
+    """Admission contract for an already constructed provider.
+
+    Discovery and pinned-revision preflight have separate policy and trust boundaries.
+    """
 
     def admit(self, provider: DataProvider, read_policy: ReadPolicy) -> None: ...
 
