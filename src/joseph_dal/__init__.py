@@ -18,10 +18,11 @@ from joseph_dal.protocols import (
     Transport,
     Window,
 )
-from joseph_dal.verify import verify_revision
+from joseph_dal.verify import AdmittedRevision, admit_revision, verify_revision
 
 __all__ = [
     "PROVIDER_ENTRY_POINT_GROUP",
+    "AdmittedRevision",
     "CapabilityDeclaration",
     "DalHostError",
     "DataProvider",
@@ -35,6 +36,7 @@ __all__ = [
     "Transport",
     "Window",
     "admit",
+    "admit_revision",
     "discover_providers",
     "locate",
     "verify_revision",

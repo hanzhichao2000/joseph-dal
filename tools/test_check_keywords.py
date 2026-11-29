@@ -68,6 +68,47 @@ class PublicKeywordCheckTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("0 path, 1 text matches", result.stderr)
 
+    def test_public_policy_detects_structural_markers_without_false_positive(self) -> None:
+        self.policy = SCANNER.parent.parent / "keywords" / "public-boundary.txt"
+        path = self.root / "example.txt"
+        path.write_text("ordinary public documentation", encoding="utf-8")
+        self.track(path)
+        self.assertEqual(self.run_scan().returncode, 0)
+        for marker in ("vendor" + "://", "host." + "internal", "host." + "local"):
+            with self.subTest(kind=marker.split(":")[0]):
+                path.write_text(marker, encoding="utf-8")
+                result = self.run_scan()
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn(marker, result.stderr)
+
+    def test_private_exact_markers_are_optional_and_never_disclosed(self) -> None:
+        path = self.root / "example.txt"
+        marker = "fictional" + "supplier"
+        path.write_text(marker.upper(), encoding="utf-8")
+        self.track(path)
+        self.assertEqual(self.run_scan().returncode, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            private = Path(directory) / "private.txt"
+            private.write_text(marker, encoding="utf-8")
+            command = [sys.executable, str(SCANNER), str(self.policy), str(self.root),
+                       "--private-keywords", str(private)]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(marker, (result.stdout + result.stderr).lower())
+            private.unlink()
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 2)
+
+    def test_private_marker_list_inside_repository_is_rejected(self) -> None:
+        private = self.root / "private.txt"
+        private.write_text("fictionalmarker", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(SCANNER), str(self.policy), str(self.root),
+             "--private-keywords", str(private)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+
     def test_fails_for_a_missing_or_empty_policy(self) -> None:
         self.policy.unlink()
         for label in ("missing", "empty"):

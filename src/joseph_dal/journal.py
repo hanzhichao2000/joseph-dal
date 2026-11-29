@@ -1,0 +1,228 @@
+"""Durable request evidence, independent of dispatch and coverage admission.
+
+Create ``RequestJournal(path)`` with an existing parent directory. Call
+``asked(run_id, request_id, cells)`` and wait for it to return before dispatch.
+After the response, call ``outcome`` with only completely verified cells; the
+journal records received, partial or empty plus the exact remaining cells.
+Cells are structural objects with capability_id, day (date or None), and symbol
+(str or None), including joseph_dal.coverage.CoverageCell. ``events()`` returns
+JSON-safe records in append order. An unresolved asked event is evidence only:
+opening the journal never sends requests, and callers must recompute gaps from
+admitted revision coverage, not from journal entries.
+
+Each append locks the journal across processes, fsyncs the file and its parent
+directory before returning. A truncated or invalid journal fails closed; repair
+and interpretation of ambiguous writes are operator responsibilities. This
+requires a filesystem with working advisory locks and fsync semantics.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+from typing import IO, Any, Protocol
+
+
+class Cell(Protocol):
+    capability_id: str
+    day: date | None
+    symbol: str | None
+
+
+def _cells(cells: Iterable[Cell]) -> list[dict[str, str | None]]:
+    result = []
+    for cell in cells:
+        if not isinstance(cell.capability_id, str) or not cell.capability_id:
+            raise ValueError("invalid capability id")
+        if cell.day is not None and type(cell.day) is not date:
+            raise ValueError("invalid day")
+        if cell.symbol is not None and not isinstance(cell.symbol, str):
+            raise ValueError("invalid symbol")
+        item = {
+            "capability_id": cell.capability_id,
+            "day": cell.day.isoformat() if cell.day else None,
+            "symbol": cell.symbol,
+        }
+        if item in result:
+            raise ValueError("duplicate cell")
+        result.append(item)
+    return result
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate journal field")
+        result[key] = value
+    return result
+
+
+def _read_cells(value: Any) -> list[dict[str, str | None]]:
+    if not isinstance(value, list):
+        raise ValueError("invalid journal cells")  # noqa: TRY004
+    result: list[dict[str, str | None]] = []
+    for cell in value:
+        if not isinstance(cell, dict) or set(cell) != {"capability_id", "day", "symbol"}:
+            raise ValueError("invalid journal cell")
+        capability, day, symbol = cell["capability_id"], cell["day"], cell["symbol"]
+        if not isinstance(capability, str) or not capability:
+            raise ValueError("invalid journal cell")
+        if day is not None:
+            if not isinstance(day, str):
+                raise ValueError("invalid journal cell")
+            try:
+                parsed_day = date.fromisoformat(day)
+            except ValueError as exc:
+                raise ValueError("invalid journal cell") from exc
+            if parsed_day.isoformat() != day:
+                raise ValueError("invalid journal cell")
+        if symbol is not None and not isinstance(symbol, str):
+            raise ValueError("invalid journal cell")
+        if cell in result:
+            raise ValueError("duplicate journal cell")
+        result.append(cell)
+    return result
+
+
+class RequestJournal:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+
+    @contextmanager
+    def _locked(self) -> Iterator[IO[bytes]]:
+        with self.path.open("a+b") as file:
+            fcntl.flock(file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield file
+            finally:
+                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _read(file: IO[bytes]) -> list[dict[str, Any]]:
+        file.seek(0)
+        data = file.read()
+        if data and not data.endswith(b"\n"):
+            raise ValueError("incomplete journal record")
+        try:
+            records = [
+                json.loads(line, object_pairs_hook=_unique_object)
+                for line in data.split(b"\n")[:-1]
+            ]
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("invalid journal record") from exc
+        requests: dict[tuple[str, str], list[dict[str, str | None]] | None] = {}
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError("invalid journal record")  # noqa: TRY004
+            kind, run_id, request_id = (
+                record.get("type"),
+                record.get("run_id"),
+                record.get("request_id"),
+            )
+            if (
+                not isinstance(kind, str)
+                or kind not in {"asked", "received", "partial", "empty"}
+                or not isinstance(run_id, str)
+                or not run_id
+                or not isinstance(request_id, str)
+                or not request_id
+            ):
+                raise ValueError("invalid journal record")
+            key = (run_id, request_id)
+            if kind == "asked":
+                if set(record) != {"type", "run_id", "request_id", "cells"} or key in requests:
+                    raise ValueError("invalid journal request")
+                cells = _read_cells(record["cells"])
+                if not cells:
+                    raise ValueError("invalid journal request")
+                requests[key] = cells
+            else:
+                if set(record) != {
+                    "type",
+                    "run_id",
+                    "request_id",
+                    "observed_cells",
+                    "missing_cells",
+                }:
+                    raise ValueError("invalid journal outcome")
+                asked = requests.get(key)
+                if asked is None:
+                    raise ValueError("uncorrelated journal outcome")
+                observed = _read_cells(record["observed_cells"])
+                missing = _read_cells(record["missing_cells"])
+                if any(cell not in asked for cell in observed) or missing != [
+                    cell for cell in asked if cell not in observed
+                ]:
+                    raise ValueError("inconsistent journal outcome")
+                expected = "empty" if not observed else "partial" if missing else "received"
+                if kind != expected:
+                    raise ValueError("inconsistent journal outcome")
+                requests[key] = None
+        return records
+
+    def events(self) -> list[dict[str, Any]]:
+        with self._locked() as file:
+            return self._read(file)
+
+    def _append(self, file: IO[bytes], event: dict[str, Any]) -> None:
+        file.write((json.dumps(event, separators=(",", ":")) + "\n").encode())
+        file.flush()
+        os.fsync(file.fileno())
+        directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def asked(self, run_id: str, request_id: str, cells: Iterable[Cell]) -> None:
+        if (
+            not isinstance(run_id, str)
+            or not run_id
+            or not isinstance(request_id, str)
+            or not request_id
+        ):
+            raise ValueError("run and request ids must be nonempty strings")
+        items = _cells(cells)
+        if not items:
+            raise ValueError("request must contain cells")
+        with self._locked() as file:
+            records = self._read(file)
+            if any(
+                r.get("run_id") == run_id and r.get("request_id") == request_id for r in records
+            ):
+                raise ValueError("request already recorded")
+            self._append(
+                file, {"type": "asked", "run_id": run_id, "request_id": request_id, "cells": items}
+            )
+
+    def outcome(self, run_id: str, request_id: str, verified_cells: Iterable[Cell]) -> None:
+        observed = _cells(verified_cells)
+        with self._locked() as file:
+            records = [
+                r
+                for r in self._read(file)
+                if r.get("run_id") == run_id and r.get("request_id") == request_id
+            ]
+            if len(records) != 1 or records[0].get("type") != "asked":
+                raise ValueError("request missing or already resolved")
+            asked = records[0]["cells"]
+            if any(cell not in asked for cell in observed):
+                raise ValueError("observed cell was not requested")
+            missing = [cell for cell in asked if cell not in observed]
+            kind = "empty" if not observed else "partial" if missing else "received"
+            self._append(
+                file,
+                {
+                    "type": kind,
+                    "run_id": run_id,
+                    "request_id": request_id,
+                    "observed_cells": observed,
+                    "missing_cells": missing,
+                },
+            )

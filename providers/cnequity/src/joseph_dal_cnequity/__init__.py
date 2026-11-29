@@ -9,21 +9,26 @@ A receipt's window records the request, not a completeness guarantee.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import pyarrow.parquet as pq
 from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
 
+from joseph_dal import verify_revision
 from joseph_dal.protocols import CapabilityDeclaration, ReplayPolicy, Transport, Window
+from joseph_dal.verify import admit_receipt_file
 
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
 _CALENDAR = "trading_calendar"
@@ -126,19 +131,54 @@ class CnequityProvider:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
         return cast(dict[str, Any], json.loads(proc.stdout[proc.stdout.index("{") :]))
 
-    def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
+    def export(
+        self,
+        capability: str,
+        window: Window | None,
+        out_dir: Path,
+        *,
+        exact_calendar: bool = False,
+        allow_partial: bool = False,
+    ) -> RevisionRecord:
+        if (exact_calendar and capability != _CALENDAR) or (allow_partial and not exact_calendar):
+            raise ValueError("exact calendar options require trading_calendar")
         spec = _DATASETS.get(capability)
         if spec is None:
             raise ValueError(f"unknown cnequity dataset {capability!r}")
         self._check_window(capability, spec, window)
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = Path(out_dir)
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=f".{out_dir.name}.staging-", dir=out_dir.parent
+        ) as tmp:
+            staging = Path(tmp) / "revision"
+            staging.mkdir()
+            record = self._export_staged(
+                capability, window, staging, spec, exact_calendar, allow_partial
+            )
+            verify_revision(staging, record)
+            try:
+                _publish_no_replace(staging, out_dir)
+            except FileExistsError:
+                admit_receipt_file(out_dir, f"{capability}.revision.json", record)
+            return record
+
+    def _export_staged(
+        self,
+        capability: str,
+        window: Window | None,
+        out_dir: Path,
+        spec: DatasetSpec,
+        exact_calendar: bool,
+        allow_partial: bool,
+    ) -> RevisionRecord:
         report = self._export_raw(out_dir, window, [capability])
         exported = next(e for e in report["exported"] if e["dataset"] == capability)
         dataset_dir = out_dir / capability
         files = tuple(
             RevisionFile(
                 path=p.relative_to(out_dir).as_posix(),
-                digest=hashlib.sha256(p.read_bytes()).hexdigest(),
+                digest=_hash_file(p),
                 size=p.stat().st_size,
             )
             for p in sorted(dataset_dir.rglob("*"))
@@ -147,7 +187,9 @@ class CnequityProvider:
         if not files:
             raise RuntimeError(f"cne storage export wrote no files for {capability!r}")
         unverified = None
-        if window is not None and spec.coverage_start is not None:
+        if exact_calendar and window is not None:
+            _check_exact_calendar(window, files, out_dir, allow_partial)
+        elif window is not None and spec.coverage_start is not None:
             unverified = self._check_coverage(capability, window, files, out_dir)
         if unverified is not None:
             declaration = out_dir / f"{capability}.coverage.json"
@@ -166,7 +208,7 @@ class CnequityProvider:
             files += (
                 RevisionFile(
                     path=declaration.relative_to(out_dir).as_posix(),
-                    digest=hashlib.sha256(declaration.read_bytes()).hexdigest(),
+                    digest=_hash_file(declaration),
                     size=declaration.stat().st_size,
                 ),
             )
@@ -239,6 +281,52 @@ class CnequityProvider:
 
     def locate(self, record: RevisionRecord, root: Path) -> Path:
         return root / record.files[0].path
+
+
+def _check_exact_calendar(
+    window: Window, files: tuple[RevisionFile, ...], root: Path, allow_partial: bool
+) -> None:
+    days: dict[date, bool] = {}
+    for entry in files:
+        if not entry.path.endswith(".parquet"):
+            raise CoverageError("calendar export contains a non-Parquet file")
+        table = pq.read_table(root / entry.path, columns=[_DATE_COLUMN, "is_trading"])
+        for day, flag in zip(table.column(0).to_pylist(), table.column(1).to_pylist(), strict=True):
+            if not isinstance(day, date) or isinstance(day, datetime) or not isinstance(flag, bool):
+                raise CoverageError("invalid calendar row")
+            if not window.start <= day <= window.end:
+                raise CoverageError("calendar row outside requested window")
+            if day in days and days[day] != flag:
+                raise CoverageError("conflicting calendar rows")
+            days[day] = flag
+    if not days or (not allow_partial and set(days) != _dates_between(window.start, window.end)):
+        raise CoverageError("calendar export does not cover requested window")
+
+
+def _hash_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _publish_no_replace(staging: Path, destination: Path) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        renameat2 = libc.renameat2
+    except AttributeError as exc:
+        raise OSError(errno.ENOSYS, "atomic no-replace rename is unavailable") from exc
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    if renameat2(-100, os.fsencode(staging), -100, os.fsencode(destination), 1) != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise FileExistsError(error, os.strerror(error), str(destination))
+        raise OSError(error, os.strerror(error), str(destination))
 
 
 def _dates_between(start: date, end: date) -> set[date]:

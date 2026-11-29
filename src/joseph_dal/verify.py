@@ -1,43 +1,208 @@
-"""Whole-revision verification: every listed file exists, has the recorded size and digest; a
-missing file fails by name and nothing is read partially."""
+"""Revision verification and receipt-pinned reads."""
 
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
+import json
+import os
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
+from typing import Any
 
-from joseph_api import RevisionRecord
+from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal.exceptions import RevisionVerificationError
 
 
-def _digest(path: Path) -> str:
-    """hashlib.file_digest: C-implemented, constant memory, no Python chunk loop (3.11+)."""
-    with path.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
+def _safe_path(path: str) -> bool:
+    return (
+        bool(path)
+        and not path.startswith("~")
+        and "\\" not in path
+        and "\x00" not in path
+        and not PurePosixPath(path).is_absolute()
+        and all(part not in ("", ".", "..") for part in path.split("/"))
+    )
 
 
-def verify_revision(root: Path, record: RevisionRecord) -> None:
-    for entry in record.files:
-        path = root / entry.path
-        if not path.is_file():
-            raise RevisionVerificationError(
-                f"revision {record.revision_id!r}: missing file {entry.path!r}", missing=entry.path
-            )
-    for entry in record.files:
-        path = root / entry.path
-        size = path.stat().st_size
-        if size != entry.size:
-            raise RevisionVerificationError(
-                f"revision {record.revision_id!r}: {entry.path!r} size {size} != {entry.size}"
-            )
-        digest = _digest(path)
-        if digest != entry.digest:
-            raise RevisionVerificationError(
-                f"revision {record.revision_id!r}: {entry.path!r} digest mismatch"
-            )
+def _validate_record(record: RevisionRecord) -> None:
+    paths = [entry.path for entry in record.files]
+    if not paths or any(not _safe_path(path) for path in paths) or len(paths) != len(set(paths)):
+        raise RevisionVerificationError("unsafe or duplicate revision file path")
     expected = RevisionRecord.compute_content_digest(
         record.capability_id, record.schema_version, record.source, record.files
     )
     if expected != record.content_digest:
         raise RevisionVerificationError(f"revision {record.revision_id!r}: content digest mismatch")
+
+
+@contextmanager
+def _root_fd(root: Path) -> Iterator[int]:
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise RevisionVerificationError(f"cannot open revision root: {exc}") from exc
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _identity(fd: int) -> tuple[int, int]:
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+def _read(
+    root_fd: int, entry: RevisionFile, *, collect: bool = False
+) -> tuple[bytes, tuple[int, int]]:
+    fd = -1
+    try:
+        fd = os.dup(root_fd)
+        parts = entry.path.split("/")
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(file_fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise RevisionVerificationError(f"invalid file {entry.path!r}")
+            digest = hashlib.sha256()
+            chunks: list[bytes] = []
+            size = 0
+            while chunk := fh.read(min(1024 * 1024, max(1, entry.size - size + 1))):
+                size += len(chunk)
+                if size > entry.size:
+                    raise RevisionVerificationError(
+                        f"revision file {entry.path!r} size or digest mismatch"
+                    )
+                digest.update(chunk)
+                if collect:
+                    chunks.append(chunk)
+            after = os.fstat(fh.fileno())
+        if (
+            info.st_mtime_ns != after.st_mtime_ns
+            or info.st_ctime_ns != after.st_ctime_ns
+            or size != entry.size
+            or digest.hexdigest() != entry.digest
+        ):
+            raise RevisionVerificationError(f"revision file {entry.path!r} size or digest mismatch")
+        return b"".join(chunks), (info.st_dev, info.st_ino)
+    except OSError as exc:
+        raise RevisionVerificationError(
+            f"cannot open revision file {entry.path!r}: {exc}",
+            missing=entry.path if isinstance(exc, FileNotFoundError) else None,
+        ) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def verify_revision(root: Path, record: RevisionRecord) -> None:
+    _validate_record(record)
+    with _root_fd(root) as fd:
+        for entry in record.files:
+            _read(fd, entry)
+
+
+def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def admit_revision(root: Path, receipt: str, pin: RevisionRecord) -> AdmittedRevision:
+    with _root_fd(root) as fd:
+        return _admit_revision(root, fd, receipt, pin)
+
+
+def _admit_revision(
+    root: Path, root_fd: int, receipt: str, pin: RevisionRecord
+) -> AdmittedRevision:
+    try:
+        raw = json.loads(receipt, object_pairs_hook=_object)
+        for entry in raw["files"]:
+            if not isinstance(entry["path"], str) or not _safe_path(entry["path"]):
+                raise ValueError("unsafe revision path")
+        record = RevisionRecord.model_validate_json(receipt, strict=True)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RevisionVerificationError(f"invalid revision receipt: {exc}") from exc
+    for field in ("capability_id", "schema_version", "source", "revision_id", "content_digest"):
+        if getattr(record, field) != getattr(pin, field):
+            raise RevisionVerificationError(f"revision pin mismatch: {field}")
+    _validate_record(record)
+    identities = {entry.path: _read(root_fd, entry)[1] for entry in record.files}
+    return AdmittedRevision(root, record, identities, _identity(root_fd))
+
+
+def admit_receipt_file(root: Path, name: str, pin: RevisionRecord) -> AdmittedRevision:
+    if not _safe_path(name):
+        raise RevisionVerificationError("unsafe revision receipt path")
+    fd = -1
+    root_fd = -1
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.dup(root_fd)
+        parts = name.split("/")
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        receipt_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(receipt_fd, "rb") as fh:
+            before = os.fstat(fh.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise RevisionVerificationError("invalid receipt file")
+            receipt = fh.read()
+            after = os.fstat(fh.fileno())
+            if (before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+                after.st_size,
+            ):
+                raise RevisionVerificationError("receipt changed during read")
+        reader = _admit_revision(root, root_fd, receipt.decode("utf-8"), pin)
+        if reader.record != pin:
+            raise RevisionVerificationError("revision receipt differs from expected record")
+        return reader
+    except (OSError, UnicodeError) as exc:
+        raise RevisionVerificationError(f"cannot open revision receipt {name!r}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if root_fd >= 0:
+            os.close(root_fd)
+
+
+class AdmittedRevision:
+    def __init__(
+        self,
+        root: Path,
+        record: RevisionRecord,
+        identities: dict[str, tuple[int, int]],
+        root_identity: tuple[int, int],
+    ) -> None:
+        self._root = root
+        self._root_identity = root_identity
+        self.record = record
+        self._files = {entry.path: entry for entry in record.files}
+        self._identities = identities
+
+    def read_bytes(self, path: str) -> bytes:
+        entry = self._files.get(path)
+        if entry is None:
+            raise RevisionVerificationError(f"file {path!r} is not in admitted revision")
+        with _root_fd(self._root) as fd:
+            if _identity(fd) != self._root_identity:
+                raise RevisionVerificationError("revision root replaced")
+            data, identity = _read(fd, entry, collect=True)
+        if identity != self._identities[path]:
+            raise RevisionVerificationError(f"revision file {path!r} replaced")
+        return data
