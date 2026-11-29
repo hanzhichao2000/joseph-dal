@@ -58,6 +58,22 @@ and of the destination during copying and subsequent use; verification is not a 
 or protection against concurrent writers. Do not mutate published revisions in place. Keep separate
 copies for independent owners, and never treat an in-progress copy as published.
 
+## Staging-only publication
+
+`publish_revision(provider, capability, window, destination, receipt_name=...)` calls the
+provider's three-argument `export` in a private adjacent staging directory. The trusted provider
+must stop writing before returning its record; run the appropriate host policy preflight first.
+DAL verifies the request and data, creates the selected safe relative receipt path without replacing
+existing entries, and admits the complete record before an atomic no-replace rename. An existing
+winner is reused only when its complete receipt and files match. Unsupported atomic rename fails
+closed. This entry point is not a wrapper for providers that already publish their own revisions;
+cnequity's direct export and options remain unchanged.
+
+The caller must protect the destination parent against untrusted concurrent modification and keep
+published revisions immutable. Verification is not isolation against writers with filesystem access.
+Atomic visibility does not guarantee power-loss durability; a process crash may leave private staging
+orphans requiring separately controlled cleanup.
+
 ## Pinned calendar preflight
 
 The following checks one exact calendar cell using an existing trusted pin and its receipt. Install
