@@ -9,6 +9,7 @@ from threading import Barrier
 
 import pytest
 from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
+from pydantic import ValidationError
 
 from joseph_dal import RevisionVerificationError, Window, publish_revision
 from joseph_dal.verify import admit_receipt_file
@@ -46,6 +47,60 @@ def test_publishes_receipt_and_pinned_data(tmp_path: Path) -> None:
     moved = tmp_path / "moved"
     shutil.move(destination, moved)
     assert admit_receipt_file(moved, "meta/receipt.json", record).read_bytes("data") == b"hello"
+
+
+class RecordProvider(StagedProvider):
+    """Returns a caller-supplied file list so the entry's record validation can be exercised."""
+
+    def __init__(self, files: tuple[RevisionFile, ...]) -> None:
+        super().__init__()
+        self.files = files
+
+    def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
+        return RevisionRecord(
+            capability_id=capability,
+            schema_version="1",
+            source=self.source,
+            revision_id="r1",
+            window=None,
+            content_digest=RevisionRecord.compute_content_digest(
+                capability, "1", self.source, self.files
+            ),
+            files=self.files,
+        )
+
+
+def _unvalidated_file(path: str) -> RevisionFile:
+    # Bypass the DTO's own path validation to prove the publish entry's defence in depth.
+    return RevisionFile.model_construct(path=path, size=5, digest="0" * 64)
+
+
+@pytest.mark.parametrize("path", ["../x", "/abs", "a/../b", "~/x"])
+def test_revision_file_dto_rejects_unsafe_paths_at_construction(path: str) -> None:
+    with pytest.raises(ValidationError):
+        RevisionFile(path=path, size=5, digest="0" * 64)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        (),
+        (RevisionFile(path="data", size=5, digest="0" * 64),) * 2,
+        (_unvalidated_file("../x"),),
+        (_unvalidated_file("/abs"),),
+    ],
+    ids=["empty", "duplicate", "escape-unvalidated", "absolute-unvalidated"],
+)
+def test_provider_record_with_unsafe_files_fails_without_destination(
+    tmp_path: Path, files: tuple[RevisionFile, ...]
+) -> None:
+    destination = tmp_path / "revision"
+    with pytest.raises(RevisionVerificationError):
+        publish_revision(
+            RecordProvider(files), "daily", None, destination, receipt_name="receipt.json"
+        )
+    assert not destination.exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize(
