@@ -50,6 +50,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "entry_point": ep.name,
                     "provider": declaration.provider,
                     "auth_source": credentials.auth_source.as_dict(),
+                    "file_permissions": "ok"
+                    if credentials.auth_source.path is not None
+                    else "absent",
                     "fields": [
                         {"name": field, "source": credentials.source(field), "present": True}
                         for field in declaration.fields
@@ -57,13 +60,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             )
     except (ValueError, ProviderDiscoveryError) as exc:
-        print(f"joseph-dal auth status: {exc}", file=sys.stderr)
+        print(str(exc), file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps({"providers": providers}))
     else:
         for provider in providers:
             print(provider["entry_point"])
+            if "file_permissions" in provider:
+                print(f"  file permissions: {provider['file_permissions']}")
             fields = provider.get("fields", [])
             assert isinstance(fields, list)
             for field in fields:

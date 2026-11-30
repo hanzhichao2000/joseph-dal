@@ -52,6 +52,7 @@ def test_declaring_file(
             {
                 "entry_point": "fake",
                 "provider": "example",
+                "file_permissions": "ok",
                 "auth_source": {
                     "kind": "file",
                     "path": str(path),
@@ -69,11 +70,62 @@ def test_declaring_file(
     assert captured.err == ""
     assert main(["auth", "status"]) == 0
     captured = capsys.readouterr()
-    assert len(captured.out.splitlines()) == 3
+    assert len(captured.out.splitlines()) == 4
+    assert "  file permissions: ok\n" in captured.out
     assert "username" in captured.out and "password" in captured.out and "file" in captured.out
     assert "canaryuser" not in captured.out + captured.err
     assert "canarypass" not in captured.out + captured.err
     assert captured.err == ""
+
+
+def test_declaring_without_file(
+    fake_entry_points: Any,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from joseph_dal.cli import main
+
+    class EnvironmentDeclaring:
+        auth = AuthDeclaration("example", ("username", "password"), allow_environment=True)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("JOSEPH_EXAMPLE_USERNAME", "canaryuser")
+    monkeypatch.setenv("JOSEPH_EXAMPLE_PASSWORD", "canarypass")
+    fake_entry_points({"fake": EnvironmentDeclaring})
+    for args in (["auth", "status", "--json"], ["auth", "status"]):
+        assert main(args) == 0
+        captured = capsys.readouterr()
+        if "--json" in args:
+            assert json.loads(captured.out)["providers"][0]["file_permissions"] == "absent"
+        else:
+            assert "  file permissions: absent\n" in captured.out
+        assert "canaryuser" not in captured.out + captured.err
+        assert "canarypass" not in captured.out + captured.err
+        assert captured.err == ""
+
+
+def test_discovery_failure_no_partial_output(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from joseph_dal import host
+    from joseph_dal.cli import main
+
+    class Entry:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def load(self) -> object:
+            if self.name == "second":
+                raise RuntimeError("load failed")
+            return object()
+
+    monkeypatch.setattr(host, "entry_points", lambda **kwargs: [Entry("first"), Entry("second")])
+    assert main(["auth", "status", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "entry point 'second' failed to load: load failed\n"
 
 
 def test_missing_field_no_partial_output(
@@ -148,8 +200,6 @@ def test_unsafe_file_reports_actual_path_without_values(
     assert main(["auth", "status", "--json"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert str(path) in captured.err
-    assert "Unsafe shared file" in captured.err
-    assert len(captured.err.splitlines()) == 1
+    assert captured.err == f"credential file {path}: Unsafe shared file\n"
     assert "canaryuser" not in captured.err
     assert "canarypass" not in captured.err
