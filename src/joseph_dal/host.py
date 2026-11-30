@@ -51,10 +51,7 @@ def discover_providers(
         raise ValueError(f"unknown gap policy: {on_gap!r}")
     providers: dict[str, DataProvider] = {}
     declarations: dict[str, AuthDeclaration] = {}
-    try:
-        eps = list(entry_points(group=group))
-    except TypeError as exc:  # pragma: no cover - platform metadata differences
-        raise ProviderDiscoveryError(f"cannot read entry-point group {group!r}: {exc}") from exc
+    eps = _entry_points(group)
     if read_policy == "strict_local":
         registry_entries = transport_registry if transport_registry is not None else {}
         for ep in eps:
@@ -62,10 +59,7 @@ def discover_providers(
             if key is None or registry_entries.get(key) != ("file",):
                 raise LiveTransportRefused(ep.name)
     for ep in eps:
-        try:
-            obj = ep.load()
-        except Exception as exc:
-            raise ProviderDiscoveryError(f"entry point {ep.name!r} failed to load: {exc}") from exc
+        obj = _load_entry_point(ep)
         if isinstance(obj, AuthDeclaring):
             obj = _construct_declaring(
                 ep.name, obj, read_policy, declarations, registry, explicit, controlled
@@ -76,6 +70,20 @@ def discover_providers(
             raise ProviderDiscoveryError(f"entry point {ep.name!r} does not implement DataProvider")
         providers[ep.name] = obj
     return providers
+
+
+def _entry_points(group: str) -> list[EntryPoint]:
+    try:
+        return list(entry_points(group=group))
+    except TypeError as exc:
+        raise ProviderDiscoveryError(f"cannot read entry-point group {group!r}: {exc}") from exc
+
+
+def _load_entry_point(ep: EntryPoint) -> object:
+    try:
+        return ep.load()
+    except Exception as exc:
+        raise ProviderDiscoveryError(f"entry point {ep.name!r} failed to load: {exc}") from exc
 
 
 def _construct_declaring(
