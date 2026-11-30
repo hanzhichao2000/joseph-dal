@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import date
 
 import pytest
+from joseph_api import AuthSource
 
 from joseph_dal.journal import RequestJournal
 
@@ -185,3 +186,116 @@ def test_incomplete_tail_fails_closed(tmp_path):
         RequestJournal(path).events()
     with pytest.raises(ValueError):
         RequestJournal(path).asked("run", "other", [Cell("calendar", None, None)])
+
+
+def test_asked_persists_the_auth_source_record(tmp_path):
+    path = tmp_path / "events"
+    journal = RequestJournal(path)
+    journal.asked(
+        "run",
+        "request",
+        [Cell("prices", None, "ABC")],
+        auth_source={"kind": "file", "path": "/tmp/example.env", "keys_present": ("token",)},
+    )
+    events = journal.events()
+    assert events[-1]["auth_source"] == {
+        "kind": "file",
+        "path": "/tmp/example.env",
+        "keys_present": ["token"],
+    }
+    journal.outcome("run", "request", [Cell("prices", None, "ABC")])
+    resolved = RequestJournal(path).events()
+    assert resolved[-1]["type"] == "received"
+    assert "auth_source" not in resolved[-1]
+    assert RequestJournal(path).events() == resolved
+
+
+def test_asked_without_auth_source_writes_no_auth_source_key(tmp_path):
+    journal = RequestJournal(tmp_path / "events")
+    journal.asked("run", "request", [Cell("x", None, None)])
+    assert "auth_source" not in journal.events()[-1]
+
+
+def test_auth_source_as_dict_from_a_resolved_set_round_trips(tmp_path):
+    record = AuthSource(kind="explicit", path=None, keys_present=("token",)).as_dict()
+    journal = RequestJournal(tmp_path / "events")
+    journal.asked("run", "request", [Cell("x", None, None)], auth_source=record)
+    assert journal.events() == [
+        {
+            "type": "asked",
+            "run_id": "run",
+            "request_id": "request",
+            "cells": [{"capability_id": "x", "day": None, "symbol": None}],
+            "auth_source": {"kind": "explicit", "path": None, "keys_present": ["token"]},
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "auth_source",
+    [
+        "file",
+        42,
+        {"kind": "mystery", "path": None, "keys_present": []},
+        {"kind": 42, "path": None, "keys_present": []},
+        {"kind": "file", "path": 7, "keys_present": []},
+        {"kind": "file", "path": None, "keys_present": "token"},
+        {"kind": "file", "path": None, "keys_present": [1]},
+        {"kind": "file", "path": None, "keys_present": ["a", 2]},
+        {"kind": "file", "path": None},
+        {"kind": "file"},
+        {"path": None, "keys_present": []},
+        {"kind": "file", "path": None, "keys_present": [], "extra": True},
+    ],
+)
+def test_asked_rejects_invalid_auth_source_without_appending(tmp_path, auth_source):
+    path = tmp_path / "events"
+    journal = RequestJournal(path)
+    with pytest.raises(ValueError, match="invalid auth_source"):
+        journal.asked("run", "request", [Cell("x", None, None)], auth_source=auth_source)
+    assert RequestJournal(path).events() == []
+
+
+ASKED = {
+    "type": "asked",
+    "run_id": "r",
+    "request_id": "q",
+    "cells": [{"capability_id": "x", "day": None, "symbol": None}],
+}
+
+
+@pytest.mark.parametrize(
+    "auth_source",
+    [
+        {"kind": "mystery", "path": None, "keys_present": []},
+        {"kind": "file", "path": 7, "keys_present": []},
+        {"kind": "file", "path": None, "keys_present": [7]},
+        {"kind": "file", "path": None, "keys_present": [], "extra": True},
+        {"kind": "file", "path": None},
+        None,
+    ],
+)
+def test_reader_rejects_tampered_auth_source(tmp_path, auth_source):
+    record = dict(ASKED)
+    record["auth_source"] = auth_source
+    path = tmp_path / "events"
+    path.write_text(json.dumps(record) + "\n")
+    with pytest.raises(ValueError):
+        RequestJournal(path).events()
+    with pytest.raises(ValueError):
+        RequestJournal(path).asked("r", "q2", [Cell("x", None, None)])
+
+
+def test_outcome_records_never_carry_auth_source(tmp_path):
+    outcome = {
+        "type": "empty",
+        "run_id": "r",
+        "request_id": "q",
+        "observed_cells": [],
+        "missing_cells": [],
+        "auth_source": {"kind": "file", "path": None, "keys_present": []},
+    }
+    path = tmp_path / "events"
+    path.write_text(json.dumps(ASKED) + "\n" + json.dumps(outcome) + "\n")
+    with pytest.raises(ValueError):
+        RequestJournal(path).events()

@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
+from typing import cast
 
-from joseph_api import RevisionRecord
+from joseph_api import AuthDeclaration, RevisionRecord, resolve_auth
+from joseph_api.env import Registry
 
 from joseph_dal.exceptions import LiveTransportRefused, ProviderDiscoveryError
 from joseph_dal.protocols import (
     PROVIDER_ENTRY_POINT_GROUP,
+    AuthDeclaring,
     DataProvider,
     OnGap,
     ReadPolicy,
@@ -26,38 +29,92 @@ def discover_providers(
     read_policy: ReadPolicy = "live",
     on_gap: OnGap = "dispatch",
     transport_registry: Mapping[TransportKey, tuple[Transport, ...]] | None = None,
+    registry: Registry | None = None,
+    explicit: Mapping[str, str] | None = None,
+    controlled: bool = False,
 ) -> dict[str, DataProvider]:
     """Discover providers; strict-local trusts only caller-controlled exact registrations.
 
     Registration keys are distribution name, version, entry-point group, name and value.
     The caller must independently trust the registered installed distribution's code.
+
+    A provider that declares credentials (``AuthDeclaring``) is admitted under ``read_policy``
+    before any credential source is touched, then constructed with the set resolved by
+    ``resolve_auth`` from the explicit field-name mapping, the shared file, or an allowed
+    environment source. ``registry`` is optional and never finalized here: the caller owns the
+    registry lifecycle, and the reservations recorded during discovery affect unknown-key
+    diagnostics only after the caller finalizes.
     """
     if read_policy not in ("live", "strict_local", "local_first"):
         raise ValueError(f"unknown read policy: {read_policy!r}")
     if on_gap not in ("dispatch", "reject"):
         raise ValueError(f"unknown gap policy: {on_gap!r}")
     providers: dict[str, DataProvider] = {}
+    declarations: dict[str, AuthDeclaration] = {}
     try:
         eps = list(entry_points(group=group))
     except TypeError as exc:  # pragma: no cover - platform metadata differences
         raise ProviderDiscoveryError(f"cannot read entry-point group {group!r}: {exc}") from exc
     if read_policy == "strict_local":
-        registry = transport_registry if transport_registry is not None else {}
+        registry_entries = transport_registry if transport_registry is not None else {}
         for ep in eps:
             key = _transport_key(ep)
-            if key is None or registry.get(key) != ("file",):
+            if key is None or registry_entries.get(key) != ("file",):
                 raise LiveTransportRefused(ep.name)
     for ep in eps:
         try:
             obj = ep.load()
         except Exception as exc:
             raise ProviderDiscoveryError(f"entry point {ep.name!r} failed to load: {exc}") from exc
+        if isinstance(obj, AuthDeclaring):
+            obj = _construct_declaring(
+                ep.name, obj, read_policy, declarations, registry, explicit, controlled
+            )
         if isinstance(obj, type):
             obj = obj()
         if not isinstance(obj, DataProvider):
             raise ProviderDiscoveryError(f"entry point {ep.name!r} does not implement DataProvider")
         providers[ep.name] = obj
     return providers
+
+
+def _construct_declaring(
+    name: str,
+    obj: AuthDeclaring,
+    read_policy: ReadPolicy,
+    declarations: dict[str, AuthDeclaration],
+    registry: Registry | None,
+    explicit: Mapping[str, str] | None,
+    controlled: bool,
+) -> object:
+    """Admit a declaring provider class, then construct it with resolved credentials."""
+    if not isinstance(obj, type):
+        raise ProviderDiscoveryError(
+            f"entry point {name!r} declares credentials but is not a class"
+        )
+    try:
+        admit(cast("DataProvider", obj), read_policy)
+    except AttributeError as exc:
+        raise ProviderDiscoveryError(
+            "a declaring provider must expose transports statically"
+        ) from exc
+    declaration = obj.auth
+    previous = declarations.get(declaration.provider)
+    if previous is not None:
+        keys = previous.disagreeing_keys(declaration)
+        if keys:
+            raise ProviderDiscoveryError(
+                f"conflicting credential declarations for {declaration.provider}: {keys}"
+            )
+    declarations[declaration.provider] = declaration
+    try:
+        credentials = resolve_auth(
+            declaration, registry=registry, explicit=explicit, controlled=controlled
+        )
+        instance = cast("DataProvider", obj(credentials=credentials))
+    except ValueError as exc:
+        raise ProviderDiscoveryError(f"entry point {name!r} credentials: {exc}") from exc
+    return instance
 
 
 def _transport_key(ep: EntryPoint) -> TransportKey | None:

@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
-from joseph_api import RevisionRecord
+from joseph_api import AuthDeclaration, RevisionRecord
 from pydantic import BaseModel, ConfigDict
 
 ReadPolicy = Literal["live", "strict_local", "local_first"]
@@ -35,6 +35,18 @@ class CapabilityDeclaration(BaseModel):
     window_limits: Window | None = None
     coverage_start: date | None = None
     derived_from: tuple[str, ...] | None = None
+
+
+@runtime_checkable
+class AuthDeclaring(Protocol):
+    """A provider that declares the credential fields the host must resolve before construction.
+
+    Declaring providers expose ``auth`` statically, as a class attribute, so discovery can
+    read the declaration and admit the class before resolving anything.
+    """
+
+    @property
+    def auth(self) -> AuthDeclaration: ...
 
 
 @runtime_checkable

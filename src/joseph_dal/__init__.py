@@ -9,6 +9,7 @@ from joseph_dal.exceptions import (
 from joseph_dal.host import admit, discover_providers, locate
 from joseph_dal.protocols import (
     PROVIDER_ENTRY_POINT_GROUP,
+    AuthDeclaring,
     CapabilityDeclaration,
     DataProvider,
     Preflight,
@@ -24,6 +25,7 @@ from joseph_dal.verify import AdmittedRevision, admit_revision, verify_revision
 __all__ = [
     "PROVIDER_ENTRY_POINT_GROUP",
     "AdmittedRevision",
+    "AuthDeclaring",
     "CapabilityDeclaration",
     "DalHostError",
     "DataProvider",
