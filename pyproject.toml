@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "DAL plugin host: capability protocols, entry-point discovery, strict-local refusal, revision verification."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@2e3dac1ecb3320acabb148289d8c892022a7b841"]
+dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@faa35c65924d431c542875cc9ce1d90ed82b1b36"]
 license = { text = "Proprietary - license to be decided by the owner" }
 
 [project.scripts]
