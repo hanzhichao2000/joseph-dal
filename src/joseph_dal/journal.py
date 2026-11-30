@@ -31,7 +31,7 @@ from datetime import date
 from pathlib import Path
 from typing import IO, Any, Protocol
 
-_AUTH_SOURCE_KINDS = frozenset({"explicit", "file", "legacy_file", "environment"})
+_AUTH_SOURCE_KINDS = frozenset({"explicit", "file", "environment"})
 _AUTH_SOURCE_KEYS = frozenset({"kind", "path", "keys_present"})
 _ASKED_KEYS = frozenset({"type", "run_id", "request_id", "cells"})
 

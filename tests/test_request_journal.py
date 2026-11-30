@@ -289,6 +289,7 @@ def test_auth_source_as_dict_from_a_resolved_set_round_trips(tmp_path):
         "file",
         42,
         {"kind": "mystery", "path": None, "keys_present": []},
+        {"kind": "legacy_file", "path": None, "keys_present": []},
         {"kind": 42, "path": None, "keys_present": []},
         {"kind": "file", "path": 7, "keys_present": []},
         {"kind": "file", "path": None, "keys_present": "token"},

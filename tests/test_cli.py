@@ -213,13 +213,11 @@ def test_conflicting_declarations_fail_without_partial_output(
     assert "ignored" not in captured.err
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["xdg", "legacy"])
 def test_unsafe_file_reports_actual_path_without_values(
     fake_entry_points: Any,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    legacy: bool,
 ) -> None:
     from joseph_dal.cli import main
 
@@ -230,7 +228,7 @@ def test_unsafe_file_reports_actual_path_without_values(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.delenv("JOSEPH_EXAMPLE_USERNAME", raising=False)
     monkeypatch.delenv("JOSEPH_EXAMPLE_PASSWORD", raising=False)
-    path = home / ".joseph_core/.env" if legacy else xdg / "joseph/.env"
+    path = xdg / "joseph/.env"
     path.parent.mkdir(parents=True)
     path.write_text("JOSEPH_EXAMPLE_USERNAME=canaryuser\nJOSEPH_EXAMPLE_PASSWORD=canarypass\n")
     path.chmod(0o644)
