@@ -58,7 +58,7 @@ PYTHON
 
 Both `pyproject.toml` and `providers/cnequity/pyproject.toml` pin `joseph-api` to a full,
 immutable Git commit SHA. Update both files together using the same SHA. The current pin is
-`2dd66417f4f85325f41fbaef4389448c4810a3d0`.
+`69493fb1560ce6469456ebc688da429591784b79`.
 When this repository needs new API behavior, such as the option-row DTOs from
 [joseph-api PR #10](https://github.com/hanzhichao2000/joseph-api/pull/10),
 update the pin after the API PR merges, using the full SHA of the merged commit.
