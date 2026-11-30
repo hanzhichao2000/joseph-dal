@@ -144,6 +144,41 @@ Its temporary-file replacement is atomic only under filesystem rename semantics;
 not a transaction with the journal or publication, and a manifest write failure can mask another
 error. Use an existing parent directory and separate output paths per concurrent run.
 
+## Experimental local-first discovery
+
+`joseph_dal.preflight_cache.cached_preflight` opts into discovery separately from `preflight`.
+`CoverageCache` scans direct children of a caller-controlled retained-publication directory, using
+an explicit safe receipt name and a trusted `trusted_pin(root)` callback that obtains each complete
+pin independently of its receipt. The directory and retained revisions must be protected against
+untrusted or concurrent writers; a receipt or index is not an authentication authority. The callback
+must reject unpublished or untrusted directories. Invalid receipts and data do not establish coverage.
+`trusted_manifest_pins` can load caller-trusted successful manifests with explicit revision-ID to
+root bindings; the caller must protect and independently trust both the manifest and those bindings.
+The manifest alone does not authenticate a root, and discovery still verifies its receipt and payload.
+Conflicting records for a revision ID across trusted manifests, discovered candidates, or newly
+dispatched pins are rejected. A missing retained directory is treated as empty on cold start.
+
+The index argument names a caller-controlled directory, created if needed. DAL uses its dedicated
+`preflight-coverage-index.json` file, with format `joseph-dal.preflight-coverage-index` and version 1, as a
+disposable discovery-order hint. Missing, unreadable, or corrupt indexes are cache misses; files
+with a different or unrecognizable format are not overwritten. The format is not proof of ownership:
+the caller must reserve this path and protect the directory against external writers. Writes use a
+temporary file in the same directory and atomic replacement; concurrent cache writers are
+last-writer-wins, not a transaction or merge. The index cannot establish coverage or suppress
+scanning newly retained revisions.
+
+The caller supplies trusted extractors and a required compatibility callback that checks the fixed
+value contract (fields, adjustment, point-in-time/as-of and trading calendar), including newly
+acquired pins. These callbacks are trusted code, not sandboxed. The caller must provide `week_start`
+from the relevant trusted trading calendar; there is no natural-week default. Only requested
+cells earlier than that boundary are shared. Overlapping historical cells require a trusted comparator
+that proves equality of the overlapping values; disagreement or inability to compare fails discovery
+with both revision IDs. Explicit replay, `live`, and `strict_local` use the original preflight path.
+Progress is written to stderr, not stdout. Verified counts cover requested cells extracted from
+compatible, admitted pins whose files pass revalidation at reporting time; remaining counts requested
+cells not so verified. Counts on failure do not promise final success or a committed transaction.
+Fixture behavior does not establish real-source speed.
+
 For provider exports, `exact_calendar=True` is available only for `trading_calendar`; it checks
 row types, date bounds, conflicting duplicates and, by default, every day in the window.
 `allow_partial=True` requires exact-calendar mode and permits missing days, but not an empty result;
