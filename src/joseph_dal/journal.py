@@ -1,9 +1,13 @@
 """Durable request evidence, independent of dispatch and coverage admission.
 
 Create ``RequestJournal(path)`` with an existing parent directory. Call
-``asked(run_id, request_id, cells)`` and wait for it to return before dispatch.
-After the response, call ``outcome`` with only completely verified cells; the
-journal records received, partial or empty plus the exact remaining cells.
+``asked(run_id, request_id, cells, auth_source=...)`` and wait for it to return
+before dispatch. After the response, call ``outcome`` with only completely
+verified cells; the journal records received, partial or empty plus the exact
+remaining cells. ``asked`` optionally persists a redacted ``auth_source`` — the
+``Credentials.auth_source.as_dict()`` record of source kind, file path, and
+present field names, never a value — validated on write and re-validated on
+every read.
 Cells are structural objects with capability_id, day (date or None), and symbol
 (str or None), including joseph_dal.coverage.CoverageCell. ``events()`` returns
 JSON-safe records in append order. An unresolved asked event is evidence only:
@@ -21,11 +25,31 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import IO, Any, Protocol
+
+_AUTH_SOURCE_KINDS = frozenset({"explicit", "file", "legacy_file", "environment"})
+_AUTH_SOURCE_KEYS = frozenset({"kind", "path", "keys_present"})
+_ASKED_KEYS = frozenset({"type", "run_id", "request_id", "cells"})
+
+
+def _auth_source_record(value: object) -> dict[str, object]:
+    """Validate a redacted auth-source record: kind, path, and present field names only."""
+    if not isinstance(value, Mapping) or set(value) != _AUTH_SOURCE_KEYS:
+        raise ValueError("invalid auth_source")
+    kind, path, keys_present = value["kind"], value["path"], value["keys_present"]
+    if not isinstance(kind, str) or kind not in _AUTH_SOURCE_KINDS:
+        raise ValueError("invalid auth_source")
+    if path is not None and not isinstance(path, str):
+        raise ValueError("invalid auth_source")
+    if not isinstance(keys_present, (list, tuple)) or not all(
+        isinstance(key, str) for key in keys_present
+    ):
+        raise ValueError("invalid auth_source")
+    return {"kind": kind, "path": path, "keys_present": list(keys_present)}
 
 
 class Cell(Protocol):
@@ -91,6 +115,8 @@ def _read_cells(value: Any) -> list[dict[str, str | None]]:
 
 
 class RequestJournal:
+    """For a provider constructed with credentials, pass credentials.auth_source.as_dict() to asked."""
+
     def __init__(self, path: str | Path):
         self.path = Path(path)
 
@@ -136,11 +162,16 @@ class RequestJournal:
                 raise ValueError("invalid journal record")
             key = (run_id, request_id)
             if kind == "asked":
-                if set(record) != {"type", "run_id", "request_id", "cells"} or key in requests:
+                if (
+                    set(record) not in (_ASKED_KEYS, _ASKED_KEYS | {"auth_source"})
+                    or key in requests
+                ):
                     raise ValueError("invalid journal request")
                 cells = _read_cells(record["cells"])
                 if not cells:
                     raise ValueError("invalid journal request")
+                if "auth_source" in record:
+                    _auth_source_record(record["auth_source"])
                 requests[key] = cells
             else:
                 if set(record) != {
@@ -180,7 +211,14 @@ class RequestJournal:
         finally:
             os.close(directory)
 
-    def asked(self, run_id: str, request_id: str, cells: Iterable[Cell]) -> None:
+    def asked(
+        self,
+        run_id: str,
+        request_id: str,
+        cells: Iterable[Cell],
+        *,
+        auth_source: Mapping[str, object] | None = None,
+    ) -> None:
         if (
             not isinstance(run_id, str)
             or not run_id
@@ -191,15 +229,22 @@ class RequestJournal:
         items = _cells(cells)
         if not items:
             raise ValueError("request must contain cells")
+        source = None if auth_source is None else _auth_source_record(auth_source)
         with self._locked() as file:
             records = self._read(file)
             if any(
                 r.get("run_id") == run_id and r.get("request_id") == request_id for r in records
             ):
                 raise ValueError("request already recorded")
-            self._append(
-                file, {"type": "asked", "run_id": run_id, "request_id": request_id, "cells": items}
-            )
+            event: dict[str, Any] = {
+                "type": "asked",
+                "run_id": run_id,
+                "request_id": request_id,
+                "cells": items,
+            }
+            if source is not None:
+                event["auth_source"] = source
+            self._append(file, event)
 
     def outcome(self, run_id: str, request_id: str, verified_cells: Iterable[Cell]) -> None:
         observed = _cells(verified_cells)

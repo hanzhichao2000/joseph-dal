@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fake_cne import COVERAGE_START, LakeConfigurer, default_lake, install_fake_cne
+
+from joseph_dal.protocols import PROVIDER_ENTRY_POINT_GROUP
 
 
 class FakeProvider:
@@ -37,8 +40,16 @@ def fake_provider() -> FakeProvider:
 def fake_entry_points(monkeypatch: pytest.MonkeyPatch):
     def _install(providers: dict[str, object]) -> None:
         class _EP:
-            def __init__(self, name: str, obj: object) -> None:
-                self.name, self._obj = name, obj
+            def __init__(self, name: str, spec: object) -> None:
+                self.name = name
+                self.group = PROVIDER_ENTRY_POINT_GROUP
+                self.value = f"fake_module:{name}"
+                self.dist = None
+                if isinstance(spec, tuple):
+                    self._obj = spec[0]
+                    self.dist = SimpleNamespace(metadata={"Name": spec[1]}, version=spec[2])
+                else:
+                    self._obj = spec
 
             def load(self) -> object:
                 return self._obj
