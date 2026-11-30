@@ -3,8 +3,9 @@ from dataclasses import dataclass
 from datetime import date
 
 import pytest
-from joseph_api import AuthSource
+from joseph_api import AuthDeclaration, AuthSource
 
+from joseph_dal import discover_providers
 from joseph_dal.journal import RequestJournal
 
 
@@ -186,6 +187,57 @@ def test_incomplete_tail_fails_closed(tmp_path):
         RequestJournal(path).events()
     with pytest.raises(ValueError):
         RequestJournal(path).asked("run", "other", [Cell("calendar", None, None)])
+
+
+def test_discovered_file_credentials_flow_to_request_journal(
+    tmp_path, monkeypatch, fake_entry_points
+):
+    class Provider:
+        auth = AuthDeclaration("example", ("username", "password"))
+        provider_id = "example"
+        transports = ("file",)
+        replay_policy = "idempotent_refetch"
+        capabilities = ()
+
+        def __init__(self, credentials):
+            self.credentials = credentials
+
+        def export(self, capability, window, out_dir):
+            raise NotImplementedError
+
+        def locate(self, record, root):
+            return root
+
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    home.mkdir()
+    credential_file = xdg / "joseph" / ".env"
+    credential_file.parent.mkdir(parents=True)
+    credential_file.write_text(
+        "JOSEPH_EXAMPLE_USERNAME=synthetic-user-value\n"
+        "JOSEPH_EXAMPLE_PASSWORD=synthetic-password-value\n"
+    )
+    credential_file.chmod(0o600)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.delenv("JOSEPH_EXAMPLE_USERNAME", raising=False)
+    monkeypatch.delenv("JOSEPH_EXAMPLE_PASSWORD", raising=False)
+    fake_entry_points({"declared": Provider})
+    credentials = discover_providers()["declared"].credentials
+    path = tmp_path / "events"
+    journal = RequestJournal(path)
+    cells = [Cell("prices", None, "ABC")]
+    journal.asked("run", "request", cells, auth_source=credentials.auth_source.as_dict())
+    journal.outcome("run", "request", cells)
+    events = RequestJournal(path).events()
+    assert events[0]["auth_source"] == {
+        "kind": "file",
+        "path": str(credential_file),
+        "keys_present": ["username", "password"],
+    }
+    assert events[1]["type"] == "received"
+    assert "auth_source" not in events[1]
+    assert "synthetic-user-value" not in path.read_text()
+    assert "synthetic-password-value" not in path.read_text()
 
 
 def test_asked_persists_the_auth_source_record(tmp_path):

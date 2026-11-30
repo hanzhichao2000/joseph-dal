@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,42 @@ from joseph_api import AuthDeclaration
 class Declaring:
     auth = AuthDeclaration("example", ("username", "password"))
     transports = ("file",)
+
+
+def test_subprocess_instance_auth_property_reports_verbatim_error(tmp_path: Path) -> None:
+    script = tmp_path / "runner.py"
+    script.write_text(
+        "from joseph_dal import host\n"
+        "from joseph_dal.cli import main\n"
+        "class Provider:\n"
+        "    @property\n"
+        "    def auth(self): return None\n"
+        "class Entry:\n"
+        "    name = 'broken'\n"
+        "    def load(self): return Provider\n"
+        "host.entry_points = lambda group: [Entry()]\n"
+        "raise SystemExit(main(['auth', 'status']))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "'property' object has no attribute 'provider'\n"
+
+
+def test_subprocess_argparse_usage_and_help() -> None:
+    command = [sys.executable, "-c", "from joseph_dal.cli import main; raise SystemExit(main())"]
+    invalid = subprocess.run(
+        [*command, "auth", "bogus"], capture_output=True, text=True, check=False
+    )
+    assert invalid.returncode == 2
+    assert invalid.stdout == ""
+    assert "usage:" in invalid.stderr
+    help_result = subprocess.run([*command, "--help"], capture_output=True, text=True, check=False)
+    assert help_result.returncode == 0
+    assert "usage:" in help_result.stdout
+    assert help_result.stderr == ""
 
 
 def test_non_declaring(fake_entry_points: Any, capsys: pytest.CaptureFixture[str]) -> None:

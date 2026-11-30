@@ -115,6 +115,8 @@ def _read_cells(value: Any) -> list[dict[str, str | None]]:
 
 
 class RequestJournal:
+    """For a provider constructed with credentials, pass credentials.auth_source.as_dict() to asked."""
+
     def __init__(self, path: str | Path):
         self.path = Path(path)
 

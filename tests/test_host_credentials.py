@@ -182,9 +182,16 @@ def test_declaring_provider_without_static_transports_is_refused(fake_entry_poin
 
 
 def test_strict_local_refuses_declaring_live_provider_before_resolution(
-    fake_entry_points, isolated_home
+    fake_entry_points, isolated_home, monkeypatch
 ):
     home, xdg = isolated_home
+    calls = []
+
+    def refuse_resolution(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("resolve_auth must not be called under strict_local")
+
+    monkeypatch.setattr(host, "resolve_auth", refuse_resolution)
 
     class LiveDeclaring(DeclaringProvider):
         transports = ("live", "file")
@@ -196,6 +203,7 @@ def test_strict_local_refuses_declaring_live_provider_before_resolution(
             transport_registry={registered_key("declared"): ("file",)},
         )
     assert exc.value.provider_id == "example"
+    assert calls == []
     assert not (xdg / "joseph" / ".env").exists()
     assert not (home / ".joseph_core" / ".env").exists()
 

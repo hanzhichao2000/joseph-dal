@@ -24,53 +24,57 @@ def main(argv: Sequence[str] | None = None) -> int:
     status.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    providers: list[dict[str, object]] = []
-    declarations: dict[str, AuthDeclaration] = {}
     try:
-        for ep in _entry_points(PROVIDER_ENTRY_POINT_GROUP):
-            obj = _load_entry_point(ep)
-            if not isinstance(obj, AuthDeclaring):
-                providers.append({"entry_point": ep.name, "auth": None})
-                continue
-            declaration = obj.auth
-            previous = declarations.get(declaration.provider)
-            if previous is not None:
-                keys = previous.disagreeing_keys(declaration)
-                if keys:
-                    raise ProviderDiscoveryError(
-                        f"conflicting credential declarations for {declaration.provider}: {keys}"
-                    )
-            declarations[declaration.provider] = declaration
-            registry = Registry()
-            registry.reserve(declaration.provider, declaration.prefix)
-            registry.finalize()
-            credentials = resolve_auth(declaration, registry=registry)
-            providers.append(
-                {
-                    "entry_point": ep.name,
-                    "provider": declaration.provider,
-                    "auth_source": credentials.auth_source.as_dict(),
-                    "file_permissions": "ok"
-                    if credentials.auth_source.path is not None
-                    else "absent",
-                    "fields": [
-                        {"name": field, "source": credentials.source(field), "present": True}
-                        for field in declaration.fields
-                    ],
-                }
-            )
-    except (ValueError, ProviderDiscoveryError) as exc:
+        output = _status(args.json)
+        print(output, end="")
+    except Exception as exc:  # noqa: BLE001
         print(str(exc), file=sys.stderr)
         return 1
-    if args.json:
-        print(json.dumps({"providers": providers}))
-    else:
-        for provider in providers:
-            print(provider["entry_point"])
-            if "file_permissions" in provider:
-                print(f"  file permissions: {provider['file_permissions']}")
-            fields = provider.get("fields", [])
-            assert isinstance(fields, list)
-            for field in fields:
-                print(f"  {field['name']}  {field['source']}  {str(field['present']).lower()}")
     return 0
+
+
+def _status(as_json: bool) -> str:
+    providers: list[dict[str, object]] = []
+    declarations: dict[str, AuthDeclaration] = {}
+    for ep in _entry_points(PROVIDER_ENTRY_POINT_GROUP):
+        obj = _load_entry_point(ep)
+        if not isinstance(obj, AuthDeclaring):
+            providers.append({"entry_point": ep.name, "auth": None})
+            continue
+        declaration = obj.auth
+        previous = declarations.get(declaration.provider)
+        if previous is not None:
+            keys = previous.disagreeing_keys(declaration)
+            if keys:
+                raise ProviderDiscoveryError(
+                    f"conflicting credential declarations for {declaration.provider}: {keys}"
+                )
+        declarations[declaration.provider] = declaration
+        registry = Registry()
+        registry.reserve(declaration.provider, declaration.prefix)
+        registry.finalize()
+        credentials = resolve_auth(declaration, registry=registry)
+        providers.append(
+            {
+                "entry_point": ep.name,
+                "provider": declaration.provider,
+                "auth_source": credentials.auth_source.as_dict(),
+                "file_permissions": "ok" if credentials.auth_source.path is not None else "absent",
+                "fields": [
+                    {"name": field, "source": credentials.source(field), "present": True}
+                    for field in declaration.fields
+                ],
+            }
+        )
+    if as_json:
+        return json.dumps({"providers": providers}) + "\n"
+    lines = []
+    for provider in providers:
+        lines.append(str(provider["entry_point"]))
+        if "file_permissions" in provider:
+            lines.append(f"  file permissions: {provider['file_permissions']}")
+        fields = provider.get("fields", [])
+        assert isinstance(fields, list)
+        for field in fields:
+            lines.append(f"  {field['name']}  {field['source']}  {str(field['present']).lower()}")
+    return "".join(line + "\n" for line in lines)
