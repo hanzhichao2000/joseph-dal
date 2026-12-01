@@ -1,71 +1,81 @@
 from datetime import date
 
 import pytest
-from test_preflight_cache_fixture import FixtureProvider, compare, extract
+from test_preflight_cache_fixture import FixtureProvider, cell
 
-from joseph_dal import publish_revision
-from joseph_dal.coverage import CoverageCell
-from joseph_dal.journal import RequestJournal
-from joseph_dal.preflight import PinInput, TrustedExtractors
-from joseph_dal.preflight_cache import CoverageCache, cached_preflight
+from joseph_dal.preflight import SourceSpec
+from joseph_dal.preflight_cache import cached_preflight
 
 
-@pytest.mark.parametrize("kind", ["reused-new", "new-new", "current-week"])
+def row(day, value):
+    return {"day": day, "symbol": "A", "close": value}
+
+
 @pytest.mark.parametrize("equal", [False, True])
-def test_returned_pins_require_equal_requested_overlap(tmp_path, kind, equal):
+def test_acquired_overlap_is_scoped_to_gap_without_comparison(tmp_path, equal):
     retained = tmp_path / "retained"
     retained.mkdir()
-    old_day = "2024-01-02"
-    overlap_day = "2024-01-15" if kind == "current-week" else old_day
-    gap_day = "2024-01-16" if kind == "current-week" else "2024-01-03"
-    overlap = CoverageCell("daily", date.fromisoformat(overlap_day), "A")
-    gap = CoverageCell("daily", date.fromisoformat(gap_day), "A")
-    old = CoverageCell("daily", date.fromisoformat(old_day), "A")
-    bindings = {}
-
-    def pin(name, rows, cached=False):
-        root = retained / name
-        record = publish_revision(
-            FixtureProvider(name, rows), "daily", None, root, receipt_name="receipt.json"
-        )
-        if cached:
-            bindings[root] = record
-        return PinInput(root, record.to_json(), record)
-
-    def row(day, value):
-        return {"day": day, "symbol": "A", "close": value}
-
-    first_rows = [row(overlap_day, 10)]
-    if kind == "current-week":
-        first_rows.append(row(old_day, 1))
-    first = pin("first", first_rows, kind != "new-new")
-    second = pin("second", [row(overlap_day, 10 if equal else 99), row(gap_day, 2)])
-    comparisons = []
-
-    def tracked_compare(left, right, cells):
-        comparisons.append(cells)
-        return compare(left, right, cells)
-
-    cache = CoverageCache(
-        tmp_path / "index", retained, receipt_name="receipt.json", trusted_pin=bindings.get
+    provider = FixtureProvider(retained)
+    provider.publish("old", [row("2024-01-02", 10)])
+    fresh = provider.publish(
+        "fresh", [row("2024-01-02", 10 if equal else 99), row("2024-01-03", 11)]
     )
-    args = {"cache": cache, "today": date(2024, 1, 16), "week_start": lambda day: date(2024, 1, 15)}
-    args.update(
-        demand=[old, overlap, gap], source="fixture", schema_version="1", capability_id="daily"
+    # Keep the acquired revision outside discovery so its overlap cannot satisfy the cache.
+    acquired = tmp_path / "acquired"
+    fresh.rename(acquired)
+    requests = []
+
+    def acquire(gaps):
+        requests.append(gaps)
+        return [acquired]
+
+    provider.acquire = acquire
+    result = cached_preflight(
+        [cell("2024-01-02"), cell("2024-01-03")],
+        SourceSpec(provider),
+        retained,
     )
-    args.update(extractors=TrustedExtractors({("fixture", "1", "daily"): extract}))
-    args.update(compatible=lambda reader: True, compare=tracked_compare)
-    args.update(journal=RequestJournal(tmp_path / "journal"), manifest_path=tmp_path / "manifest")
-    args.update(run_id="run", request_id="request")
-    args["adapter_factory"] = lambda: (
-        lambda gaps: [first, second] if kind == "new-new" else [second]
+    assert requests == [frozenset({cell("2024-01-03")})]
+    assert [(r.revision.record.revision_id, r.scope) for r in result.revisions] == [
+        ("old", frozenset({cell("2024-01-02")})),
+        ("fresh", frozenset({cell("2024-01-03")})),
+    ]
+
+
+def test_current_week_is_not_reused(tmp_path):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    provider.boundary = date(2024, 1, 15)
+    provider.publish("old", [row("2024-01-02", 1), row("2024-01-15", 10)])
+    fresh = provider.publish("fresh", [row("2024-01-15", 99), row("2024-01-16", 2)])
+    acquired = tmp_path / "acquired"
+    fresh.rename(acquired)
+    requests = []
+    provider.acquire = lambda gaps: requests.append(gaps) or [acquired]
+    result = cached_preflight(
+        [cell("2024-01-02"), cell("2024-01-15"), cell("2024-01-16")],
+        SourceSpec(provider),
+        retained,
     )
-    if equal or kind == "current-week":
-        result = cached_preflight(**args)
-        assert {reader.record.revision_id for reader in result} == {"first", "second"}
-        assert comparisons == ([] if kind == "current-week" else [frozenset({overlap})])
-    else:
-        with pytest.raises(ValueError, match="first.*second"):
-            cached_preflight(**args)
-        assert comparisons == [frozenset({overlap})]
-        assert '"status": "failure"' in (tmp_path / "manifest").read_text()
+    assert requests == [frozenset({cell("2024-01-15"), cell("2024-01-16")})]
+    assert [r.scope for r in result.revisions] == [
+        frozenset({cell("2024-01-02")}),
+        frozenset({cell("2024-01-15"), cell("2024-01-16")}),
+    ]
+
+
+def test_overlapping_cache_candidates_are_preserved_without_selecting_newest(tmp_path):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    provider.publish("a-old", [row("2024-01-02", 10)])
+    provider.publish("z-new", [row("2024-01-02", 99)])
+    result = cached_preflight(
+        [cell("2024-01-02")],
+        SourceSpec(provider),
+        retained,
+    )
+    assert {r.revision.record.revision_id for r in result.revisions} == {"a-old", "z-new"}
+    assert all(r.scope == frozenset({cell("2024-01-02")}) for r in result.revisions)
+    assert provider.calls == []
