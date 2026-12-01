@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   check:
-    # Same self-hosted runner family as joseph-core. A self-hosted runner never executes a fork PR.
+    # Same self-hosted runner family as the frozen monolith. A self-hosted runner never executes a fork PR.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
