@@ -9,7 +9,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 from joseph_api import RevisionFile, RevisionRecord
 
@@ -55,10 +55,12 @@ def _identity(fd: int) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
-def _read(
+@contextmanager
+def _verified_file(
     root_fd: int, entry: RevisionFile, *, collect: bool = False
-) -> tuple[bytes, tuple[int, int]]:
+) -> Iterator[tuple[BinaryIO, tuple[int, int], bytes]]:
     fd = -1
+    yielded = False
     try:
         fd = os.dup(root_fd)
         parts = entry.path.split("/")
@@ -84,15 +86,21 @@ def _read(
                 if collect:
                     chunks.append(chunk)
             after = os.fstat(fh.fileno())
-        if (
-            info.st_mtime_ns != after.st_mtime_ns
-            or info.st_ctime_ns != after.st_ctime_ns
-            or size != entry.size
-            or digest.hexdigest() != entry.digest
-        ):
-            raise RevisionVerificationError(f"revision file {entry.path!r} size or digest mismatch")
-        return b"".join(chunks), (info.st_dev, info.st_ino)
+            if (
+                info.st_mtime_ns != after.st_mtime_ns
+                or info.st_ctime_ns != after.st_ctime_ns
+                or size != entry.size
+                or digest.hexdigest() != entry.digest
+            ):
+                raise RevisionVerificationError(
+                    f"revision file {entry.path!r} size or digest mismatch"
+                )
+            fh.seek(0)
+            yielded = True
+            yield fh, (info.st_dev, info.st_ino), b"".join(chunks)
     except OSError as exc:
+        if yielded:
+            raise
         raise RevisionVerificationError(
             f"cannot open revision file {entry.path!r}: {exc}",
             missing=entry.path if isinstance(exc, FileNotFoundError) else None,
@@ -100,6 +108,13 @@ def _read(
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _read(
+    root_fd: int, entry: RevisionFile, *, collect: bool = False
+) -> tuple[bytes, tuple[int, int]]:
+    with _verified_file(root_fd, entry, collect=collect) as (_, identity, data):
+        return data, identity
 
 
 def verify_revision(root: Path, record: RevisionRecord) -> None:
@@ -142,7 +157,25 @@ def _admit_revision(
     return AdmittedRevision(root, record, identities, _identity(root_fd))
 
 
-def admit_receipt_file(root: Path, name: str, pin: RevisionRecord) -> AdmittedRevision:
+def _bounded_regular_read(fd: int, limit: int) -> bytes:
+    with os.fdopen(fd, "rb") as fh:
+        before = os.fstat(fh.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            raise ValueError("invalid or oversized file")
+        data = fh.read(limit + 1)
+        after = os.fstat(fh.fileno())
+        if len(data) > limit or (before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+            after.st_size,
+        ):
+            raise ValueError("file changed or exceeded size limit")
+        return data
+
+
+def admit_receipt_file(
+    root: Path, name: str, pin: RevisionRecord | None = None
+) -> AdmittedRevision:
     if not _safe_path(name):
         raise RevisionVerificationError("unsafe revision receipt path")
     fd = -1
@@ -156,19 +189,17 @@ def admit_receipt_file(root: Path, name: str, pin: RevisionRecord) -> AdmittedRe
             os.close(fd)
             fd = next_fd
         receipt_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        with os.fdopen(receipt_fd, "rb") as fh:
-            before = os.fstat(fh.fileno())
-            if not stat.S_ISREG(before.st_mode):
-                raise RevisionVerificationError("invalid receipt file")
-            receipt = fh.read()
-            after = os.fstat(fh.fileno())
-            if (before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-                after.st_size,
-            ):
-                raise RevisionVerificationError("receipt changed during read")
-        reader = _admit_revision(root, root_fd, receipt.decode("utf-8"), pin)
+        try:
+            receipt = _bounded_regular_read(receipt_fd, 8 * 1024 * 1024)
+        except ValueError as exc:
+            raise RevisionVerificationError(f"invalid receipt file: {exc}") from exc
+        text = receipt.decode("utf-8")
+        if pin is None:
+            try:
+                pin = RevisionRecord.model_validate_json(text, strict=True)
+            except ValueError as exc:
+                raise RevisionVerificationError(f"invalid revision receipt: {exc}") from exc
+        reader = _admit_revision(root, root_fd, text, pin)
         if reader.record != pin:
             raise RevisionVerificationError("revision receipt differs from expected record")
         return reader
@@ -194,6 +225,30 @@ class AdmittedRevision:
         self.record = record
         self._files = {entry.path: entry for entry in record.files}
         self._identities = identities
+
+    @contextmanager
+    def open_verified(self, path: str) -> Iterator[BinaryIO]:
+        entry = self._files.get(path)
+        if entry is None:
+            raise RevisionVerificationError(f"file {path!r} is not in admitted revision")
+        with _root_fd(self._root) as fd:
+            if _identity(fd) != self._root_identity:
+                raise RevisionVerificationError("revision root replaced")
+            with _verified_file(fd, entry) as (fh, identity, _):
+                if identity != self._identities[path]:
+                    raise RevisionVerificationError(f"revision file {path!r} replaced")
+                yield fh
+
+    def verify_file(self, path: str) -> None:
+        entry = self._files.get(path)
+        if entry is None:
+            raise RevisionVerificationError(f"file {path!r} is not in admitted revision")
+        with _root_fd(self._root) as fd:
+            if _identity(fd) != self._root_identity:
+                raise RevisionVerificationError("revision root replaced")
+            _, identity = _read(fd, entry)
+        if identity != self._identities[path]:
+            raise RevisionVerificationError(f"revision file {path!r} replaced")
 
     def read_bytes(self, path: str) -> bytes:
         entry = self._files.get(path)

@@ -13,7 +13,8 @@ from joseph_dal_cnequity.coverage import extract_coverage
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.journal import RequestJournal
-from joseph_dal.preflight import GapError, PinInput, TrustedExtractors, preflight
+from joseph_dal.preflight import GapError, PinInput, TrustedExtractors
+from joseph_dal.preflight import _legacy_preflight as preflight
 from joseph_dal.protocols import Window
 
 SOURCE = "cnequity@0.25.0"
@@ -55,6 +56,97 @@ def _publish(cne, tmp_path):
         )
     ]
     return readers, pins, extractors, journal
+
+
+class PublicCalendarProvider:
+    source = SOURCE
+    schema_version = SCHEMA
+    capability_id = "trading_calendar"
+    receipt_name = "trading_calendar.revision.json"
+
+    def __init__(self, provider, root, work_dir, read_policy="live"):
+        self.adapter = CalendarAcquisition(provider, root)
+        self.work_dir = work_dir
+        self.read_policy = read_policy
+        self.requests = []
+
+    def coverage(self, reader):
+        return extract_coverage(reader)
+
+    def acquire(self, gaps):
+        self.requests.append(gaps)
+        return [item.root for item in self.adapter(gaps)]
+
+
+def test_public_live_publish_and_strict_local_manifest_replay(cne, tmp_path, lake_calls):
+    from joseph_dal.preflight import SourceSpec
+    from joseph_dal.preflight import preflight as public_preflight
+
+    provider = CnequityProvider(cne_bin=cne(default_lake()), source_version="0.25.0")
+    live_provider = PublicCalendarProvider(provider, tmp_path / "published", tmp_path / "live")
+    live = public_preflight(DEMAND, live_provider)
+    live_calls = len(lake_calls)
+    assert live_calls > 0
+    assert live_provider.requests == [DEMAND]
+    assert [event["type"] for event in live.journal] == ["asked", "received"]
+    replay_provider = PublicCalendarProvider(
+        provider, tmp_path / "unused", tmp_path / "replay", "strict_local"
+    )
+    replay = public_preflight(DEMAND, SourceSpec(replay_provider, manifest=live.manifest))
+    assert len(lake_calls) == live_calls
+    assert replay_provider.requests == []
+    assert (
+        _rows([item.revision for item in live.revisions])
+        == _rows([item.revision for item in replay.revisions])
+        == [(date(2024, 2, 1), True), (date(2024, 2, 2), True), (date(2024, 2, 3), False)]
+    )
+    assert extract_coverage(replay.revisions[0].revision).cells == DEMAND
+    assert [item.revision.record for item in live.revisions] == [
+        item.revision.record for item in replay.revisions
+    ]
+    assert live.manifest["status"] == replay.manifest["status"] == "success"
+    assert live.manifest["gaps"] == replay.manifest["gaps"] == []
+    assert replay.manifest["strict_local_zero_host_live"] is True
+    assert replay.manifest["strict_local_zero_live"] is None
+    assert all(value == 0 for value in replay.manifest["host_counters"].values())
+    assert replay.manifest["nested_live_transport"] is None
+
+
+@pytest.mark.parametrize("failure", ["missing_cell", "missing_file", "corrupt_file"])
+def test_public_pin_strict_local_fails_closed(cne, tmp_path, lake_calls, failure):
+    from joseph_dal.preflight import SourceSpec
+    from joseph_dal.preflight import preflight as public_preflight
+
+    provider = CnequityProvider(cne_bin=cne(default_lake()), source_version="0.25.0")
+    live = public_preflight(
+        DEMAND, PublicCalendarProvider(provider, tmp_path / "published", tmp_path / "live")
+    )
+    live_calls = len(lake_calls)
+    root = Path(live.manifest["revisions"][0]["root"])
+    demand = set(DEMAND)
+    if failure == "missing_cell":
+        demand.add(CoverageCell("trading_calendar", date(2024, 2, 4), None))
+    else:
+        path = root / live.revisions[0].revision.record.files[0].path
+        if failure == "missing_file":
+            path.unlink()
+        else:
+            path.write_bytes(b"corrupt")
+    local = PublicCalendarProvider(
+        provider, tmp_path / "unused", tmp_path / "local", "strict_local"
+    )
+    with pytest.raises(GapError if failure == "missing_cell" else RevisionVerificationError) as exc:
+        public_preflight(demand, SourceSpec(local, revisions=(root,)))
+    if failure == "missing_cell":
+        assert exc.value.gaps == {CoverageCell("trading_calendar", date(2024, 2, 4), None)}
+    assert len(lake_calls) == live_calls
+    assert local.requests == []
+    manifest = json.loads((local.work_dir / "manifest.json").read_text())
+    assert manifest["status"] == "failure"
+    assert manifest["strict_local_zero_host_live"] is None
+    assert manifest["strict_local_zero_live"] is None
+    assert all(value == 0 for value in manifest["host_counters"].values())
+    assert not (local.work_dir / "journal.jsonl").exists()
 
 
 def _forbidden():

@@ -108,12 +108,33 @@ def test_exact_calendar_rejects_bad_staged_rows(
     assert not out.exists()
 
 
+def test_public_preflight_partial_response_remains_gap(cne: LakeConfigurer, tmp_path: Path) -> None:
+    from test_cnequity_preflight_integration import PublicCalendarProvider
+
+    from joseph_dal.preflight import GapError, preflight
+
+    lake = default_lake()
+    lake["calendar"]["holes"] = ["2024-02-02"]
+    provider = CnequityProvider(cne_bin=cne(lake), source_version="0.25.0")
+    source = PublicCalendarProvider(
+        provider, tmp_path / "operator", tmp_path / "run", "local_first"
+    )
+    cells = {CoverageCell("trading_calendar", date(2024, 2, d), None) for d in (1, 2, 3)}
+    with pytest.raises(GapError) as exc:
+        preflight(cells, source)
+    assert exc.value.gaps == {CoverageCell("trading_calendar", date(2024, 2, 2), None)}
+    assert source.requests == [frozenset(cells)]
+    assert [event["type"] for event in exc.value.journal] == ["asked", "partial"]
+    assert exc.value.manifest["status"] == "failure"
+
+
 def test_adapter_partial_response_remains_gap(cne: LakeConfigurer, tmp_path: Path) -> None:
     from joseph_dal_cnequity.acquisition import CalendarAcquisition
     from joseph_dal_cnequity.coverage import extract_coverage
 
     from joseph_dal.journal import RequestJournal
-    from joseph_dal.preflight import GapError, TrustedExtractors, preflight
+    from joseph_dal.preflight import GapError, TrustedExtractors
+    from joseph_dal.preflight import _legacy_preflight as preflight
 
     lake = default_lake()
     lake["calendar"]["holes"] = ["2024-02-02"]

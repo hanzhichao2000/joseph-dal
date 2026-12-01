@@ -46,11 +46,11 @@ content_digest = hashlib.sha256(payload).hexdigest()
 `json.dumps` uses its default `ensure_ascii=True`; object keys are sorted, but the file array is
 **not** sorted by the digest algorithm: its exact order matters. Cnequity builds the list from sorted
 exported paths, then appends the coverage declaration if present. Neither `revision_id` nor `window`
-is in this digest. Receipt admission compares capability, schema, source, revision ID and content
-digest with an independently trusted pin, validates the record and every listed file, and permits
-reads only of admitted files, rechecking bytes and file identity. `admit_receipt_file` additionally
-requires the entire receipt record to equal the expected record. The receipt is metadata, not an
-authentication authority; obtain the pin independently.
+is in this digest. Admission with an independently trusted pin compares capability, schema, source,
+revision ID and content digest, validates the record and every listed file, and permits reads only
+of admitted files, rechecking bytes and file identity. When an expected record is supplied,
+`admit_receipt_file` additionally requires the entire receipt record to match it. The receipt is
+metadata, not an authentication authority; obtain the pin independently.
 
 A revision may be relocated by copying its complete layout, including the receipt, then admitting the
 copy against the independent pin. The caller must have exclusive control of the source during copying
@@ -74,118 +74,36 @@ published revisions immutable. Verification is not isolation against writers wit
 Atomic visibility does not guarantee power-loss durability; a process crash may leave private staging
 orphans requiring separately controlled cleanup.
 
-## Pinned calendar preflight
+## Preflight API status
 
-The following checks one exact calendar cell using an existing trusted pin and its receipt. Install
-the host and cnequity plugin first. Set `REVISION_ROOT` to the revision directory, `PIN_JSON` to
-an independently obtained pinned `RevisionRecord` JSON file, `RECEIPT_JSON` to the receipt in
-that revision directory, and `OUTPUT_DIR` to an existing writable directory outside the revision.
-The pin and receipt are separate inputs: do not derive the trusted pin from the receipt being
-checked. The example assumes the pin is a cnequity trading-calendar revision containing the
-requested day. It performs no export or dispatch.
+The current entry point is `preflight(demand, spec)`, with a `SourceSpec` and a provider
+implementing coverage extraction. It returns scoped revisions, a journal and a manifest.
+The revision content digest is in each manifest revision's `record.content_digest`; it is not
+an event-stream hash. Explicit revision roots are admitted from their receipts without an
+independently supplied expected pin. A trusted replay manifest supplies expected records, but
+its authenticity and protection are the caller's responsibility.
 
+The following runnable example uses the minimal offline `FixtureProvider` in
+`tests/test_readme_streaming.py` and the checked-in Parquet fixture. From the repository root,
+install the development dependencies (`pip install -e '.[dev]'`) and run this Python block:
+
+<!-- fixture-stream-start -->
 ```python
-import os
-from datetime import date
-from pathlib import Path
-
-from joseph_api import RevisionRecord
-from joseph_dal.coverage import CoverageCell
-from joseph_dal.journal import RequestJournal
-from joseph_dal.preflight import PinInput, TrustedExtractors, preflight
-from joseph_dal_cnequity.coverage import extract_coverage
-
-root = Path(os.environ["REVISION_ROOT"])
-pin = RevisionRecord.model_validate_json(Path(os.environ["PIN_JSON"]).read_text())
-receipt = Path(os.environ["RECEIPT_JSON"]).read_text()
-output = Path(os.environ["OUTPUT_DIR"])
-assert pin.capability_id == "trading_calendar"
-readers = preflight(
-    demand={CoverageCell("trading_calendar", date(2024, 1, 2), None)},
-    source=pin.source,
-    schema_version=pin.schema_version,
-    pins=[PinInput(root, receipt, pin)],
-    extractors=TrustedExtractors({(pin.source, pin.schema_version, pin.capability_id): extract_coverage}),
-    journal=RequestJournal(output / "requests.jsonl"),
-    manifest_path=output / "manifest.json",
-    run_id="example-run",
-    request_id="example-request",
-    read_policy="strict_local",
-    on_gap="reject",
-)
-print([reader.record.revision_id for reader in readers])
+from datetime import date; from pathlib import Path; import sys; sys.path.insert(0, 'tests')
+from test_readme_streaming import FixtureProvider
+from joseph_dal.coverage import CoverageCell; from joseph_dal.preflight import SourceSpec, preflight; from joseph_dal.streaming import open_stream
+result = preflight({CoverageCell('option_bars', date(2023, 11, 1), 'X')}, SourceSpec(FixtureProvider(), revisions=(Path('tests/fixtures/option-revision'),)))
+stream = open_stream(result.revisions, 'option_bars'); events = list(iter(stream.next, None)); stream.close()
+print(result.manifest['revisions'][0]['record']['content_digest'])
 ```
+<!-- fixture-stream-end -->
 
-A pin must come from an independently trusted authority; digest verification checks integrity
-against that pin, not authenticity. Extractor registrations and adapters are trusted local code,
-not sandboxed. The cnequity extractor supports only `trading_calendar` with schema
-`cne-contract-0.25.0` and a `cnequity@` source: other capabilities do not establish coverage.
-Coverage is exact `(capability, day, symbol)` cells, isolated by source and schema; calendar cells
-have `symbol=None`, and only actual validated calendar rows count. An unverified prefix does not
-count. Calendar coverage does not establish per-symbol or market-data coverage.
-
-Preflight reuses admitted pins even for `live`; with gaps, `strict_local` or `on_gap="reject"`
-raises `GapError` without constructing an adapter. `live` and `local_first` with dispatch require
-an adapter factory. Host counters cover only calls made by preflight, not nested live activity in
-trusted callbacks. For strict-local provider discovery, every entry point must have a caller-owned
-exact distribution/version/group/name/value registration of `("file",)` before plugin loading;
-the operator must also trust the installed code. Provider admission after construction is not a
-substitute for this discovery boundary.
-
-Dispatch records `asked` durably before constructing an adapter and records verified outcomes
-when available. An interrupted request may remain unresolved; the journal is evidence, not coverage
-or an automatic replay instruction. Recompute gaps from admitted pins and use a new request ID.
-Journal locking and durability require working advisory locks and fsync; malformed or truncated
-journals fail closed. The manifest records status, gaps, pins and host counters. A successful
-strict-local run reports `strict_local_zero_host_live=true` only for these host counters;
-`nested_live_transport` and `strict_local_zero_live` are null because trusted callbacks are not
-monitored. This is a local engineering diagnostic, not a guarantee of zero nested live activity.
-Its temporary-file replacement is atomic only under filesystem rename semantics; it is
-not a transaction with the journal or publication, and a manifest write failure can mask another
-error. Use an existing parent directory and separate output paths per concurrent run.
-
-## Experimental local-first discovery
-
-`joseph_dal.preflight_cache.cached_preflight` opts into discovery separately from `preflight`.
-`CoverageCache` scans direct children of a caller-controlled retained-publication directory, using
-an explicit safe receipt name and a trusted `trusted_pin(root)` callback that obtains each complete
-pin independently of its receipt. The directory and retained revisions must be protected against
-untrusted or concurrent writers; a receipt or index is not an authentication authority. The callback
-must reject unpublished or untrusted directories. Invalid receipts and data do not establish coverage.
-`trusted_manifest_pins` can load caller-trusted successful manifests with explicit revision-ID to
-root bindings; the caller must protect and independently trust both the manifest and those bindings.
-The manifest alone does not authenticate a root, and discovery still verifies its receipt and payload.
-Conflicting records for a revision ID across trusted manifests, discovered candidates, or newly
-dispatched pins are rejected. A missing retained directory is treated as empty on cold start.
-
-The index argument names a caller-controlled directory, created if needed. DAL uses its dedicated
-`preflight-coverage-index.json` file, with format `joseph-dal.preflight-coverage-index` and version 1, as a
-disposable discovery-order hint. Missing, unreadable, or corrupt indexes are cache misses; files
-with a different or unrecognizable format are not overwritten. The format is not proof of ownership:
-the caller must reserve this path and protect the directory against external writers. Writes use a
-temporary file in the same directory and atomic replacement; concurrent cache writers are
-last-writer-wins, not a transaction or merge. The index cannot establish coverage or suppress
-scanning newly retained revisions.
-
-The caller supplies trusted extractors and a required compatibility callback that checks the fixed
-value contract (fields, adjustment, point-in-time/as-of and trading calendar), including newly
-acquired pins. These callbacks are trusted code, not sandboxed. The caller must provide `week_start`
-from the relevant trusted trading calendar; there is no natural-week default. Only requested
-cells earlier than that boundary are shared. Overlapping historical cells require a trusted comparator
-that proves equality of the overlapping values; disagreement or inability to compare fails discovery
-with both revision IDs. Explicit replay, `live`, and `strict_local` use the original preflight path.
-Progress is written to stderr, not stdout. Verified counts cover requested cells extracted from
-compatible, admitted pins whose files pass revalidation at reporting time; remaining counts requested
-cells not so verified. Counts on failure do not promise final success or a committed transaction.
-Fixture behavior does not establish real-source speed.
-
-For provider exports, `exact_calendar=True` is available only for `trading_calendar`; it checks
-row types, date bounds, conflicting duplicates and, by default, every day in the window.
-`allow_partial=True` requires exact-calendar mode and permits missing days, but not an empty result;
-only present validated rows can establish coverage. Publication stages and verifies a revision before
-an atomic no-replace rename. It requires filesystem support for `renameat2` no-replace; no fallback
-is promised. If the destination exists, the existing receipt and files must match the new pin.
-Atomic visibility is not a guarantee of crash durability or a multi-artifact transaction.
+The provider reads the admitted Parquet file via `open_verified`. Its UTC midnight timestamps
+are synthetic ordering keys derived from fixture dates, **not actual market timestamps**; the
+fixture's coverage declaration also marks its date as calendar-unverified. This example is not a
+production streaming decoder. The stream filters events to each revision's scope, requires
+timezone-aware UTC nondecreasing timestamps, and must be closed by the caller. Trusted provider
+code is not sandboxed.
 
 Boundaries:
 

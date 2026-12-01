@@ -164,3 +164,18 @@ def test_conflicting_calendar_rows_fail_closed(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError):
         extract_coverage(rev)
+
+
+def test_calendar_coverage_does_not_read_parquet_into_memory(tmp_path, monkeypatch):
+    from joseph_dal.verify import AdmittedRevision
+
+    day = date(2024, 1, 2)
+    rev = admitted(
+        tmp_path, "trading_calendar", pa.table({"trade_date": [day], "is_trading": [True]})
+    )
+
+    def refuse(self, name):
+        raise AssertionError("whole-file read forbidden")
+
+    monkeypatch.setattr(AdmittedRevision, "read_bytes", refuse)
+    assert extract_coverage(rev).cells == frozenset({CoverageCell("trading_calendar", day, None)})

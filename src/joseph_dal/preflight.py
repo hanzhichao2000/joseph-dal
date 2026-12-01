@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,7 @@ from typing import Any, cast
 from joseph_api import RevisionRecord
 
 from joseph_dal.coverage import Coverage, CoverageCell, coverage_gaps
+from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.journal import Cell, RequestJournal
 from joseph_dal.verify import AdmittedRevision, admit_revision
 
@@ -92,7 +95,7 @@ def _strict_local_counts_valid(counters: Mapping[str, int]) -> bool:
     return all(type(counters.get(key)) is int and counters[key] == 0 for key in keys)
 
 
-def preflight(
+def _legacy_preflight(
     *,
     demand: Iterable[CoverageCell],
     source: str,
@@ -167,7 +170,7 @@ def preflight(
                 raise GapError(gaps)
         for reader in readers:
             for entry in reader.record.files:
-                reader.read_bytes(entry.path)
+                reader.verify_file(entry.path)
         if read_policy == "strict_local" and not _strict_local_counts_valid(counters):
             raise ValueError("strict-local host counts unavailable or nonzero")
         status = "success"
@@ -195,4 +198,361 @@ def preflight(
             "reused_pins": [json.loads(item.pin.to_json()) for item in reused],
             "new_pins": [json.loads(item.pin.to_json()) for item in new],
         }
-        _persist(manifest_path, manifest)
+        original_error = sys.exception()
+        try:
+            _persist(manifest_path, manifest)
+        except BaseException as persistence_error:
+            if original_error is None:
+                raise
+            original_error.add_note(f"Failed to persist preflight evidence: {persistence_error!r}")
+
+
+@dataclass(frozen=True)
+class SourceSpec:
+    source: Any
+    revisions: tuple[Path, ...] = ()
+    manifest: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class PreflightResult:
+    revisions: tuple[Any, ...]
+    journal: list[dict[str, Any]]
+    manifest: dict[str, Any]
+
+
+def preflight(demand: Iterable[CoverageCell], source: SourceSpec | Any) -> PreflightResult:
+    return _preflight(demand, source)
+
+
+def _preflight(
+    demand: Iterable[CoverageCell], source: SourceSpec | Any, cache_dir: Path | None = None
+) -> PreflightResult:
+    from types import SimpleNamespace
+
+    from joseph_dal.streaming import ScopedRevision
+    from joseph_dal.verify import admit_receipt_file
+
+    requested = frozenset(demand)
+    supplied = source if isinstance(source, SourceSpec) else SourceSpec(source)
+    provider = supplied.source
+    capabilities = {cell.capability_id for cell in requested}
+    if len(capabilities) > 1:
+        raise ValueError("demand capability mismatch")
+    spec = SimpleNamespace(
+        source=getattr(provider, "source", getattr(provider, "provider_id", None)),
+        schema_version=getattr(provider, "schema_version", "1"),
+        capability_id=next(iter(capabilities), getattr(provider, "capability_id", "")),
+        provider=provider,
+        revisions=supplied.revisions,
+        manifest=supplied.manifest,
+        receipt_name=getattr(provider, "receipt_name", "receipt.json"),
+        read_policy=getattr(provider, "read_policy", "live"),
+        on_gap=getattr(provider, "on_gap", "dispatch"),
+        work_dir=getattr(provider, "work_dir", None),
+        cache_dir=cache_dir,
+    )
+    scoped: list[Any] = []
+    remaining = set(requested)
+    counters: dict[str, int] = {
+        "constructor_attempts": 0,
+        "constructor_successes": 0,
+        "dispatch_attempts": 0,
+        "dispatch_successes": 0,
+    }
+    manifest: dict[str, Any] = {
+        "status": "failure",
+        "revisions": [],
+        "source": spec.source,
+        "schema_version": spec.schema_version,
+        "capability_id": spec.capability_id,
+        "read_policy": spec.read_policy,
+        "demand": _cells(requested),
+        "host_counters": counters,
+        "nested_live_transport": None,
+        "strict_local_zero_host_live": None,
+        "strict_local_zero_live": None,
+    }
+    journal: list[dict[str, Any]] = []
+    pending_request: tuple[RequestJournal, str, frozenset[CoverageCell]] | None = None
+    try:
+        if spec.read_policy not in ("live", "local_first", "strict_local"):
+            raise ValueError("invalid read policy")
+        if spec.on_gap not in ("dispatch", "reject"):
+            raise ValueError("invalid gap policy")
+        if any(cell.capability_id != spec.capability_id for cell in requested):
+            raise ValueError("demand capability mismatch")
+        if spec.manifest is not None and spec.revisions:
+            raise ValueError("manifest and revisions are mutually exclusive")
+        replay_rows = spec.manifest.get("revisions") if spec.manifest is not None else None
+        if spec.manifest is not None and (
+            spec.manifest.get("status") != "success" or not isinstance(replay_rows, list)
+        ):
+            raise ValueError("invalid replay manifest")
+        inputs: list[dict[str, Any]] = (
+            replay_rows if replay_rows is not None else [{"root": str(p)} for p in spec.revisions]
+        )
+        if spec.manifest is not None and any(
+            spec.manifest.get(key) != value
+            for key, value in (
+                ("source", spec.source),
+                ("schema_version", spec.schema_version),
+                ("capability_id", spec.capability_id),
+                ("demand", _cells(requested)),
+            )
+        ):
+            raise ValueError("manifest identity or demand mismatch")
+        replay_scopes: list[frozenset[CoverageCell]] = []
+        if replay_rows is not None:
+            from datetime import date
+
+            for row in replay_rows:
+                if (
+                    not isinstance(row, dict)
+                    or set(row) != {"root", "record", "scope"}
+                    or not isinstance(row["root"], str)
+                    or not row["root"]
+                    or not isinstance(row["record"], dict)
+                    or not isinstance(row["scope"], list)
+                    or not row["scope"]
+                ):
+                    raise ValueError("invalid manifest revision")
+                RevisionRecord.model_validate(row["record"])
+                raw_scope = row["scope"]
+                if any(
+                    not isinstance(c, dict)
+                    or set(c) != {"capability_id", "day", "symbol"}
+                    or not isinstance(c["capability_id"], str)
+                    or (c["day"] is not None and not isinstance(c["day"], str))
+                    or (c["symbol"] is not None and not isinstance(c["symbol"], str))
+                    for c in raw_scope
+                ):
+                    raise ValueError("invalid manifest scope")
+                replay_scope = frozenset(
+                    CoverageCell(
+                        c["capability_id"],
+                        date.fromisoformat(c["day"]) if c["day"] else None,
+                        c["symbol"],
+                    )
+                    for c in raw_scope
+                )
+                if (
+                    len(replay_scope) != len(raw_scope)
+                    or _cells(replay_scope) != raw_scope
+                    or not replay_scope <= requested
+                ):
+                    raise ValueError("invalid manifest scope")
+                replay_scopes.append(replay_scope)
+        boundary = None
+        if (
+            spec.cache_dir is not None
+            and spec.read_policy == "local_first"
+            and replay_rows is None
+            and not spec.revisions
+        ):
+            from datetime import date
+
+            authority = getattr(spec.provider, "closed_week_before", None)
+            boundary = authority() if authority is not None else None
+            if type(boundary) is not date:
+                raise ValueError("reliable closed week boundary required")
+            if any(cell.day is None for cell in requested):
+                raise ValueError("cache requires dated demand")
+            if spec.cache_dir.exists():
+                for root in sorted(spec.cache_dir.iterdir()):
+                    if root.is_symlink() or not root.is_dir() or root.name.startswith("."):
+                        continue
+                    try:
+                        candidate = admit_receipt_file(root, spec.receipt_name)
+                        if (
+                            candidate.record.source,
+                            candidate.record.schema_version,
+                            candidate.record.capability_id,
+                        ) != (spec.source, spec.schema_version, spec.capability_id):
+                            continue
+                        if spec.provider.compatible(candidate) is not True:
+                            continue
+                        candidate_coverage = spec.provider.coverage(candidate)
+                        if (candidate_coverage.source, candidate_coverage.schema_version) != (
+                            spec.source,
+                            spec.schema_version,
+                        ) or not candidate_coverage.supported:
+                            continue
+                        eligible = frozenset(
+                            c
+                            for c in candidate_coverage.cells & requested
+                            if c.day is not None
+                            and c.day < boundary
+                            and c.capability_id == spec.capability_id
+                        )
+                        if eligible:
+                            scoped.append(ScopedRevision(candidate, eligible, spec.provider))
+                            remaining.difference_update(eligible)
+                            manifest["revisions"].append(
+                                {
+                                    "root": str(root),
+                                    "record": json.loads(candidate.record.to_json()),
+                                    "scope": _cells(eligible),
+                                }
+                            )
+                    except (
+                        OSError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        AttributeError,
+                        RevisionVerificationError,
+                    ):
+                        continue
+            print(
+                f"preflight reused={len(requested - remaining)} remaining={len(remaining)}",
+                file=sys.stderr,
+            )
+        for index, row in enumerate(inputs):
+            root = Path(row["root"])
+            expected = (
+                RevisionRecord.model_validate(row["record"]) if replay_rows is not None else None
+            )
+            reader = admit_receipt_file(root, spec.receipt_name, expected)
+            record = reader.record
+            if (record.source, record.schema_version, record.capability_id) != (
+                spec.source,
+                spec.schema_version,
+                spec.capability_id,
+            ):
+                raise ValueError("revision identity mismatch")
+            compatible = getattr(spec.provider, "compatible", None)
+            if compatible is not None and compatible(reader) is not True:
+                raise ValueError("incompatible revision")
+            value = spec.provider.coverage(reader)
+            if (value.source, value.schema_version) != (spec.source, spec.schema_version) or any(
+                cell.capability_id != spec.capability_id for cell in value.cells
+            ):
+                raise ValueError("coverage identity mismatch")
+            cells = value.cells & requested if value.supported else frozenset()
+            if replay_rows is not None:
+                replay_scope = replay_scopes[index]
+                if not replay_scope <= cells:
+                    raise ValueError("manifest scope mismatch")
+                cells = replay_scope
+            if cells:
+                scoped.append(ScopedRevision(reader, frozenset(cells), spec.provider))
+                remaining.difference_update(cells)
+                manifest["revisions"].append(
+                    {
+                        "root": str(root),
+                        "record": json.loads(record.to_json()),
+                        "scope": _cells(cells),
+                    }
+                )
+        if remaining and replay_rows is not None:
+            raise GapError(remaining)
+        if remaining and spec.read_policy != "strict_local" and spec.on_gap == "dispatch":
+            if spec.work_dir is None:
+                raise ValueError("work_dir required for acquisition")
+            spec.work_dir.mkdir(parents=True, exist_ok=True)
+            durable = RequestJournal(spec.work_dir / "journal.jsonl")
+            asked = frozenset(remaining)
+            run_id = uuid.uuid4().hex
+            durable.asked(run_id, "request", cast(Iterable[Cell], asked))
+            journal = durable.events()
+            pending_request = (durable, run_id, asked)
+            counters["dispatch_attempts"] = 1
+            acquired = spec.provider.acquire(asked)
+            for root in acquired:
+                reader = admit_receipt_file(root, spec.receipt_name)
+                record = reader.record
+                if (record.source, record.schema_version, record.capability_id) != (
+                    spec.source,
+                    spec.schema_version,
+                    spec.capability_id,
+                ):
+                    raise ValueError("revision identity mismatch")
+                compatible = getattr(spec.provider, "compatible", None)
+                if compatible is not None and compatible(reader) is not True:
+                    raise ValueError("incompatible revision")
+                value = spec.provider.coverage(reader)
+                if (value.source, value.schema_version) != (
+                    spec.source,
+                    spec.schema_version,
+                ) or any(cell.capability_id != spec.capability_id for cell in value.cells):
+                    raise ValueError("coverage identity mismatch")
+                cells = value.cells & asked if value.supported else frozenset()
+                if cells:
+                    scoped.append(ScopedRevision(reader, frozenset(cells), spec.provider))
+                    remaining.difference_update(cells)
+                    manifest["revisions"].append(
+                        {
+                            "root": str(root),
+                            "record": json.loads(record.to_json()),
+                            "scope": _cells(cells),
+                        }
+                    )
+            counters["dispatch_successes"] = 1
+        for item in scoped:
+            for entry in item.revision.record.files:
+                item.revision.verify_file(entry.path)
+        if pending_request is not None:
+            durable, run_id, asked = pending_request
+            pending_request = None
+            durable.outcome(run_id, "request", cast(Iterable[Cell], asked - remaining))
+            journal = durable.events()
+        if remaining:
+            raise GapError(remaining)
+        if spec.read_policy == "strict_local":
+            if not _strict_local_counts_valid(counters):
+                raise ValueError("strict-local host counts unavailable or nonzero")
+            manifest["strict_local_zero_host_live"] = True
+        manifest["status"] = "success"
+        manifest["gaps"] = _cells(remaining)
+        if spec.work_dir is not None:
+            spec.work_dir.mkdir(parents=True, exist_ok=True)
+            _persist(spec.work_dir / "manifest.json", manifest)
+        print(
+            f"preflight verified={len(requested - remaining)} remaining={len(remaining)}",
+            file=sys.stderr,
+        )
+        return PreflightResult(tuple(scoped), journal, manifest)
+    except BaseException as exc:
+        verified: set[CoverageCell] = set()
+        verified_rows = []
+        for item, row in zip(scoped, manifest["revisions"]):
+            try:
+                for entry in item.revision.record.files:
+                    item.revision.verify_file(entry.path)
+                verified.update(item.scope)
+                verified_rows.append(row)
+            except BaseException as evidence_error:  # noqa: BLE001
+                exc.add_note(f"Failed to verify partial revision: {evidence_error!r}")
+        remaining = set(requested - verified)
+        manifest["revisions"] = verified_rows
+        if pending_request is not None:
+            durable, run_id, asked = pending_request
+            try:
+                if verified & asked:
+                    durable.outcome(run_id, "request", cast(Iterable[Cell], verified & asked))
+                    journal = durable.events()
+            except BaseException as evidence_error:  # noqa: BLE001
+                exc.add_note(f"Failed to record partial acquisition: {evidence_error!r}")
+        manifest["status"] = "failure"
+        try:
+            manifest["error"] = type(exc).__name__
+            manifest["gaps"] = _cells(remaining)
+            if spec.work_dir is not None:
+                spec.work_dir.mkdir(parents=True, exist_ok=True)
+                _persist(spec.work_dir / "manifest.json", manifest)
+        except BaseException as evidence_error:  # noqa: BLE001
+            exc.add_note(f"Failed to persist preflight evidence: {evidence_error!r}")
+        try:
+            print(
+                f"preflight verified={len(requested - remaining)} remaining={len(remaining)}",
+                file=sys.stderr,
+            )
+        except BaseException as progress_error:  # noqa: BLE001
+            exc.add_note(f"Failed to report preflight progress: {progress_error!r}")
+        try:
+            exc.journal = journal  # type: ignore[attr-defined]
+            exc.manifest = manifest  # type: ignore[attr-defined]
+        except BaseException as evidence_error:  # noqa: BLE001
+            exc.add_note(f"Failed to attach preflight evidence: {evidence_error!r}")
+        raise

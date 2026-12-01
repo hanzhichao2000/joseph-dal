@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
-from io import BytesIO
 
 import pyarrow.parquet as pq
 
@@ -34,15 +33,21 @@ def extract_coverage(revision: AdmittedRevision) -> Coverage:
     if not parquet_files:
         return empty
     for path in parquet_files:
-        table = pq.read_table(
-            BytesIO(revision.read_bytes(path)), columns=["trade_date", "is_trading"]
-        )
-        for day, flag in zip(table.column(0).to_pylist(), table.column(1).to_pylist(), strict=True):
-            if not isinstance(day, date) or isinstance(day, datetime) or not isinstance(flag, bool):
-                raise TypeError("invalid calendar row")
-            if day in days and days[day] != flag:
-                raise ValueError("conflicting calendar rows")
-            days[day] = flag
+        with revision.open_verified(path) as source:
+            parquet = pq.ParquetFile(source)
+            for batch in parquet.iter_batches(columns=["trade_date", "is_trading"]):
+                for day, flag in zip(
+                    batch.column(0).to_pylist(), batch.column(1).to_pylist(), strict=True
+                ):
+                    if (
+                        not isinstance(day, date)
+                        or isinstance(day, datetime)
+                        or not isinstance(flag, bool)
+                    ):
+                        raise TypeError("invalid calendar row")
+                    if day in days and days[day] != flag:
+                        raise ValueError("conflicting calendar rows")
+                    days[day] = flag
     cells = frozenset(
         CoverageCell(record.capability_id, day, None)
         for day in days
