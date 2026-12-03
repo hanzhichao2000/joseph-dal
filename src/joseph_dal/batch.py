@@ -1,4 +1,4 @@
-"""Distribution-scoped preflight without eager provider activation."""
+"""Preflight for selected plugin modules without eager provider activation."""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from hashlib import sha256
-from importlib.metadata import EntryPoint
 from inspect import getattr_static
 from pathlib import Path
 from re import fullmatch
+from types import ModuleType
 from typing import Any, cast
 
 from joseph_api import AuthDeclaration
@@ -22,16 +22,10 @@ from joseph_dal.exceptions import (
     ProviderDiscoveryError,
     UnsupportedDemand,
 )
-from joseph_dal.host import (
-    TransportKey,
-    _construct_declaring,
-    _transport_key,
-    scoped_entry_points,
-)
+from joseph_dal.host import _construct_declaring
 from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, preflight
 from joseph_dal.preflight_cache import cached_preflight
 from joseph_dal.protocols import (
-    PROVIDER_ENTRY_POINT_GROUP,
     AuthDeclaring,
     CapabilityDeclaration,
     OnGap,
@@ -42,7 +36,7 @@ from joseph_dal.verify import AdmittedRevision
 
 
 def _validate_provider_id(name: str) -> None:
-    if fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None:
+    if not isinstance(name, str) or fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None:
         raise ProviderDiscoveryError(f"invalid batch provider ID {name!r}")
 
 
@@ -53,9 +47,9 @@ def _check_cache_namespace(path: Path) -> None:
 
 @dataclass(frozen=True)
 class BatchProviderRegistration:
-    """Installed declaration plus caller-owned admission settings for later acquisition."""
+    """Provider declaration plus caller-owned admission settings for later acquisition."""
 
-    entry: EntryPoint
+    provider_id: str
     provider: type[Any]
     transports: tuple[Transport, ...]
     capabilities: Mapping[str, CapabilityDeclaration]
@@ -68,11 +62,11 @@ class BatchProviderRegistration:
         if read_policy == "strict_local" and (
             not self.trusted_local or self.transports != ("file",)
         ):
-            raise LiveTransportRefused(self.entry.name)
+            raise LiveTransportRefused(self.provider_id)
         try:
             if isinstance(self.provider, AuthDeclaring):
                 return _construct_declaring(
-                    self.entry.name,
+                    self.provider_id,
                     self.provider,
                     read_policy,
                     {},
@@ -83,35 +77,37 @@ class BatchProviderRegistration:
             return self.provider()
         except Exception as exc:  # noqa: BLE001
             raise DalHostError(
-                f"provider {self.entry.name!r} could not activate ({type(exc).__name__})"
+                f"provider {self.provider_id!r} could not activate ({type(exc).__name__})"
             ) from None
 
 
 def discover_batch_providers(
-    distributions: Sequence[str],
+    modules: Sequence[ModuleType],
     *,
-    transport_registry: Mapping[TransportKey, tuple[Transport, ...]] | None = None,
+    trusted_local_providers: Mapping[str, type[Any]] | None = None,
     registry: Registry | None = None,
     explicit: Mapping[str, str] | None = None,
     controlled: bool = False,
 ) -> dict[str, BatchProviderRegistration]:
-    """Load declarations from named packages without resolving auth or constructing providers."""
-    entries = scoped_entry_points(distributions, PROVIDER_ENTRY_POINT_GROUP)
-    for name in entries:
-        _validate_provider_id(name)
+    """Read selected modules' DAL_PROVIDERS mappings without activating providers."""
+    exports: dict[str, type[Any]] = {}
+    for module in modules:
+        entries = vars(module).get("DAL_PROVIDERS", {})
+        if not isinstance(entries, Mapping):
+            raise ProviderDiscoveryError(f"{module.__name__!r} DAL_PROVIDERS must be a mapping")
+        for name, provider in entries.items():
+            _validate_provider_id(name)
+            if name in exports:
+                raise ProviderDiscoveryError(f"conflicting batch provider registration {name!r}")
+            if not isinstance(provider, type) or getattr(provider, "provider_id", None) != name:
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} must register a class with a matching provider_id"
+                )
+            exports[name] = provider
+
     providers: dict[str, BatchProviderRegistration] = {}
     declarations: dict[str, AuthDeclaration] = {}
-    for name, entry in entries.items():
-        try:
-            provider = entry.load()
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderDiscoveryError(
-                f"provider {name!r} failed to load ({type(exc).__name__})"
-            ) from None
-        if not isinstance(provider, type) or getattr(provider, "provider_id", None) != name:
-            raise ProviderDiscoveryError(
-                f"provider {name!r} must register a class with a matching provider_id"
-            )
+    for name, provider in exports.items():
         capabilities = getattr(provider, "capabilities", None)
         transports = getattr(provider, "transports", None)
         if (
@@ -135,18 +131,15 @@ def discover_batch_providers(
                     f"provider {name!r} has conflicting credential declarations"
                 )
             declarations[auth.provider] = auth
-        key = _transport_key(entry)
         providers[name] = BatchProviderRegistration(
-            entry,
+            name,
             provider,
             transports,
             capabilities_by_id,
             registry,
             explicit,
             controlled,
-            key is not None
-            and transport_registry is not None
-            and transport_registry.get(key) == ("file",),
+            trusted_local_providers is not None and trusted_local_providers.get(name) is provider,
         )
     return providers
 
@@ -181,7 +174,7 @@ class _BatchSource:
             descriptor = getattr_static(self.registration.provider, method, None)
             if not isinstance(descriptor, (staticmethod, classmethod)):
                 raise ProviderDiscoveryError(
-                    f"provider {self.registration.entry.name!r} requires an offline {method} method"
+                    f"provider {self.registration.provider_id!r} requires an offline {method} method"
                 )
 
     def closed_week_before(self) -> date:
@@ -194,7 +187,7 @@ class _BatchSource:
             raise self._failed("compatibility check", exc) from None
         if type(compatible) is not bool:
             raise DalHostError(
-                f"provider {self.registration.entry.name!r} returned invalid compatibility"
+                f"provider {self.registration.provider_id!r} returned invalid compatibility"
             )
         return compatible
 
@@ -208,7 +201,7 @@ class _BatchSource:
             or any(cell.capability_id != self.declaration.capability_id for cell in value.cells)
         ):
             raise DalHostError(
-                f"provider {self.registration.entry.name!r} returned invalid coverage"
+                f"provider {self.registration.provider_id!r} returned invalid coverage"
             )
         return value
 
@@ -227,7 +220,7 @@ class _BatchSource:
         acquire = getattr(provider, "acquire", None)
         if not callable(acquire):
             raise ProviderDiscoveryError(
-                f"provider {self.registration.entry.name!r} requires an acquire method"
+                f"provider {self.registration.provider_id!r} requires an acquire method"
             )
         try:
             roots = tuple(acquire(demand, target_dir=self.target_dir))
@@ -244,13 +237,13 @@ class _BatchSource:
             for root in roots
         ):
             raise DalHostError(
-                f"provider {self.registration.entry.name!r} returned a revision outside its cache layout"
+                f"provider {self.registration.provider_id!r} returned a revision outside its cache layout"
             )
         yield from sorted(self.target_dir / root.name for root in roots)
 
     def _failed(self, operation: str, error: Exception) -> DalHostError:
         return DalHostError(
-            f"provider {self.registration.entry.name!r} failed {operation} ({type(error).__name__})"
+            f"provider {self.registration.provider_id!r} failed {operation} ({type(error).__name__})"
         )
 
 

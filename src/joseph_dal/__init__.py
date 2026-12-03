@@ -1,4 +1,4 @@
-"""joseph-dal: contract-only DAL host. Imports no provider; discovers them by entry points."""
+"""joseph-dal: contract-only DAL host."""
 
 from joseph_dal.batch import BatchProviderRegistration, discover_batch_providers, select_preflight
 from joseph_dal.coverage import CoverageCell
@@ -9,7 +9,7 @@ from joseph_dal.exceptions import (
     RevisionVerificationError,
     UnsupportedDemand,
 )
-from joseph_dal.host import admit, discover_providers, locate, scoped_entry_points
+from joseph_dal.host import admit, discover_providers, locate
 from joseph_dal.protocols import (
     PROVIDER_ENTRY_POINT_GROUP,
     AuthDeclaring,
@@ -50,7 +50,6 @@ __all__ = [
     "discover_providers",
     "locate",
     "publish_revision",
-    "scoped_entry_points",
     "select_preflight",
     "verify_revision",
 ]

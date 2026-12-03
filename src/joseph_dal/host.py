@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from importlib.metadata import EntryPoint, PackageNotFoundError, distribution, entry_points
+from collections.abc import Mapping
+from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from typing import cast
 
@@ -21,25 +21,6 @@ from joseph_dal.protocols import (
 )
 
 TransportKey = tuple[str, str, str, str, str]
-
-
-def scoped_entry_points(distributions: Sequence[str], group: str) -> dict[str, EntryPoint]:
-    """Read registrations from named installed distributions without loading any entry point."""
-    selected: dict[str, EntryPoint] = {}
-    for name in distributions:
-        try:
-            installed = distribution(name)
-        except PackageNotFoundError:
-            raise ProviderDiscoveryError(
-                f"selected distribution {name!r} is not installed"
-            ) from None
-        for entry in installed.entry_points.select(group=group):
-            if entry.name in selected:
-                raise ProviderDiscoveryError(
-                    f"conflicting registration {entry.name!r} in entry-point group {group!r}"
-                )
-            selected[entry.name] = entry
-    return selected
 
 
 def discover_providers(
@@ -168,4 +149,4 @@ def locate(record: RevisionRecord, root: Path) -> Path:
     return root / record.files[0].path
 
 
-__all__ = ["admit", "discover_providers", "locate", "scoped_entry_points"]
+__all__ = ["admit", "discover_providers", "locate"]

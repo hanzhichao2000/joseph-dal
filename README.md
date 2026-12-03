@@ -107,14 +107,17 @@ code is not sandboxed.
 
 ### Scoped batch preflight
 
-`discover_providers()` remains the eager entry point. To defer activation, call
-`discover_batch_providers(["installed-provider-distribution"])` and pass the returned registrations
-to `select_preflight(demand, provider_ids, registrations, work_dir=..., cache_dir=...)`. Discovery
-examines only the named installed distributions and checks registration names before loading any
-entry point. The result contains the selected provider ID and the standard preflight result.
+`discover_providers()` uses installed entry points for eager discovery. For Batch,
+the caller imports the explicitly selected Python modules and passes them to
+`discover_batch_providers(modules)`. DAL checks their `DAL_PROVIDERS` mappings without
+constructing a provider. Only modules that supply providers need to export this mapping.
+Pass the returned registrations to
+`select_preflight(demand, provider_ids, registrations, work_dir=..., cache_dir=...)` and receive
+the selected provider ID and its preflight result.
 
-A batch provider entry point registers a class with a matching `provider_id` and class-level
-`capabilities` and `transports`. Batch providers expose `compatible(revision)`,
+A provider module exports a mapping such as `DAL_PROVIDERS = {"example": ExampleProvider}`.
+Each class declares the matching `provider_id`, as well as class-level `capabilities` and
+`transports`. Batch providers expose `compatible(revision)`,
 `coverage(revision)`, `iter_events(revision, capability)`, and, for cache discovery,
 `closed_week_before()` as static or class methods. These are offline operations over verified
 files and local calendar declarations. For acquisition the host resolves any declared auth
@@ -149,7 +152,7 @@ separate observation.
 
 Boundaries:
 
-- The host imports no provider plugin; providers are discovered by entry points.
+- Batch consumes the caller's selected modules. Eager discovery uses installed entry points.
 - Provider declarations identify the sources available for point-in-time margin and commission data.
 - Keep run manifests and generated reports out of this repository.
 - Public contracts: https://github.com/hanzhichao2000/joseph-docs-public

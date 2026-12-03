@@ -3,15 +3,13 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, time
 from hashlib import sha256
-from importlib.metadata import EntryPoint, EntryPoints, PackageNotFoundError
-from types import SimpleNamespace
+from types import ModuleType
 
 import pytest
 from joseph_api import AuthDeclaration
 from test_preflight import CELL, OTHER, revision
 
 from joseph_dal import (
-    PROVIDER_ENTRY_POINT_GROUP,
     CapabilityDeclaration,
     CoverageCell,
     DalHostError,
@@ -25,6 +23,12 @@ from joseph_dal import (
 from joseph_dal.coverage import Coverage
 from joseph_dal.preflight import GapError
 from joseph_dal.streaming import open_stream
+
+
+def _module(name, providers):
+    module = ModuleType(name)
+    module.DAL_PROVIDERS = providers
+    return module
 
 
 def _namespace(cache, provider):
@@ -92,51 +96,58 @@ def plugins(monkeypatch):
         provider_id = "secondary"
         capabilities = (Preferred.capabilities[0].model_copy(update={"source": "secondary"}),)
 
-    def _distribute(name):
-        by_package = {"preferred": Preferred, "secondary": Secondary, "duplicate": Preferred}
-        if name == "malformed":
-            entry = EntryPoint("../escape", "fixture:malformed", PROVIDER_ENTRY_POINT_GROUP)
-            return SimpleNamespace(entry_points=EntryPoints([entry]))
-        if name not in by_package:
-            raise PackageNotFoundError(name)
-        cls = by_package[name]
-        entry = EntryPoint(cls.provider_id, f"fixture:{name}", PROVIDER_ENTRY_POINT_GROUP)
-        return SimpleNamespace(entry_points=EntryPoints([entry]))
-
-    def _load(entry):
-        calls.append((entry.name, "load"))
-        return Preferred if entry.name == "preferred" else Secondary
-
     def _resolve_auth(*args, **kwargs):
         calls.append(("preferred", "credentials"))
         return object()
 
-    monkeypatch.setattr(host, "distribution", _distribute)
-    monkeypatch.setattr(EntryPoint, "load", _load)
     monkeypatch.setattr(host, "resolve_auth", _resolve_auth)
-    return Preferred, calls
+    modules = (
+        _module("preferred_plugin", {"preferred": Preferred}),
+        _module("secondary_plugin", {"secondary": Secondary}),
+    )
+    return modules, calls
 
 
-def test_scope_selection_validates_metadata_before_loading(plugins):
-    _, calls = plugins
-    with pytest.raises(ProviderDiscoveryError, match="not installed"):
-        discover_batch_providers(["preferred", "missing"])
-    with pytest.raises(ProviderDiscoveryError, match="conflicting registration"):
-        discover_batch_providers(["preferred", "duplicate"])
+def test_scope_selection_validates_module_metadata_without_activation(plugins):
+    modules, calls = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
+    duplicate = _module("duplicate_plugin", {"preferred": preferred})
+    with pytest.raises(ProviderDiscoveryError, match="conflicting batch provider registration"):
+        discover_batch_providers([modules[0], duplicate])
+    malformed = _module("malformed_plugin", {"../escape": preferred})
     with pytest.raises(ProviderDiscoveryError, match="invalid batch provider ID"):
-        discover_batch_providers(["preferred", "malformed"])
+        discover_batch_providers([modules[0], malformed])
+    with pytest.raises(ProviderDiscoveryError, match="DAL_PROVIDERS must be a mapping"):
+        discover_batch_providers([modules[0], _module("invalid_export", None)])
+    with pytest.raises(ProviderDiscoveryError, match="must register a class with"):
+        discover_batch_providers([_module("invalid_class", {"preferred": object()})])
+    assert set(discover_batch_providers([modules[0], ModuleType("strategy_only")])) == {"preferred"}
     assert calls == []
-    assert set(discover_batch_providers(["preferred"])) == {"preferred"}
-    assert calls == [("preferred", "load")]
+
+
+def test_strict_local_trust_is_tied_to_the_provider_class():
+    class LocalProvider:
+        provider_id = "local"
+        capabilities = ()
+        transports = ("file",)
+
+    module = _module("local_plugin", {"local": LocalProvider})
+    registrations = discover_batch_providers([module], trusted_local_providers={"local": object})
+    with pytest.raises(LiveTransportRefused):
+        registrations["local"].activate("strict_local")
+    registrations = discover_batch_providers(
+        [module], trusted_local_providers={"local": LocalProvider}
+    )
+    assert isinstance(registrations["local"].activate("strict_local"), LocalProvider)
 
 
 def test_preferred_gap_wins_over_secondary_cache_and_warm_stays_offline(plugins, tmp_path):
-    _, calls = plugins
+    modules, calls = plugins
     cache = tmp_path / "cache"
     cache.mkdir()
     _publish(_namespace(cache, "preferred"), "preferred", {CELL})
     _publish(_namespace(cache, "secondary"), "secondary", {CELL, OTHER})
-    providers = discover_batch_providers(["preferred", "secondary"])
+    providers = discover_batch_providers(modules)
     calls.clear()
 
     def run(directory):
@@ -193,7 +204,8 @@ def test_preferred_gap_wins_over_secondary_cache_and_warm_stays_offline(plugins,
 
 @pytest.mark.parametrize("failure", [UnsupportedDemand, GapError, TimeoutError, PermissionError])
 def test_fallback_only_on_explicit_unavailability(plugins, tmp_path, monkeypatch, failure):
-    preferred, calls = plugins
+    modules, calls = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
     cache = tmp_path / "cache"
     cache.mkdir()
     _publish(_namespace(cache, "preferred"), "preferred", {CELL})
@@ -204,7 +216,7 @@ def test_fallback_only_on_explicit_unavailability(plugins, tmp_path, monkeypatch
         raise failure(demand)
 
     monkeypatch.setattr(preferred, "acquire", unavailable)
-    providers = discover_batch_providers(["preferred", "secondary"])
+    providers = discover_batch_providers(modules)
 
     def run():
         return select_preflight(
@@ -226,7 +238,8 @@ def test_fallback_only_on_explicit_unavailability(plugins, tmp_path, monkeypatch
 
 
 def test_invalid_cached_provider_payload_does_not_fall_through(plugins, tmp_path, monkeypatch):
-    preferred, calls = plugins
+    modules, calls = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
 
     def invalid(revision):
         raise ValueError("sensitive input details")
@@ -235,7 +248,7 @@ def test_invalid_cached_provider_payload_does_not_fall_through(plugins, tmp_path
     cache = tmp_path / "cache"
     cache.mkdir()
     _publish(_namespace(cache, "preferred"), "preferred", {CELL})
-    providers = discover_batch_providers(["preferred", "secondary"])
+    providers = discover_batch_providers(modules)
     calls.clear()
     with pytest.raises(DalHostError, match="failed coverage check") as error:
         select_preflight(
@@ -250,12 +263,12 @@ def test_invalid_cached_provider_payload_does_not_fall_through(plugins, tmp_path
 
 
 def test_provider_ids_cannot_claim_other_providers_cache(plugins, tmp_path, monkeypatch):
-    preferred, calls = plugins
+    modules, calls = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
     monkeypatch.setattr(preferred, "acquire", lambda *args, **kwargs: [])
-    providers = discover_batch_providers(["preferred", "secondary"])
-    secondary = providers["secondary"].provider
+    secondary = modules[1].DAL_PROVIDERS["secondary"]
     monkeypatch.setattr(secondary, "capabilities", preferred.capabilities)
-    providers = discover_batch_providers(["preferred", "secondary"])
+    providers = discover_batch_providers(modules)
     calls.clear()
     cache = tmp_path / "cache"
     secondary_revision = _publish(_namespace(cache, "secondary"), "preferred", {CELL})
@@ -274,13 +287,13 @@ def test_provider_ids_cannot_claim_other_providers_cache(plugins, tmp_path, monk
 
 
 def test_cache_namespace_refuses_symlink_before_activation(plugins, tmp_path):
-    _, calls = plugins
+    modules, calls = plugins
     cache = tmp_path / "cache"
     cache.mkdir()
     target = tmp_path / "other-namespace"
     _publish(target, "preferred", {CELL})
     _namespace(cache, "preferred").symlink_to(target, target_is_directory=True)
-    providers = discover_batch_providers(["preferred"])
+    providers = discover_batch_providers(modules[:1])
     calls.clear()
 
     with pytest.raises(DalHostError, match="cache namespace must be a real directory"):
@@ -291,13 +304,14 @@ def test_cache_namespace_refuses_symlink_before_activation(plugins, tmp_path):
 
 
 def test_acquired_revision_order_matches_warm_cache(plugins, tmp_path, monkeypatch):
-    preferred, _ = plugins
+    modules, _ = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
 
     def reversed_revisions(self, demand, *, target_dir):
         return [_publish(target_dir, "preferred", {cell}) for cell in (OTHER, CELL)]
 
     monkeypatch.setattr(preferred, "acquire", reversed_revisions)
-    providers = discover_batch_providers(["preferred"])
+    providers = discover_batch_providers(modules[:1])
     cache = tmp_path / "cache"
     results = [
         select_preflight(
@@ -309,7 +323,8 @@ def test_acquired_revision_order_matches_warm_cache(plugins, tmp_path, monkeypat
 
 
 def test_acquisition_cannot_replace_retained_cells(plugins, tmp_path, monkeypatch):
-    preferred, _ = plugins
+    modules, _ = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
     cache = tmp_path / "cache"
     _publish(_namespace(cache, "preferred"), "preferred", {CELL})
 
@@ -317,7 +332,7 @@ def test_acquisition_cannot_replace_retained_cells(plugins, tmp_path, monkeypatc
         return [_publish(target_dir, "preferred", {CELL, OTHER})]
 
     monkeypatch.setattr(preferred, "acquire", overlapping_revision)
-    providers = discover_batch_providers(["preferred"])
+    providers = discover_batch_providers(modules[:1])
     with pytest.raises(ValueError, match="acquired revision overlaps retained coverage"):
         select_preflight(
             {CELL, OTHER}, ["preferred"], providers, work_dir=tmp_path / "run", cache_dir=cache
