@@ -9,7 +9,7 @@ description = "DAL plugin host: capability protocols, entry-point discovery, str
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a48acdc2bfc870726187c7306c200ac70608cb0d"]
-license = { text = "Proprietary - license to be decided by the owner" }
+license = { text = "Apache-2.0" }
 
 [project.scripts]
 joseph-dal = "joseph_dal.cli:main"
@@ -19,6 +19,9 @@ dev = ["pytest>=8", "ruff==0.17.6", "mypy==2.4.1", "pyarrow>=17", "pre-commit>=3
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+joseph_dal = ["data/quickstart/closes.csv", "data/quickstart/quickstart.revision.json"]
 
 [tool.ruff]
 line-length = 100
