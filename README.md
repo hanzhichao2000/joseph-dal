@@ -105,6 +105,42 @@ production streaming decoder. The stream filters events to each revision's scope
 timezone-aware UTC nondecreasing timestamps, and must be closed by the caller. Trusted provider
 code is not sandboxed.
 
+### Scoped batch preflight
+
+`discover_providers()` remains the eager entry point. To defer activation, call
+`discover_batch_providers(["installed-provider-distribution"])` and pass the returned registrations
+to `select_preflight(demand, provider_ids, registrations, work_dir=..., cache_dir=...)`. Discovery
+examines only the named installed distributions and checks registration names before loading any
+entry point. The result contains the selected provider ID and the standard preflight result.
+
+A batch provider entry point registers a class with a matching `provider_id` and class-level
+`capabilities` and `transports`. Batch providers expose `compatible(revision)`,
+`coverage(revision)`, `iter_events(revision, capability)`, and, for cache discovery,
+`closed_week_before()` as static or class methods. These are offline operations over verified
+files and local calendar declarations. For acquisition the host resolves any declared auth
+using the normal admission rules, constructs the provider, and calls
+`acquire(gaps, target_dir=...)`. The provider publishes immutable revision directories directly
+under `target_dir` with `receipt.json` receipts (or its declared `receipt_name`).
+
+Batch cache directories are scoped to provider IDs even when providers declare the same
+source, schema, and capability. Each namespace is `<cache_dir>/provider-<SHA-256-of-provider-id>`
+and cannot be a symlink. Provider IDs start with an ASCII letter or digit and may also
+contain periods, underscores, and hyphens.
+
+Each priority is checked for compatible closed-week coverage before verified gaps are requested.
+Batch scopes assign each cell once and read revisions in directory-name order. An acquisition
+must not return coverage overlapping retained cells in the demand. The
+next provider is tried for the entire demand after an unsupported capability, explicit
+`UnsupportedDemand`, or remaining coverage gaps. Operational or data errors fail the demand.
+As in the underlying cache API, unreadable or unverified on-disk cache candidates do not count
+as coverage. Provider errors during compatibility or coverage checks fail preflight.
+
+For exact offline replay, supply `revisions=(...)` or `manifest=...` with one provider ID
+and omit `cache_dir`. This path verifies only those supplied revisions and refuses to acquire
+missing data. The preflight host counters describe direct preflight operations. Provider
+construction, authentication, and source-call counts inside delegated acquisition need
+separate observation.
+
 Boundaries:
 
 - The host imports no provider plugin; providers are discovered by entry points.
