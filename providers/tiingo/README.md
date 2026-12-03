@@ -1,0 +1,74 @@
+# Tiingo daily provider
+
+Install from the repository root with `python -m pip install -e . -e ./providers/tiingo`.
+
+The default `daily` method returns unadjusted OHLCV in memory and warns that persistent
+caching is disabled because Tiingo Starter terms prohibit retaining market data on disk.
+The caller must verify the exchange-to-ticker mapping and supply trading dates. A successful
+response does not establish historical completeness beyond the explicitly requested cells.
+
+The default path does not persist source data and does not publish a DAL revision. Tiingo account
+terms and plan restrictions govern access and use. In particular, Tiingo's Starter terms do not
+permit durable data storage. Persistent acquisition must only be enabled when your Tiingo plan
+and applicable terms permit it; the plugin cannot determine your license rights.
+
+```python
+import os
+from datetime import date
+
+from joseph_api import resolve_auth
+from joseph_dal_tiingo import InstrumentMapping, TiingoProvider
+
+credentials = resolve_auth(TiingoProvider.auth, explicit={"token": os.environ["TIINGO_TOKEN"]})
+provider = TiingoProvider(credentials)
+mapping = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 2), date(2024, 1, 5))
+bars = provider.daily(mapping, {date(2024, 1, day) for day in (2, 3, 4, 5)})
+```
+
+The host credential resolver also supports `JOSEPH_TIINGO_TOKEN` when environment input is
+allowed. When this plugin is installed, DAL's `discover_providers()` resolves credentials for
+all installed declaring providers; discovery fails if the Tiingo token is missing, including when
+the caller intends to select a different provider. Treat tokens as secrets and do not paste them
+into examples or logs.
+
+## Opt-in persistent cache and replay
+
+For an account and use that permit durable retention, pass `enable_persistent_cache=True` to
+`TiingoAcquisition`; omission fails before dispatch. Supply a trustworthy current closed-week
+boundary; only dates before it are eligible for shared cache discovery. Protect the cache and
+work directories. Revisions include the explicit ticker mapping and only validated rows count as
+coverage. Missing dates are not automatically interpreted as market closures.
+The reader uses UTC midnight as a synthetic label for a source trading date, not a trade time.
+
+```python
+from pathlib import Path
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.preflight_cache import cached_preflight
+from joseph_dal_tiingo.cache import TiingoAcquisition, merged_rows
+
+cache = Path("/path/to/protected/cache")
+cache.mkdir(parents=True, exist_ok=True)
+adapter = TiingoAcquisition(
+    provider,
+    [mapping],
+    cache,
+    Path("/path/to/protected/work"),
+    closed_week_before=lambda: date(2024, 1, 8),
+    enable_persistent_cache=True,
+)
+cells = {CoverageCell("daily_bars", date(2024, 1, day), "NASDAQ.MSFT") for day in (2, 3, 4, 5)}
+result = cached_preflight(cells, adapter, cache)
+for row in merged_rows(result.revisions):
+    pass  # consume the verified row
+```
+
+The boundary in this historical example is illustrative; for actual use the caller must supply
+the correct boundary for the current trading week. `TiingoLocalReader([mapping])` is file-only
+and can replay a pinned manifest through DAL `preflight` without creating a live provider.
+Use `merged_rows` for multi-symbol or fragmented cached revisions: generic DAL `open_stream`
+reads revisions sequentially, so overlapping time windows may otherwise fail ordering checks.
+
+For a standard DAL export with a plan permitting retention, call
+`provider.configure_export(mapping, days, enable_persistent_cache=True)`, then pass the
+configured provider, a `Window`, and destination to DAL `publish_revision`. Without explicit
+configuration the export fails before any request or file write.

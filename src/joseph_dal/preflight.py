@@ -221,6 +221,33 @@ class PreflightResult:
     manifest: dict[str, Any]
 
 
+def _check_cache_overlap(
+    provider: Any,
+    left: AdmittedRevision,
+    right: AdmittedRevision,
+    overlap: frozenset[CoverageCell],
+) -> None:
+    """Compare actual per-cell events; a whole-revision hash cannot prove equality."""
+
+    def events(revision: AdmittedRevision) -> dict[CoverageCell, list[Any]]:
+        values: dict[CoverageCell, list[Any]] = {cell: [] for cell in overlap}
+        for cell, timestamp, event in provider.iter_events(revision, revision.record.capability_id):
+            if cell in values:
+                values[cell].append((timestamp, event))
+        if any(not rows for rows in values.values()):
+            raise ValueError("missing overlap data")
+        return values
+
+    try:
+        if events(left) != events(right):
+            raise ValueError("overlap differs")
+    except Exception:  # noqa: BLE001 - uncomparable provider events must fail closed
+        raise ValueError(
+            "cache overlap conflict or incomparable pins: "
+            f"{left.record.revision_id}, {right.record.revision_id}"
+        ) from None
+
+
 def preflight(demand: Iterable[CoverageCell], source: SourceSpec | Any) -> PreflightResult:
     return _preflight(demand, source)
 
@@ -358,6 +385,7 @@ def _preflight(
                 raise ValueError("reliable closed week boundary required")
             if any(cell.day is None for cell in requested):
                 raise ValueError("cache requires dated demand")
+            candidates: list[tuple[Path, AdmittedRevision, frozenset[CoverageCell]]] = []
             if spec.cache_dir.exists():
                 for root in sorted(spec.cache_dir.iterdir()):
                     if root.is_symlink() or not root.is_dir() or root.name.startswith("."):
@@ -385,16 +413,6 @@ def _preflight(
                             and c.day < boundary
                             and c.capability_id == spec.capability_id
                         )
-                        if eligible:
-                            scoped.append(ScopedRevision(candidate, eligible, spec.provider))
-                            remaining.difference_update(eligible)
-                            manifest["revisions"].append(
-                                {
-                                    "root": str(root),
-                                    "record": json.loads(candidate.record.to_json()),
-                                    "scope": _cells(eligible),
-                                }
-                            )
                     except (
                         OSError,
                         ValueError,
@@ -404,6 +422,24 @@ def _preflight(
                         RevisionVerificationError,
                     ):
                         continue
+                    if eligible:
+                        for _, previous, previous_cells in candidates:
+                            overlap = eligible & previous_cells
+                            if overlap:
+                                _check_cache_overlap(spec.provider, previous, candidate, overlap)
+                        candidates.append((root, candidate, eligible))
+                for root, candidate, eligible in candidates:
+                    selected = eligible & remaining
+                    if selected:
+                        scoped.append(ScopedRevision(candidate, frozenset(selected), spec.provider))
+                        remaining.difference_update(selected)
+                        manifest["revisions"].append(
+                            {
+                                "root": str(root),
+                                "record": json.loads(candidate.record.to_json()),
+                                "scope": _cells(selected),
+                            }
+                        )
             print(
                 f"preflight reused={len(requested - remaining)} remaining={len(remaining)}",
                 file=sys.stderr,
@@ -454,7 +490,12 @@ def _preflight(
             durable = RequestJournal(spec.work_dir / "journal.jsonl")
             asked = frozenset(remaining)
             run_id = uuid.uuid4().hex
-            durable.asked(run_id, "request", cast(Iterable[Cell], asked))
+            durable.asked(
+                run_id,
+                "request",
+                cast(Iterable[Cell], asked),
+                auth_source=getattr(spec.provider, "auth_source", None),
+            )
             journal = durable.events()
             pending_request = (durable, run_id, asked)
             counters["dispatch_attempts"] = 1
