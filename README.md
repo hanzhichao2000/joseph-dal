@@ -109,9 +109,54 @@ production streaming decoder. The stream filters events to each revision's scope
 timezone-aware UTC nondecreasing timestamps, and must be closed by the caller. Trusted provider
 code is not sandboxed.
 
+### Scoped batch preflight
+
+`discover_providers()` uses installed entry points for eager discovery. For Batch,
+the caller imports the explicitly selected Python modules and passes them to
+`discover_batch_providers(modules)`. DAL checks their `DAL_PROVIDERS` mappings without
+constructing a provider. Only modules that supply providers need to export this mapping.
+Pass the returned registrations to
+`select_preflight(demand, provider_ids, registrations, work_dir=..., cache_dir=...)` and receive
+the selected provider ID and its preflight result.
+
+A provider module exports a mapping such as `DAL_PROVIDERS = {"example": ExampleProvider}`.
+Each class declares the matching `provider_id`, as well as class-level `capabilities` and
+`transports`. Batch providers expose `compatible(revision)`,
+`coverage(revision)`, `iter_events(revision, capability)`, and, for cache discovery,
+`closed_week_before()` as static or class methods. These are offline operations over verified
+files and local calendar declarations. For acquisition the host resolves any declared auth
+using the normal admission rules, constructs the provider, and calls
+`acquire(gaps, target_dir=...)`. The provider publishes immutable revision directories directly
+under `target_dir` with `receipt.json` receipts (or its declared `receipt_name`).
+
+Batch cache directories are scoped to provider IDs even when providers declare the same
+source, schema, and capability. Each namespace is `<cache_dir>/provider-<SHA-256-of-provider-id>`
+and cannot be a symlink. Provider IDs start with an ASCII letter or digit and may also
+contain periods, underscores, and hyphens.
+
+Each priority is checked for compatible closed-week coverage before verified gaps are requested.
+Batch scopes assign each cell once. Preflight lists retained revisions before newly acquired
+revisions, so a cached later day can precede an earlier fetched gap. To read a batch result in
+event-time order, open one scoped revision at a time with `open_stream((revision,), capability)`.
+Use each stream's `peek()` timestamp to order events across revisions and close each stream after
+reading. Pass multiple revisions to one `open_stream` only when their scoped events are already
+globally ordered, because the stream consumes revisions sequentially.
+
+An acquisition must not return coverage overlapping retained cells in the demand. The
+next provider is tried for the entire demand after an unsupported capability, explicit
+`UnsupportedDemand`, or remaining coverage gaps. Operational or data errors fail the demand.
+As in the underlying cache API, unreadable or unverified on-disk cache candidates do not count
+as coverage. Provider errors during compatibility or coverage checks fail preflight.
+
+For exact offline replay, supply `revisions=(...)` or `manifest=...` with one provider ID
+and omit `cache_dir`. This path verifies only those supplied revisions and refuses to acquire
+missing data. The preflight host counters describe direct preflight operations. Provider
+construction, authentication, and source-call counts inside delegated acquisition need
+separate observation.
+
 Boundaries:
 
-- The host imports no provider plugin; providers are discovered by entry points.
+- Batch consumes the caller's selected modules. Eager discovery uses installed entry points.
 - Provider declarations identify the sources available for point-in-time margin and commission data.
 - Keep run manifests and generated reports out of this repository.
 - Public contracts: https://github.com/hanzhichao2000/joseph-docs-public

@@ -293,6 +293,7 @@ def _preflight(
         on_gap=getattr(provider, "on_gap", "dispatch"),
         work_dir=getattr(provider, "work_dir", None),
         cache_dir=cache_dir,
+        exclusive_scopes=getattr(provider, "exclusive_scopes", False),
     )
     scoped: list[Any] = []
     remaining = set(requested)
@@ -483,9 +484,13 @@ def _preflight(
             cells = value.cells & requested if value.supported else frozenset()
             if replay_rows is not None:
                 replay_scope = replay_scopes[index]
-                if not replay_scope <= cells:
+                if not replay_scope <= cells or (
+                    spec.exclusive_scopes and not replay_scope <= remaining
+                ):
                     raise ValueError("manifest scope mismatch")
                 cells = replay_scope
+            elif spec.exclusive_scopes:
+                cells = cells & remaining
             if cells:
                 scoped.append(ScopedRevision(reader, frozenset(cells), spec.provider))
                 remaining.difference_update(cells)
@@ -534,6 +539,10 @@ def _preflight(
                 ) or any(cell.capability_id != spec.capability_id for cell in value.cells):
                     raise ValueError("coverage identity mismatch")
                 cells = value.cells & asked if value.supported else frozenset()
+                if spec.exclusive_scopes:
+                    if value.supported and value.cells & (requested - asked):
+                        raise ValueError("acquired revision overlaps retained coverage")
+                    cells = cells & remaining
                 if cells:
                     scoped.append(ScopedRevision(reader, frozenset(cells), spec.provider))
                     remaining.difference_update(cells)
