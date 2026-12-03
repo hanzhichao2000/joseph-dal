@@ -13,11 +13,11 @@ Run from the repository root with Python 3.11 or newer. The development checks m
 check_dir=$(mktemp -d)
 joseph-dev check-keywords keywords/public-boundary.txt .
 python3 -m venv "$check_dir/dev"
-"$check_dir/dev/bin/python" -m pip install -e '.[dev]' -e providers/cnequity
+"$check_dir/dev/bin/python" -m pip install -e '.[dev]' -e providers/cnequity -e providers/tiingo
 "$check_dir/dev/bin/ruff" check src tests providers
 "$check_dir/dev/bin/ruff" format --check src tests providers
 "$check_dir/dev/bin/mypy"
-"$check_dir/dev/bin/pytest" -q
+"$check_dir/dev/bin/pytest" -q tests providers/tiingo/tests
 ```
 
 The public keyword check uses the installed `joseph-dev` and the publishable wordlist. The public list only catches listed literals, not arbitrary bare vendor names or every
@@ -31,19 +31,20 @@ Build the host and provider wheels, then install and check them in a separate, f
 environment outside the source tree.
 
 ```sh
-"$check_dir/dev/bin/python" -m pip wheel --no-deps --wheel-dir "$check_dir/wheels" . ./providers/cnequity
+"$check_dir/dev/bin/python" -m pip wheel --no-deps --wheel-dir "$check_dir/wheels" . ./providers/cnequity ./providers/tiingo
 python3 -m venv "$check_dir/clean"
 (
   set -e
   cd "$check_dir"
-  ./clean/bin/python -m pip install wheels/joseph_dal-*.whl wheels/joseph_dal_cnequity-*.whl
+  ./clean/bin/python -m pip install wheels/joseph_dal-*.whl wheels/joseph_dal_cnequity-*.whl wheels/joseph_dal_tiingo-*.whl
   ./clean/bin/python - <<'PYTHON'
 from importlib.metadata import entry_points
 
 from joseph_dal import PROVIDER_ENTRY_POINT_GROUP
 
 plugins = entry_points(group=PROVIDER_ENTRY_POINT_GROUP)
-assert any(plugin.name == "cnequity" and callable(plugin.load()) for plugin in plugins)
+assert all(any(plugin.name == name and callable(plugin.load()) for plugin in plugins)
+           for name in ("cnequity", "tiingo"))
 PYTHON
 )
 ```

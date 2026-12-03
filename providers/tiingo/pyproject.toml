@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "joseph-dal-tiingo"
+version = "0.1.0"
+description = "Tiingo daily provider for joseph-dal"
+requires-python = ">=3.11"
+dependencies = ["joseph-dal"]
+license = { text = "Proprietary - license to be decided by the owner" }
+
+[project.entry-points."joseph_dal.providers"]
+tiingo = "joseph_dal_tiingo:TiingoProvider"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -18,9 +18,9 @@ jobs:
       # The system Python is externally managed (PEP 668); always work in a venv.
       - run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
       - run: python3 -m venv .venv
-      - run: .venv/bin/pip install -q -e ".[dev]" -e providers/cnequity
+      - run: .venv/bin/pip install -q -e ".[dev]" -e providers/cnequity -e providers/tiingo
       - run: .venv/bin/pre-commit run --all-files
       - run: .venv/bin/ruff check src tests providers
       - run: .venv/bin/ruff format --check src tests providers
       - run: .venv/bin/mypy
-      - run: .venv/bin/pytest -q
+      - run: .venv/bin/pytest -q tests providers/tiingo/tests

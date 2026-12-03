@@ -65,17 +65,64 @@ def test_current_week_is_not_reused(tmp_path):
     ]
 
 
-def test_overlapping_cache_candidates_are_preserved_without_selecting_newest(tmp_path):
+def test_conflicting_overlapping_cache_candidates_fail_with_pin_ids(tmp_path):
     retained = tmp_path / "retained"
     retained.mkdir()
     provider = FixtureProvider(retained)
     provider.publish("a-old", [row("2024-01-02", 10)])
     provider.publish("z-new", [row("2024-01-02", 99)])
-    result = cached_preflight(
-        [cell("2024-01-02")],
-        SourceSpec(provider),
-        retained,
+    with pytest.raises(ValueError, match="cache overlap conflict.*a-old.*z-new"):
+        cached_preflight([cell("2024-01-02")], SourceSpec(provider), retained)
+    assert provider.calls == []
+
+
+def test_equal_overlap_reuses_disjoint_scopes(tmp_path):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    provider.publish("one", [row("2024-01-02", 10)])
+    provider.publish("two", [row("2024-01-02", 10), row("2024-01-03", 11)])
+    result = cached_preflight([cell("2024-01-02"), cell("2024-01-03")], provider, retained)
+    assert [(r.revision.record.revision_id, r.scope) for r in result.revisions] == [
+        ("one", frozenset({cell("2024-01-02")})),
+        ("two", frozenset({cell("2024-01-03")})),
+    ]
+    assert provider.calls == []
+
+
+def test_uncomparable_overlap_fails_closed(tmp_path):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    provider.publish("one", [row("2024-01-02", 10)])
+    provider.publish("two", [row("2024-01-02", 10)])
+    provider.iter_events = None
+    with pytest.raises(ValueError, match="cache overlap conflict.*one.*two"):
+        cached_preflight([cell("2024-01-02")], provider, retained)
+    assert provider.calls == []
+
+
+def test_missing_event_for_claimed_overlap_fails_closed(tmp_path):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    provider.publish("one", [row("2024-01-02", 10)])
+    provider.publish("two", [row("2024-01-02", 10)])
+    original = provider.iter_events
+    provider.iter_events = lambda reader, capability: (
+        iter(()) if reader.record.revision_id == "two" else original(reader, capability)
     )
-    assert {r.revision.record.revision_id for r in result.revisions} == {"a-old", "z-new"}
-    assert all(r.scope == frozenset({cell("2024-01-02")}) for r in result.revisions)
+    with pytest.raises(ValueError, match="cache overlap conflict.*one.*two"):
+        cached_preflight([cell("2024-01-02")], provider, retained)
+    assert provider.calls == []
+
+
+def test_conflict_outside_requested_scope_does_not_block(tmp_path):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    provider.publish("one", [row("2024-01-02", 10), row("2024-01-03", 11)])
+    provider.publish("two", [row("2024-01-02", 10), row("2024-01-03", 99)])
+    result = cached_preflight([cell("2024-01-02")], provider, retained)
+    assert len(result.revisions) == 1
     assert provider.calls == []

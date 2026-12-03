@@ -14,6 +14,8 @@ from joseph_dal import LiveTransportRefused, admit, discover_providers, verify_r
 
 
 def test_discovered_option_declarations(cne, monkeypatch):
+    # Discovery resolves every installed declaring provider, including optional plugins.
+    monkeypatch.setenv("JOSEPH_TIINGO_TOKEN", "synthetic-test-token")
     executable = Path(cne(default_lake()))
     monkeypatch.setenv("PATH", str(executable.parent))
     provider = discover_providers()["cnequity"]

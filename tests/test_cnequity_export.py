@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from fake_cne import COVERAGE_START, LakeConfigurer, default_lake
 from joseph_dal_cnequity import CnequityProvider, load_receipt
@@ -51,3 +53,31 @@ def test_capabilities_declare_source_and_history_mode(cne: LakeConfigurer) -> No
     assert caps["option_bars"].history_mode == "by_date"
     assert caps["option_bars"].coverage_start == COVERAGE_START
     assert provider.replay_policy == "idempotent_refetch"
+
+
+def test_futures_export_preserves_source_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = CnequityProvider(source_version="test")
+    source = {
+        "trade_date": [date(2024, 1, 2)],
+        "open_interest": [0],
+        "settle": [3.5],
+        "pre_settle": [2.5],
+    }
+
+    def export_raw(out: Path, window: Window | None, datasets: list[str]) -> dict:
+        target = out / "futures_bars"
+        target.mkdir()
+        pq.write_table(pa.table(source), target / "data.parquet")
+        return {"exported": [{"dataset": "futures_bars", "revision_id": "synthetic"}]}
+
+    monkeypatch.setattr(provider, "_export_raw", export_raw)
+    root = tmp_path / "revision"
+    record = provider.export(
+        "futures_bars", Window(start=date(2024, 1, 2), end=date(2024, 1, 2)), root
+    )
+    verify_revision(root, record)
+    row = pq.read_table(root / record.files[0].path).to_pylist()[0]
+    assert row["open_interest"] == 0
+    assert row["settle"] == 3.5 and row["pre_settle"] == 2.5

@@ -1,6 +1,6 @@
 import hashlib
 import json
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 from joseph_api import RevisionFile, RevisionRecord
@@ -67,6 +67,10 @@ class FixtureProvider:
         rows = document(reader)["rows"]
         return Coverage("fixture", "1", frozenset(cell(row["day"]) for row in rows), True)
 
+    def iter_events(self, reader, capability):
+        for row in document(reader)["rows"]:
+            yield cell(row["day"]), datetime.fromisoformat(row["day"]).replace(tzinfo=UTC), row
+
     def acquire(self, gaps):
         self.calls.append(gaps)
         rows = [
@@ -108,7 +112,7 @@ def test_published_cache_cold_extend_rollover_overlap_and_replay(tmp_path):
     provider.boundary = date(2024, 1, 15)
     rollover = run(["2024-01-09"])
     assert len(provider.calls) == 4
-    assert len(rollover.revisions) == 2
+    assert len(rollover.revisions) == 1
     provider.read_policy = "strict_local"
     replay = preflight([cell("2024-01-02")], SourceSpec(provider, manifest=first.manifest))
     assert replay.manifest["host_counters"] == {
@@ -123,8 +127,8 @@ def test_published_cache_cold_extend_rollover_overlap_and_replay(tmp_path):
     assert document(replay.revisions[0].revision)["rows"][0]["close"] == 10
 
     provider.publish("conflict", [{"day": "2024-01-02", "symbol": "A", "close": 99}])
-    overlap = run(["2024-01-02"])
-    assert len(overlap.revisions) == 2
+    with pytest.raises(ValueError, match="cache overlap conflict.*conflict.*revision-1"):
+        run(["2024-01-02"])
     assert len(provider.calls) == 4
     provider.publish("incompatible", [{"day": "2024-01-03", "symbol": "A", "close": 999}], "other")
     compatible = run(["2024-01-03"])

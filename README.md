@@ -7,6 +7,10 @@ live sources; trusted plugins and callbacks are not sandboxed or globally preven
 
 Providers ship as separate plugins (e.g. `dal-cnequity`).
 
+The cnequity provider publishes futures exports as revision files without normalizing rows to
+`Bar`. Source fields, including open interest and settlement fields when supplied, remain in
+the exported files.
+
 For cnequity datasets with a declared coverage start, that date is the source data start, not
 an assurance that the calendar verifies all subsequent data. When an export begins before the
 trading calendar's actual start, the revision lists a digest-protected `<capability>.coverage.json`
