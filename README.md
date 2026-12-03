@@ -5,6 +5,8 @@ revisions (capability, version, source, revision id, digest; receipt plus immuta
 file list with per-file digests). Replay consumers should read admitted pinned revisions rather than
 live sources; trusted plugins and callbacks are not sandboxed or globally prevented from networking.
 
+[Quickstart](https://github.com/hanzhichao2000/joseph-docs-public/blob/main/packages/joseph-dal/quickstart.md)
+
 Providers ship as separate plugins (e.g. `dal-cnequity`).
 
 The cnequity provider publishes futures exports as revision files without normalizing rows to
