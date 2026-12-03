@@ -128,8 +128,14 @@ and cannot be a symlink. Provider IDs start with an ASCII letter or digit and ma
 contain periods, underscores, and hyphens.
 
 Each priority is checked for compatible closed-week coverage before verified gaps are requested.
-Batch scopes assign each cell once and read revisions in directory-name order. An acquisition
-must not return coverage overlapping retained cells in the demand. The
+Batch scopes assign each cell once. Preflight lists retained revisions before newly acquired
+revisions, so a cached later day can precede an earlier fetched gap. To read a batch result in
+event-time order, open one scoped revision at a time with `open_stream((revision,), capability)`.
+Use each stream's `peek()` timestamp to order events across revisions and close each stream after
+reading. Pass multiple revisions to one `open_stream` only when their scoped events are already
+globally ordered, because the stream consumes revisions sequentially.
+
+An acquisition must not return coverage overlapping retained cells in the demand. The
 next provider is tried for the entire demand after an unsupported capability, explicit
 `UnsupportedDemand`, or remaining coverage gaps. Operational or data errors fail the demand.
 As in the underlying cache API, unreadable or unverified on-disk cache candidates do not count
