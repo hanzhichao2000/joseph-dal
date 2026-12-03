@@ -2,10 +2,16 @@
 
 Install from the repository root with `python -m pip install -e . -e ./providers/tiingo`.
 
-The default `daily` method returns unadjusted OHLCV in memory and warns that persistent
+The default `daily` method returns unadjusted OHLCV and `adj_close` in memory and warns that persistent
 caching is disabled because Tiingo Starter terms prohibit retaining market data on disk.
 The caller must verify the exchange-to-ticker mapping and supply trading dates. A successful
 response does not establish historical completeness beyond the explicitly requested cells.
+
+`close` is unadjusted. `adj_close` is Tiingo `adjClose`, which incorporates split and dividend
+adjustments according to Tiingo's EOD documentation; when absent it is NaN, never copied from
+`close`. `open_interest` is NaN when unavailable and `extra` is an empty object when no extension
+is available. Missing numeric values are represented by JSON `null` in retained v2 revisions and
+restored to NaN when read.
 
 The default path does not persist source data and does not publish a DAL revision. Tiingo account
 terms and plan restrictions govern access and use. In particular, Tiingo's Starter terms do not
@@ -65,6 +71,8 @@ for row in merged_rows(result.revisions):
 The boundary in this historical example is illustrative; for actual use the caller must supply
 the correct boundary for the current trading week. `TiingoLocalReader([mapping])` is file-only
 and can replay a pinned manifest through DAL `preflight` without creating a live provider.
+New revisions use `tiingo-daily-raw-adjusted-v2`. To replay existing unmodified raw-v1
+revisions, use `TiingoLegacyLocalReader([mapping])`; its missing adjusted close reads as NaN.
 Use `merged_rows` for multi-symbol or fragmented cached revisions: generic DAL `open_stream`
 reads revisions sequentially, so overlapping time windows may otherwise fail ordering checks.
 

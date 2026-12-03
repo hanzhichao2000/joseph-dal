@@ -1,5 +1,6 @@
 import io
 import json
+import math
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -28,6 +29,7 @@ def test_daily_memory_mapping_and_warning():
             "high": 12,
             "low": 9,
             "close": 11,
+            "adjClose": 8.5,
             "volume": 100,
         }
     ]
@@ -44,8 +46,21 @@ def test_daily_memory_mapping_and_warning():
         rows = TiingoProvider(credentials()).daily(mapping(), {date(2024, 1, 2)}, interval=0)
     assert rows[0]["symbol"] == "NASDAQ.MSFT"
     assert rows[0]["price_basis"] == "unadjusted"
+    assert rows[0]["close"] == 11 and rows[0]["adj_close"] == 8.5
+    assert math.isnan(rows[0]["open_interest"]) and rows[0]["extra"] == {}
     assert "sentinel-secret" not in seen[0].full_url
     assert seen[0].get_header("Authorization") == "Token sentinel-secret"
+
+
+def test_missing_adjusted_close_is_nan_not_close():
+    payload = [{"date": "2024-01-02", "open": 10, "high": 12, "low": 9, "close": 11, "volume": 100}]
+    opener = SimpleNamespace(
+        open=lambda *_args, **_kwargs: io.BytesIO(json.dumps(payload).encode())
+    )
+    with patch("joseph_dal_tiingo.build_opener", return_value=opener), pytest.warns(UserWarning):
+        row = TiingoProvider(credentials()).daily(mapping(), {date(2024, 1, 2)}, interval=0)[0]
+    assert row["close"] == 11
+    assert math.isnan(row["adj_close"])
 
 
 def test_invalid_identity_or_missing_rows():
@@ -60,6 +75,11 @@ def test_invalid_identity_or_missing_rows():
         pytest.raises(ValueError, match="incomplete"),
     ):
         TiingoProvider(credentials()).daily(mapping(), {date(2024, 1, 2)}, interval=0)
+
+
+def test_nyse_arca_identity_is_distinct():
+    spy = InstrumentMapping("NYSE_ARCA.SPY", "SPY", date(2024, 1, 2), date(2024, 1, 5))
+    assert spy.symbol == "NYSE_ARCA.SPY" and spy.ticker == "SPY"
 
 
 def test_discovery_and_missing_credentials(monkeypatch, tmp_path):

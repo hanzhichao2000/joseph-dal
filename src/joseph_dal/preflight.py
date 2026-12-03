@@ -229,11 +229,26 @@ def _check_cache_overlap(
 ) -> None:
     """Compare actual per-cell events; a whole-revision hash cannot prove equality."""
 
+    import math
+
+    missing = object()
+
+    def normalized(value: Any) -> Any:
+        if isinstance(value, float) and math.isnan(value):
+            return missing
+        if isinstance(value, dict):
+            return {key: normalized(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [normalized(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(normalized(item) for item in value)
+        return value
+
     def events(revision: AdmittedRevision) -> dict[CoverageCell, list[Any]]:
         values: dict[CoverageCell, list[Any]] = {cell: [] for cell in overlap}
         for cell, timestamp, event in provider.iter_events(revision, revision.record.capability_id):
             if cell in values:
-                values[cell].append((timestamp, event))
+                values[cell].append((timestamp, normalized(event)))
         if any(not rows for rows in values.values()):
             raise ValueError("missing overlap data")
         return values

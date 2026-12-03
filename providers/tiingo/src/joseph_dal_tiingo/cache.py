@@ -22,7 +22,8 @@ from joseph_dal.verify import AdmittedRevision
 from joseph_dal_tiingo import InstrumentMapping, TiingoProvider
 
 SOURCE = "tiingo"
-SCHEMA = "tiingo-daily-raw-v1"
+SCHEMA = "tiingo-daily-raw-adjusted-v2"
+LEGACY_SCHEMA = "tiingo-daily-raw-v1"
 CAPABILITY = "daily_bars"
 
 
@@ -57,7 +58,7 @@ class TiingoLocalReader:
             revision.record.source,
             revision.record.schema_version,
             revision.record.capability_id,
-        ) != (SOURCE, SCHEMA, CAPABILITY):
+        ) != (SOURCE, self.schema_version, CAPABILITY):
             raise ValueError("revision identity mismatch")
         if len(revision.record.files) != 1 or revision.record.files[0].path != "bars.jsonl":
             raise ValueError("unsupported revision files")
@@ -96,6 +97,18 @@ class TiingoLocalReader:
                 o, h, l, c, _ = values
                 if h == 0 or not l <= min(o, c) <= max(o, c) <= h:
                     raise ValueError("invalid price range")
+                if self.schema_version == LEGACY_SCHEMA and "adj_close" in row:
+                    raise ValueError("legacy schema cannot attest adjusted close")
+                for name in ("adj_close", "open_interest"):
+                    value = row.get(name)
+                    if value is None:
+                        row[name] = math.nan
+                    elif type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                        raise ValueError("invalid optional daily value")
+                extra = row.get("extra", {})
+                if not isinstance(extra, dict):
+                    raise TypeError("extra must be an object")
+                row["extra"] = extra
                 stamp = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
                 cell = CoverageCell(CAPABILITY, day, symbol)
                 if cell in seen or (previous is not None and stamp < previous):
@@ -113,7 +126,10 @@ class TiingoLocalReader:
 
     def coverage(self, revision: AdmittedRevision) -> Coverage:
         return Coverage(
-            SOURCE, SCHEMA, frozenset(cell for cell, _, _ in self._rows(revision)), True
+            SOURCE,
+            self.schema_version,
+            frozenset(cell for cell, _, _ in self._rows(revision)),
+            True,
         )
 
     def iter_events(
@@ -124,10 +140,29 @@ class TiingoLocalReader:
         return self._rows(revision)
 
 
+class TiingoLegacyLocalReader(TiingoLocalReader):
+    """Read existing raw-v1 snapshots without rewriting or claiming adjusted prices."""
+
+    schema_version = LEGACY_SCHEMA
+
+
 class _Batch:
     def __init__(self, rows: list[dict[str, object]]) -> None:
         self.data = "".join(
-            json.dumps(row, sort_keys=True, allow_nan=False) + "\n" for row in rows
+            json.dumps(
+                {
+                    key: None
+                    if key in {"adj_close", "open_interest"}
+                    and isinstance(value, float)
+                    and math.isnan(value)
+                    else value
+                    for key, value in row.items()
+                },
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n"
+            for row in rows
         ).encode()
 
     def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:

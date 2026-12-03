@@ -39,7 +39,7 @@ class InstrumentMapping:
     end: date
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"(?:NASDAQ|NYSE)\.[A-Z0-9][A-Z0-9.\-]*", self.symbol):
+        if not re.fullmatch(r"(?:NASDAQ|NYSE|NYSE_ARCA)\.[A-Z0-9][A-Z0-9.\-]*", self.symbol):
             raise ValueError("unsupported exchange-qualified symbol")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", self.ticker):
             raise ValueError("invalid Tiingo ticker")
@@ -56,7 +56,7 @@ class TiingoProvider:
         CapabilityDeclaration(
             capability_id="daily_bars",
             source="tiingo",
-            schema_version="tiingo-daily-raw-v1",
+            schema_version="tiingo-daily-raw-adjusted-v2",
             history_mode="by_date",
         ),
     )
@@ -173,11 +173,19 @@ class TiingoProvider:
                 or values["high"] == 0
             ):
                 raise ValueError("invalid Tiingo price range")
+            adj = item.get("adjClose")
+            if adj is None:
+                adj = math.nan
+            elif type(adj) not in (int, float) or not math.isfinite(adj) or adj < 0:
+                raise ValueError("invalid Tiingo adjusted close")
             result[day] = {
                 "symbol": mapping.symbol,
                 "date": day.isoformat(),
                 "source": "tiingo",
                 "price_basis": "unadjusted",
+                "adj_close": adj,
+                "open_interest": math.nan,
+                "extra": {},
                 **values,
             }
         if set(result) != days:
