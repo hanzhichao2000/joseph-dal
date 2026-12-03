@@ -109,6 +109,33 @@ production streaming decoder. The stream filters events to each revision's scope
 timezone-aware UTC nondecreasing timestamps, and must be closed by the caller. Trusted provider
 code is not sandboxed.
 
+### Futures daily bars
+
+`joseph_dal_cnequity.futures.CnequityFuturesReader` reads verified `futures_bars` revisions
+through the same `preflight` and `open_stream` interfaces and returns shared `Bar` objects. Supply
+the exact revision source and a function from each trading date to its UTC `(start, end)` bar
+boundaries; the input contains trading dates, not market session timestamps. A synthetic date label
+is suitable only where the caller does not require actual bar times. Rows are sorted in memory by
+end time, so use bounded revisions. Missing open interest remains NaN; exchange settlement values
+are included only when supplied, as `extra.settle` and `extra.pre_settle`.
+
+For example, with an admitted revision directory `root`, its exact source `source`, and a caller's
+`bar_times(trade_date)` function, the normal reading path is:
+
+```python
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.preflight import SourceSpec, preflight
+from joseph_dal.streaming import open_stream
+from joseph_dal_cnequity.futures import CnequityFuturesReader
+
+reader = CnequityFuturesReader(source, bar_times)
+cell = CoverageCell("futures_bars", trade_date, "CFFEX.IC2311")
+result = preflight({cell}, SourceSpec(reader, revisions=(root,)))
+stream = open_stream(result.revisions, "futures_bars")
+bar = stream.next()
+stream.close()
+```
+
 ### Scoped batch preflight
 
 `discover_providers()` uses installed entry points for eager discovery. For Batch,
