@@ -7,10 +7,9 @@ live sources; trusted plugins and callbacks are not sandboxed or globally preven
 
 Providers ship as separate plugins (e.g. `dal-cnequity`).
 
-The cnequity `futures_bar(row, start=..., end=...)` adapter converts an already-read futures row
-to the shared `Bar`. The caller supplies the bar times; available official `settle` and
-`pre_settle` values appear in `extra`, and missing keys stay absent. It does not rewrite the
-source revision. This adapter requires a `joseph-api` version exposing `Bar.extra`.
+The cnequity provider publishes futures exports as revision files without normalizing rows to
+`Bar`. Source fields, including open interest and settlement fields when supplied, remain in
+the exported files.
 
 For cnequity datasets with a declared coverage start, that date is the source data start, not
 an assurance that the calendar verifies all subsequent data. When an export begins before the
