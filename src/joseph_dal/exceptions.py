@@ -8,7 +8,11 @@ class DalHostError(Exception):
 
 
 class ProviderDiscoveryError(DalHostError):
-    """The entry-point group could not be read or an entry point failed to load."""
+    """A provider declaration could not be discovered, loaded, or validated."""
+
+
+class UnsupportedDemand(DalHostError):
+    """A provider explicitly cannot service a requested demand."""
 
 
 class LiveTransportRefused(DalHostError):
