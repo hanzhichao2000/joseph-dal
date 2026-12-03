@@ -7,7 +7,7 @@ name = "joseph-dal-cnequity"
 version = "0.1.0"
 description = "cnequity provider plugin for joseph-dal: lake exports become pinned revisions."
 requires-python = ">=3.11"
-dependencies = ["joseph-dal", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a48acdc2bfc870726187c7306c200ac70608cb0d", "pyarrow>=17"]
+dependencies = ["joseph-dal", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@b79c2cc07772de4846a359f58d6f67337b3e8490", "pyarrow>=17"]
 license = { text = "Proprietary - license to be decided by the owner" }
 
 [project.entry-points."joseph_dal.providers"]
