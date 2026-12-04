@@ -15,3 +15,6 @@ tiingo = "joseph_dal_tiingo:TiingoProvider"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.uv.sources]
+joseph-dal = { workspace = true }

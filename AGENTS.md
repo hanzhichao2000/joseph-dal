@@ -12,8 +12,8 @@ Run from the repository root with Python 3.11 or newer. The development checks m
 ```sh
 check_dir=$(mktemp -d)
 joseph-dev check-keywords keywords/public-boundary.txt .
-python3 -m venv "$check_dir/dev"
-"$check_dir/dev/bin/python" -m pip install -e '.[dev]' -e providers/cnequity -e providers/tiingo
+uv lock --check
+UV_PROJECT_ENVIRONMENT="$check_dir/dev" uv sync --locked --all-packages --extra dev
 "$check_dir/dev/bin/ruff" check src tests providers
 "$check_dir/dev/bin/ruff" format --check src tests providers
 "$check_dir/dev/bin/mypy"
@@ -31,7 +31,9 @@ Build the host and provider wheels, then install and check them in a separate, f
 environment outside the source tree.
 
 ```sh
-"$check_dir/dev/bin/python" -m pip wheel --no-deps --wheel-dir "$check_dir/wheels" . ./providers/cnequity ./providers/tiingo
+for pkg in . ./providers/cnequity ./providers/tiingo; do
+  uv build --wheel --out-dir "$check_dir/wheels" "$pkg"
+done
 python3 -m venv "$check_dir/clean"
 (
   set -e
@@ -55,7 +57,11 @@ Joseph dependencies are pinned to the full commit SHA of a released upstream tag
 branch or a version range. `pyproject.toml` and `providers/cnequity/pyproject.toml` both pin
 `joseph-api`; read the current value in those manifests and move both together to the same SHA
 once the upstream tag exists. The dependency policy is the `jeco-dependency-versioning` skill
-in `joseph-dev`. Declare third-party dependencies with `>=` lower bounds.
+in `joseph-dev`.
+
+The repository is a `uv` workspace: `uv.lock` covers the host and both providers together.
+Declare third-party dependencies with `>=` lower bounds; exact versions live in `uv.lock`.
+Regenerate the lock in the same change as a dependency edit; CI fails when the lock is stale.
 
 A release is one `release/vX.Y.Z` pull request from `main` that carries the version bump and
 any re-pin. After it merges and the `main` CI is green on the merge commit, place the annotated
