@@ -49,12 +49,22 @@ PYTHON
 )
 ```
 
-Both `pyproject.toml` and `providers/cnequity/pyproject.toml` pin `joseph-api` to a full,
-immutable Git commit SHA. Update both files together using the same SHA. The current pin is
-`b79c2cc07772de4846a359f58d6f67337b3e8490`.
-When this repository needs new API behavior, such as the option-row DTOs from
-[joseph-api PR #10](https://github.com/hanzhichao2000/joseph-api/pull/10),
-update the pin after the API PR merges, using the full SHA of the merged commit.
+## Dependencies and releases
+
+Joseph dependencies are pinned to the full commit SHA of a released upstream tag, never to a
+branch or a version range. `pyproject.toml` and `providers/cnequity/pyproject.toml` both pin
+`joseph-api`; read the current value in those manifests and move both together to the same SHA
+once the upstream tag exists. The dependency policy is the `jeco-dependency-versioning` skill
+in `joseph-dev`. Declare third-party dependencies with `>=` lower bounds.
+
+A release is one `release/vX.Y.Z` pull request from `main` that carries the version bump and
+any re-pin. After it merges and the `main` CI is green on the merge commit, place the annotated
+`vX.Y.Z` tag on that commit and create the GitHub Release with the changes since the previous
+tag, the resolved dependency SHAs and the CI run. Bump the patch level when nothing of the API
+changed, the minor level for backward-compatible API additions, and the major level for a
+breaking change or a large rewrite. The host and both provider distributions share the repository
+tag; bump a distribution's own version when its content or its pins changed. Never push a
+version bump to `main` directly.
 
 ## Public contributions
 
