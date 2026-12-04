@@ -1,0 +1,152 @@
+{
+ "schema_version": 1,
+ "case": "future_effective_roll",
+ "rule": {
+  "name": "oi-rank",
+  "version": "1",
+  "min_open_interest": null,
+  "min_volume": null,
+  "min_days_before_expiry": 5,
+  "metric": "open_interest",
+  "ratio": 1.2
+ },
+ "products": [
+  "A"
+ ],
+ "bundle": {
+  "identity": "b1",
+  "calendar": [
+   "2025-01-13",
+   "2025-01-14",
+   "2025-01-15",
+   "2025-01-16",
+   "2025-01-17",
+   "2025-01-20",
+   "2025-01-21"
+  ],
+  "contracts": [
+   {
+    "symbol": "A2402",
+    "product": "A",
+    "exchange": "X",
+    "list_date": "2024-10-01",
+    "maturity_date": "2025-02-21",
+    "multiplier": 10.0,
+    "known_at": "2024-10-01T08:00:00+00:00"
+   },
+   {
+    "symbol": "A2403",
+    "product": "A",
+    "exchange": "X",
+    "list_date": "2024-10-01",
+    "maturity_date": "2025-03-21",
+    "multiplier": 10.0,
+    "known_at": "2024-10-01T08:00:00+00:00"
+   }
+  ],
+  "observations": [
+   {
+    "symbol": "A2402",
+    "trading_date": "2025-01-13",
+    "session": "day",
+    "timezone": "Asia/Shanghai",
+    "observed_at": "2025-01-13T15:00:00+08:00",
+    "known_at": "2025-01-13T15:30:00+08:00",
+    "open_interest": 1000,
+    "volume": 10000.0,
+    "settle": 2500.0
+   },
+   {
+    "symbol": "A2402",
+    "trading_date": "2025-01-14",
+    "session": "day",
+    "timezone": "Asia/Shanghai",
+    "observed_at": "2025-01-14T15:00:00+08:00",
+    "known_at": "2025-01-14T15:30:00+08:00",
+    "open_interest": 1000,
+    "volume": 10000.0,
+    "settle": 2500.0
+   },
+   {
+    "symbol": "A2402",
+    "trading_date": "2025-01-15",
+    "session": "day",
+    "timezone": "Asia/Shanghai",
+    "observed_at": "2025-01-15T15:00:00+08:00",
+    "known_at": "2025-01-15T15:30:00+08:00",
+    "open_interest": 1000,
+    "volume": 10000.0,
+    "settle": 2500.0
+   },
+   {
+    "symbol": "A2403",
+    "trading_date": "2025-01-13",
+    "session": "day",
+    "timezone": "Asia/Shanghai",
+    "observed_at": "2025-01-13T15:00:00+08:00",
+    "known_at": "2025-01-13T15:30:00+08:00",
+    "open_interest": 900,
+    "volume": 10000.0,
+    "settle": 2500.0
+   },
+   {
+    "symbol": "A2403",
+    "trading_date": "2025-01-14",
+    "session": "day",
+    "timezone": "Asia/Shanghai",
+    "observed_at": "2025-01-14T15:00:00+08:00",
+    "known_at": "2025-01-14T15:30:00+08:00",
+    "open_interest": 1100,
+    "volume": 10000.0,
+    "settle": 2500.0
+   },
+   {
+    "symbol": "A2403",
+    "trading_date": "2025-01-15",
+    "session": "day",
+    "timezone": "Asia/Shanghai",
+    "observed_at": "2025-01-15T15:00:00+08:00",
+    "known_at": "2025-01-15T15:30:00+08:00",
+    "open_interest": 1300,
+    "volume": 10000.0,
+    "settle": 2500.0
+   }
+  ],
+  "state": [
+   {
+    "product": "A",
+    "current": "A2402",
+    "history": []
+   }
+  ]
+ },
+ "cutoff": "2025-01-15T16:00:00+08:00",
+ "expected": {
+  "decisions": [
+   {
+    "product": "A",
+    "status": "roll",
+    "old": "A2402",
+    "new": "A2403",
+    "effective_date": "2025-01-16",
+    "version": 1,
+    "gaps": [],
+    "annotations": []
+   }
+  ],
+  "effective": [
+   {
+    "as_of": "2025-01-15T10:00:00+08:00",
+    "contract": null
+   },
+   {
+    "as_of": "2025-01-15T23:59:59+08:00",
+    "contract": "A2402"
+   },
+   {
+    "as_of": "2025-01-16T00:00:00+08:00",
+    "contract": "A2403"
+   }
+  ]
+ }
+}
