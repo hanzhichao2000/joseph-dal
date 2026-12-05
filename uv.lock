@@ -142,8 +142,8 @@ wheels = [
 
 [[package]]
 name = "joseph-api"
-version = "0.1.1"
-source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=5b6cc904c353df718d94928267e2a4dbc5d5ec3c#5b6cc904c353df718d94928267e2a4dbc5d5ec3c" }
+version = "0.1.2"
+source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=c4961a3c4fe152d7aed94eb9b61e501daac78c95#c4961a3c4fe152d7aed94eb9b61e501daac78c95" }
 dependencies = [
     { name = "pydantic" },
 ]
@@ -167,7 +167,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=5b6cc904c353df718d94928267e2a4dbc5d5ec3c" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=c4961a3c4fe152d7aed94eb9b61e501daac78c95" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },
     { name = "pyarrow", marker = "extra == 'dev'", specifier = ">=17" },
@@ -178,7 +178,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "joseph-dal-cnequity"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "providers/cnequity" }
 dependencies = [
     { name = "joseph-api" },
@@ -188,7 +188,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=5b6cc904c353df718d94928267e2a4dbc5d5ec3c" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=c4961a3c4fe152d7aed94eb9b61e501daac78c95" },
     { name = "joseph-dal", editable = "." },
     { name = "pyarrow", specifier = ">=17" },
 ]

@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-dal-cnequity"
-version = "0.1.1"
+version = "0.1.2"
 description = "cnequity provider plugin for joseph-dal: lake exports become pinned revisions."
 requires-python = ">=3.11"
-dependencies = ["joseph-dal", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@5b6cc904c353df718d94928267e2a4dbc5d5ec3c", "pyarrow>=17"]
+dependencies = ["joseph-dal", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@c4961a3c4fe152d7aed94eb9b61e501daac78c95", "pyarrow>=17"]
 license = { text = "Proprietary - license to be decided by the owner" }
 
 [project.entry-points."joseph_dal.providers"]
