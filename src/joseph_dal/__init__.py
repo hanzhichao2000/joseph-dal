@@ -33,6 +33,7 @@ from joseph_dal.universe import (
     RolloverState,
     Rule,
     UniverseDeclaration,
+    build_bundle,
     effective,
     resolve,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "Window",
     "admit",
     "admit_revision",
+    "build_bundle",
     "discover_batch_providers",
     "discover_providers",
     "effective",

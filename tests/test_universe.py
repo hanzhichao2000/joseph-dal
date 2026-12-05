@@ -286,5 +286,107 @@ def test_naive_cutoff_is_a_caller_error():
         )
 
 
+def test_build_bundle_filters_each_field():
+    event = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "open_interest": 100,
+        "volume": 50,
+        "multiplier": 10,
+        "margin_rate": 0.1,
+        "settle": 1000,
+        "known_at": CUTOFF,
+        "availability": {
+            "open_interest": CUTOFF + timedelta(hours=1),
+            "volume": datetime(2025, 1, 15, 12),
+        },
+    }
+    result = joseph_dal.build_bundle([event], [DECISION_DAY], [], cutoff=CUTOFF, identity="test")
+    assert result.contracts[0].list_date is None
+    assert result.contracts[0].multiplier == 10
+    assert result.observations[0].open_interest is None
+    assert result.observations[0].volume is None
+    assert result.observations[0].settle == 1000
+    assert result.observations[0].margin_rate == 0.1
+
+
+def test_last_calendar_day_retains_current_mapping():
+    rows = [row("A2402", date(2025, 2, 21)), row("A2403", date(2025, 3, 21))]
+    inputs = make_bundle(rows, [observation("A2403", DECISION_DAY, 2000)], (DECISION_DAY,))
+    result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
+    assert result.mapping[("A", DECISION_DAY)] == "A2402"
+    assert result.decisions[0].status == "gap"
+    assert "next trading day" in result.decisions[0].gaps[0].reason
+
+
+def test_last_day_without_initial_state_has_no_mapping():
+    inputs = Bundle("b", (DECISION_DAY,), (), (), ())
+    result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
+    assert not result.mapping
+    assert any("missing current" in gap.reason for gap in result.decisions[0].gaps)
+
+
+def test_build_and_resolve_without_publication_or_provider_activation():
+    events = [
+        {
+            "symbol": symbol,
+            "product": "A",
+            "day": DECISION_DAY,
+            "open_interest": interest,
+            "volume": 10,
+            "multiplier": 10,
+            "margin_rate": 0.1,
+            "settle": 100,
+            "listing_date": date(2024, 1, 1),
+            "maturity_date": date(2025, 3, 1),
+            "known_at": CUTOFF,
+        }
+        for symbol, interest in (("A1", 10), ("A2", 20))
+    ]
+    with (
+        patch("joseph_dal.host.locate", side_effect=AssertionError("provider access")),
+        patch("joseph_dal.publish.publish_revision", side_effect=AssertionError("publication")),
+    ):
+        inputs = joseph_dal.build_bundle(
+            events,
+            [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+            [RolloverState("A", "A1", ())],
+            cutoff=CUTOFF,
+            identity="test",
+        )
+        result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
+    assert result.mapping == {
+        ("A", DECISION_DAY): "A1",
+        ("A", DECISION_DAY + timedelta(days=1)): "A2",
+    }
+    assert result.decisions[0].decision_id and result.decisions[0].version == 1
+    assert result.decisions[0].rule.name == "r"
+
+
 def test_repeat_resolution_types():
     assert isinstance(resolve, object) and isinstance(Resolution, type)
+
+
+def test_build_bundle_keeps_real_clocks():
+    event = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "open_interest": 100,
+        "multiplier": 10,
+        "known_at": CUTOFF,
+        "availability": {"open_interest": CUTOFF + timedelta(minutes=7)},
+    }
+    before = joseph_dal.build_bundle([event], [DECISION_DAY], [], cutoff=CUTOFF, identity="test")
+    assert before.observations[0].open_interest is None
+    assert before.observations[0].known_at == CUTOFF
+    after = joseph_dal.build_bundle(
+        [event], [DECISION_DAY], [], cutoff=CUTOFF + timedelta(minutes=10), identity="test"
+    )
+    assert after.observations[0].open_interest == 100
+    assert after.observations[0].known_at == CUTOFF + timedelta(minutes=7)
+    assert after.observations[0].availability == {
+        "open_interest": CUTOFF + timedelta(minutes=7),
+        "multiplier": CUTOFF,
+    }
