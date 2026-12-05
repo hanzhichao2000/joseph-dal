@@ -15,10 +15,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # No setup-python: the self-hosted runner ships Python 3.12 and its tool cache is per runner.
-      # The system Python is externally managed (PEP 668); always work in a venv.
+      # The system Python is externally managed (PEP 668); uv builds the workspace .venv from uv.lock.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
       - run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
-      - run: python3 -m venv .venv
-      - run: .venv/bin/pip install -q -e ".[dev]" -e providers/cnequity -e providers/tiingo
+      - run: uv lock --check
+      - run: uv sync --locked --all-packages --extra dev
       - run: .venv/bin/pre-commit run --all-files
       - run: .venv/bin/ruff check src tests providers
       - run: .venv/bin/ruff format --check src tests providers

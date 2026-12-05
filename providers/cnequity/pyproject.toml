@@ -15,3 +15,6 @@ cnequity = "joseph_dal_cnequity:CnequityProvider"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.uv.sources]
+joseph-dal = { workspace = true }
