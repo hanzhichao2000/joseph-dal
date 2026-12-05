@@ -413,3 +413,37 @@ def test_build_bundle_accepts_iso_string_clocks_and_dates():
     result = joseph_dal.build_bundle([naive], [DECISION_DAY], [], cutoff=CUTOFF, identity="test")
     assert result.observations[0].open_interest is None
     assert result.contracts[0].list_date is None
+
+
+def test_contract_known_at_is_the_earliest_known_row():
+    rows = [
+        {**row, "day": day, "known_at": f"{day}T15:00:00+08:00"}
+        for day in ("2025-01-13", "2025-01-14", "2025-01-15")
+        for row in (
+            {
+                "symbol": "A1",
+                "product": "A",
+                "open_interest": 100,
+                "multiplier": 10,
+                "listing_date": "2024-06-01",
+            },
+        )
+    ]
+    result = joseph_dal.build_bundle(
+        rows,
+        [date(2025, 1, 13), date(2025, 1, 14), date(2025, 1, 15)],
+        [],
+        cutoff=datetime(2025, 1, 14, 9, 35, tzinfo=SH),
+        identity="test",
+    )
+    contract = result.contracts[0]
+    assert contract.known_at == datetime(2025, 1, 13, 15, tzinfo=SH)
+    assert contract.list_date == date(2024, 6, 1)
+
+
+def test_effective_keeps_the_previous_contract_on_a_last_day_gap():
+    rows = [row("A2402", date(2025, 2, 21)), row("A2403", date(2025, 3, 21))]
+    inputs = make_bundle(rows, [observation("A2403", DECISION_DAY, 2000)], (DECISION_DAY,))
+    result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
+    assert result.decisions[0].status == "gap"
+    assert effective(result, "A", CUTOFF + timedelta(hours=1)) == "A2402"

@@ -190,7 +190,7 @@ def build_bundle(
             listing if listing is not None else (prior.list_date if prior else None),
             maturity if maturity is not None else (prior.maturity_date if prior else None),
             multiplier if multiplier is not None else (prior.multiplier if prior else None),
-            known,
+            known if prior is None else min(prior.known_at, known),
         )
         observations.append(
             Observation(
@@ -460,6 +460,9 @@ def effective(resolution: Resolution, product: str, as_of: datetime) -> str | No
     if not decisions:
         return None
     decision = max(decisions, key=lambda d: (d.decision_time, d.version))
-    if decision.status == "gap" or decision.effective_date is None:
+    if decision.status == "gap":
+        # A roll that cannot be decided for lack of a next trading day still maps the day.
+        return resolution.mapping.get((product, as_of.date()))
+    if decision.effective_date is None:
         return None
     return decision.new if as_of.date() >= decision.effective_date else decision.old
