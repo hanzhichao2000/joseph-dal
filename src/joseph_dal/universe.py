@@ -135,12 +135,31 @@ def build_bundle(
 
     names = ("open_interest", "volume", "settle", "multiplier", "margin_rate")
 
+    def clock(value: Any) -> datetime | None:
+        # Admitted events carry ISO strings; a naive or unparsable clock is unknown.
+        if isinstance(value, str):
+            try:
+                value = datetime.fromisoformat(value)
+            except ValueError:
+                return None
+        return value if isinstance(value, datetime) and value.utcoffset() is not None else None
+
+    def day(value: Any) -> date | None:
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value)
+            except ValueError:
+                return None
+        return value if isinstance(value, date) and not isinstance(value, datetime) else None
+
     def clock_of(row: Mapping[str, Any], name: str) -> datetime | None:
-        value = (row.get("availability") or {}).get(name, row.get("known_at"))
-        return value if isinstance(value, datetime) and _known(value, cutoff) else None
+        value = clock((row.get("availability") or {}).get(name, row.get("known_at")))
+        return value if value is not None and _known(value, cutoff) else None
 
     def field(row: Mapping[str, Any], name: str) -> Any:
-        return row.get(name) if clock_of(row, name) is not None else None
+        if clock_of(row, name) is None:
+            return None
+        return day(row.get(name)) if name in ("listing_date", "maturity_date") else row.get(name)
 
     def known_clock(row: Mapping[str, Any], included: Sequence[str]) -> datetime:
         # The whole row counts as known only once every included field is known.
@@ -148,11 +167,14 @@ def build_bundle(
         return max(clocks, default=cutoff)
 
     def observed_clock(row: Mapping[str, Any], known: datetime) -> datetime:
-        value = row.get("observed_at")
-        return value if isinstance(value, datetime) and value.utcoffset() is not None else known
+        value = clock(row.get("observed_at"))
+        return value if value is not None else known
 
     for row in rows:
-        symbol, product, day = row["symbol"], row["product"], row["day"]
+        symbol, product = row["symbol"], row["product"]
+        trading_date = day(row["day"])
+        if trading_date is None:
+            raise ValueError("contract-day rows carry a trading date")
         key = (product, symbol)
         prior = contracts.get(key)
         listing = field(row, "listing_date")
@@ -173,7 +195,7 @@ def build_bundle(
         observations.append(
             Observation(
                 symbol,
-                day,
+                trading_date,
                 "day",
                 str(observed.tzinfo),
                 observed,

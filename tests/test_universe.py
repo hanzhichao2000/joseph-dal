@@ -390,3 +390,26 @@ def test_build_bundle_keeps_real_clocks():
         "open_interest": CUTOFF + timedelta(minutes=7),
         "multiplier": CUTOFF,
     }
+
+
+def test_build_bundle_accepts_iso_string_clocks_and_dates():
+    event = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY.isoformat(),
+        "open_interest": 100,
+        "multiplier": 10,
+        "listing_date": "2024-06-01",
+        "maturity_date": "2025-02-21",
+        "known_at": "2025-01-15T15:00:00+08:00",
+        "observed_at": "2025-01-15T15:00:00+08:00",
+    }
+    result = joseph_dal.build_bundle([event], [DECISION_DAY], [], cutoff=CUTOFF, identity="test")
+    assert result.contracts[0].list_date == date(2024, 6, 1)
+    assert result.contracts[0].maturity_date == date(2025, 2, 21)
+    assert result.observations[0].open_interest == 100
+    assert result.observations[0].known_at == CUTOFF
+    naive = {**event, "known_at": "2025-01-15T15:00:00"}
+    result = joseph_dal.build_bundle([naive], [DECISION_DAY], [], cutoff=CUTOFF, identity="test")
+    assert result.observations[0].open_interest is None
+    assert result.contracts[0].list_date is None
