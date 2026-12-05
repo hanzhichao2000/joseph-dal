@@ -411,8 +411,8 @@ def test_build_bundle_accepts_iso_string_clocks_and_dates():
     assert result.observations[0].known_at == datetime(2025, 1, 15, 15, tzinfo=SH)
     naive = {**event, "known_at": "2025-01-15T15:00:00"}
     result = joseph_dal.build_bundle([naive], [DECISION_DAY], [], cutoff=CUTOFF, identity="test")
-    assert result.observations[0].open_interest is None
-    assert result.contracts[0].list_date is None
+    assert not result.observations
+    assert not result.contracts
 
 
 def test_contract_known_at_is_the_earliest_known_row():
@@ -447,3 +447,204 @@ def test_effective_keeps_the_previous_contract_on_a_last_day_gap():
     result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
     assert result.decisions[0].status == "gap"
     assert effective(result, "A", CUTOFF + timedelta(hours=1)) == "A2402"
+
+
+def test_unknown_entire_row_does_not_shadow_previous_observation():
+    earlier = CUTOFF - timedelta(days=1)
+    events = [
+        {
+            "symbol": "A1",
+            "product": "A",
+            "day": earlier.date(),
+            "known_at": earlier,
+            "listing_date": date(2024, 1, 1),
+            "open_interest": 100,
+        },
+        {
+            "symbol": "A1",
+            "product": "A",
+            "day": DECISION_DAY,
+            "known_at": CUTOFF + timedelta(minutes=1),
+            "open_interest": 200,
+        },
+    ]
+    inputs = joseph_dal.build_bundle(
+        events,
+        [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+        [RolloverState("A", "A1", ())],
+        cutoff=CUTOFF,
+        identity="b",
+    )
+    result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
+    assert result.decisions[0].status == "hold"
+    assert len(inputs.observations) == 1
+
+
+def test_latest_partially_known_row_with_unknown_metric_excludes_contract():
+    events = [
+        {
+            "symbol": "A1",
+            "product": "A",
+            "day": DECISION_DAY - timedelta(days=1),
+            "known_at": CUTOFF - timedelta(days=1),
+            "listing_date": date(2024, 1, 1),
+            "open_interest": 100,
+        },
+        {
+            "symbol": "A1",
+            "product": "A",
+            "day": DECISION_DAY,
+            "known_at": CUTOFF,
+            "open_interest": 200,
+            "volume": 1,
+            "availability": {"open_interest": CUTOFF + timedelta(minutes=1)},
+        },
+    ]
+    inputs = joseph_dal.build_bundle(
+        events,
+        [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+        [RolloverState("A", "A1", ())],
+        cutoff=CUTOFF,
+        identity="b",
+    )
+    result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
+    assert result.decisions[0].status == "gap"
+    assert (
+        result.decisions[0].gaps[0].reason == "missing eligible candidates or required observations"
+    )
+
+
+def test_metric_clock_alone_controls_visibility_at_resolve_cutoff():
+    event = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "known_at": CUTOFF,
+        "listing_date": date(2024, 1, 1),
+        "open_interest": 100,
+        "settle": 20,
+        "availability": {"settle": CUTOFF + timedelta(minutes=12)},
+    }
+    inputs = joseph_dal.build_bundle(
+        [event],
+        [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+        [RolloverState("A", "A1", ())],
+        cutoff=CUTOFF + timedelta(minutes=12),
+        identity="b",
+    )
+    result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
+    assert result.decisions[0].status == "hold"
+
+
+def test_build_bundle_effective_clock_boundary():
+    event = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "known_at": CUTOFF - timedelta(days=1),
+        "open_interest": 100,
+        "availability": {"open_interest": CUTOFF + timedelta(seconds=1)},
+    }
+    before = joseph_dal.build_bundle([event], [DECISION_DAY], [], cutoff=CUTOFF, identity="b")
+    at = joseph_dal.build_bundle(
+        [event], [DECISION_DAY], [], cutoff=CUTOFF + timedelta(seconds=1), identity="b"
+    )
+    assert not before.observations
+    assert at.observations[0].open_interest == 100
+
+
+def test_contract_rows_can_be_carried_to_next_bundle():
+    first = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY - timedelta(days=1),
+        "known_at": CUTOFF - timedelta(days=1),
+        "listing_date": date(2024, 1, 1),
+        "open_interest": 100,
+    }
+    second = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "known_at": CUTOFF,
+        "open_interest": 200,
+    }
+    initial = joseph_dal.build_bundle([first], [DECISION_DAY], [], cutoff=CUTOFF, identity="b")
+    inputs = joseph_dal.build_bundle(
+        [second],
+        [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+        [RolloverState("A", "A1", ())],
+        cutoff=CUTOFF,
+        identity="b",
+        prior_contracts=initial.contracts,
+    )
+    result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
+    assert result.decisions[0].status == "hold"
+
+
+def test_night_session_uses_explicit_trading_day():
+    day = DECISION_DAY
+    next_day = day + timedelta(days=1)
+    inputs = make_bundle(
+        [row("A1", date(2025, 2, 21)), row("A2", date(2025, 3, 21))],
+        [observation("A2", day, 200)],
+        (day, next_day, next_day + timedelta(days=1)),
+    )
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    first = resolve(declared, inputs, cutoff=CUTOFF)
+    night = datetime(2025, 1, 15, 21, tzinfo=SH)
+    assert effective(first, "A", night, trading_day=next_day) == "A2"
+    second = resolve(declared, inputs, cutoff=night, trading_day=next_day, previous=first)
+    assert second.decisions[0].old == "A2"
+    assert second.decisions[0].effective_date == next_day + timedelta(days=1)
+
+
+def test_carried_listing_clock_prevents_early_eligibility():
+    late = CUTOFF + timedelta(minutes=12)
+    event = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "known_at": CUTOFF,
+        "listing_date": date(2024, 1, 1),
+        "open_interest": 100,
+        "availability": {"listing_date": late},
+    }
+    state = [RolloverState("A", "A1", ())]
+    calendar = [DECISION_DAY, DECISION_DAY + timedelta(days=1)]
+    built = joseph_dal.build_bundle([event], calendar, state, cutoff=late, identity="b")
+    carried = joseph_dal.build_bundle(
+        [], calendar, state, cutoff=late, identity="b", prior_contracts=built.contracts
+    )
+    inputs = Bundle(
+        carried.identity, carried.calendar, carried.contracts, built.observations, carried.state
+    )
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    assert resolve(declared, inputs, cutoff=CUTOFF).decisions[0].status == "gap"
+    assert resolve(declared, inputs, cutoff=late).decisions[0].status == "hold"
+
+
+def test_carried_maturity_clock_does_not_look_ahead():
+    late = CUTOFF + timedelta(minutes=12)
+    event = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "known_at": CUTOFF,
+        "listing_date": date(2024, 1, 1),
+        "open_interest": 100,
+        "maturity_date": date(2025, 4, 1),
+        "availability": {"maturity_date": late},
+    }
+    state = [RolloverState("A", "A1", ())]
+    calendar = [DECISION_DAY, DECISION_DAY + timedelta(days=1)]
+    built = joseph_dal.build_bundle([event], calendar, state, cutoff=late, identity="b")
+    carried = joseph_dal.build_bundle(
+        [], calendar, state, cutoff=late, identity="b", prior_contracts=built.contracts
+    )
+    inputs = Bundle(
+        carried.identity, carried.calendar, carried.contracts, built.observations, carried.state
+    )
+    declared = UniverseDeclaration(products=["A"], rule=rule(min_days_before_expiry=1))
+    assert resolve(declared, inputs, cutoff=CUTOFF).decisions[0].status == "gap"
+    assert resolve(declared, inputs, cutoff=late).decisions[0].status == "hold"
