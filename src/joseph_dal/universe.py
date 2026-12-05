@@ -23,7 +23,7 @@ class ContractRow:
     exchange: str
     list_date: date | None
     maturity_date: date | None
-    multiplier: float
+    multiplier: float | None
     known_at: datetime
 
 
@@ -38,6 +38,9 @@ class Observation:
     open_interest: float | None
     volume: float | None
     settle: float | None
+    multiplier: float | None = None
+    margin_rate: float | None = None
+    availability: Mapping[str, datetime | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,78 @@ def _known(value: datetime, cutoff: datetime) -> bool:
     return value.utcoffset() is not None and value <= cutoff
 
 
+def build_bundle(
+    rows: Sequence[Mapping[str, Any]],
+    calendar: Sequence[date],
+    state: Sequence[RolloverState],
+    *,
+    cutoff: datetime,
+    identity: str,
+) -> Bundle:
+    """Build cutoff-filtered universe inputs from admitted contract-day rows."""
+    if cutoff.utcoffset() is None:
+        raise ValueError("cutoff must be timezone-aware")
+    contracts: dict[tuple[str, str], ContractRow] = {}
+    observations: list[Observation] = []
+
+    names = ("open_interest", "volume", "settle", "multiplier", "margin_rate")
+
+    def clock_of(row: Mapping[str, Any], name: str) -> datetime | None:
+        value = (row.get("availability") or {}).get(name, row.get("known_at"))
+        return value if isinstance(value, datetime) and _known(value, cutoff) else None
+
+    def field(row: Mapping[str, Any], name: str) -> Any:
+        return row.get(name) if clock_of(row, name) is not None else None
+
+    def known_clock(row: Mapping[str, Any], included: Sequence[str]) -> datetime:
+        # The whole row counts as known only once every included field is known.
+        clocks = [value for name in included if (value := clock_of(row, name)) is not None]
+        return max(clocks, default=cutoff)
+
+    def observed_clock(row: Mapping[str, Any], known: datetime) -> datetime:
+        value = row.get("observed_at")
+        return value if isinstance(value, datetime) and value.utcoffset() is not None else known
+
+    for row in rows:
+        symbol, product, day = row["symbol"], row["product"], row["day"]
+        key = (product, symbol)
+        prior = contracts.get(key)
+        listing = field(row, "listing_date")
+        maturity = field(row, "maturity_date")
+        multiplier = field(row, "multiplier")
+        included = [name for name in names if field(row, name) is not None]
+        known = known_clock(row, included)
+        observed = observed_clock(row, known)
+        contracts[key] = ContractRow(
+            symbol,
+            product,
+            "",
+            listing if listing is not None else (prior.list_date if prior else None),
+            maturity if maturity is not None else (prior.maturity_date if prior else None),
+            multiplier if multiplier is not None else (prior.multiplier if prior else None),
+            known,
+        )
+        observations.append(
+            Observation(
+                symbol,
+                day,
+                "day",
+                str(observed.tzinfo),
+                observed,
+                known,
+                field(row, "open_interest"),
+                field(row, "volume"),
+                field(row, "settle"),
+                multiplier,
+                field(row, "margin_rate"),
+                {name: clock_of(row, name) for name in included},
+            )
+        )
+    return Bundle(
+        identity, tuple(calendar), tuple(contracts.values()), tuple(observations), tuple(state)
+    )
+
+
 def _latest(symbol: str, day: date, bundle: Bundle, cutoff: datetime) -> Observation | None:
     rows = [
         o
@@ -149,7 +224,7 @@ def resolve(
         rule = declaration.rule
         gaps: list[Gap] = []
         annotations: list[str] = []
-        if day is None or effective is None:
+        if day is None:
             gaps.append(Gap(product, cutoff.date(), "calendar does not cover the decision"))
             decisions.append(
                 _decision(
@@ -179,6 +254,32 @@ def resolve(
             ]
             if earlier:
                 old = max(earlier)[1]
+        if effective is None:
+            reason = (
+                "missing current contract and rollover history"
+                if old is None
+                else "missing next trading day"
+            )
+            gaps.append(Gap(product, day, reason))
+            decisions.append(
+                _decision(
+                    rule,
+                    product,
+                    cutoff,
+                    day,
+                    old,
+                    None,
+                    None,
+                    bundle,
+                    (),
+                    gaps,
+                    annotations,
+                    previous,
+                )
+            )
+            if old is not None:
+                mapping[(product, day)] = old
+            continue
         eligible: list[tuple[ContractRow, Observation]] = []
         used: list[object] = []
         for row in bundle.contracts:
