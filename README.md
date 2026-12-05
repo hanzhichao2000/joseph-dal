@@ -91,7 +91,7 @@ its authenticity and protection are the caller's responsibility.
 
 The following runnable example uses the minimal offline `FixtureProvider` in
 `tests/test_readme_streaming.py` and the checked-in Parquet fixture. From the repository root,
-install the development dependencies (`pip install -e '.[dev]'`) and run this Python block:
+install the development dependencies (`uv sync --locked --all-packages --extra dev`) and run this Python block:
 
 <!-- fixture-stream-start -->
 ```python
@@ -192,5 +192,5 @@ Boundaries:
 
 ## Local hooks
 
-`pip install -e ".[dev]" && pre-commit install && pre-commit install --hook-type pre-push`.
+Run `uv sync --locked --all-packages --extra dev`, then `.venv/bin/pre-commit install && .venv/bin/pre-commit install --hook-type pre-push`.
 `keywords/public-boundary.txt` holds publishable markers only; private-term scanning runs in the private hub on the PR head.
