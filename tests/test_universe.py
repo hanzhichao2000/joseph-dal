@@ -408,7 +408,7 @@ def test_build_bundle_accepts_iso_string_clocks_and_dates():
     assert result.contracts[0].list_date == date(2024, 6, 1)
     assert result.contracts[0].maturity_date == date(2025, 2, 21)
     assert result.observations[0].open_interest == 100
-    assert result.observations[0].known_at == CUTOFF
+    assert result.observations[0].known_at == datetime(2025, 1, 15, 15, tzinfo=SH)
     naive = {**event, "known_at": "2025-01-15T15:00:00"}
     result = joseph_dal.build_bundle([naive], [DECISION_DAY], [], cutoff=CUTOFF, identity="test")
     assert result.observations[0].open_interest is None
