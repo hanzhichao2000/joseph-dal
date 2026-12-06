@@ -53,11 +53,14 @@ PYTHON
 
 ## Dependencies and releases
 
-Joseph dependencies are pinned to the full commit SHA of a released upstream tag, never to a
-branch or a version range. `pyproject.toml` and `providers/cnequity/pyproject.toml` both pin
-`joseph-api`; read the current value in those manifests and move both together to the same SHA
-once the upstream tag exists. The dependency policy is the `jeco-dependency-versioning` skill
-in `joseph-dev`.
+Joseph dependencies are pinned to a full commit SHA, never to a branch or a version range: of a
+released upstream tag, or, until the owner confirms the formal review (the dev phase), of a commit
+on the upstream's `main` whose `main` CI is green. `pyproject.toml` and
+`providers/cnequity/pyproject.toml` both pin `joseph-api`; read the current value in those
+manifests and move both together to the same SHA once the upstream tag exists or, in the dev
+phase, in an ordinary pull request that records the SHA and the upstream pull request. In the dev
+phase no version bump, tag or Release is produced. The dependency policy is the
+`jeco-dependency-versioning` skill in `joseph-dev`.
 
 The repository is a `uv` workspace: `uv.lock` covers the host and both providers together.
 Declare third-party dependencies with `>=` lower bounds; exact versions live in `uv.lock`.
