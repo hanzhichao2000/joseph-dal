@@ -1130,3 +1130,36 @@ def test_naive_contract_clock_cannot_become_visible_from_field_clocks():
     ).decisions[0]
     assert decision.status == "gap"
     assert decision.new is None
+
+
+def test_prior_metadata_history_ignores_naive_clock_and_preserves_future_revision():
+    future = CUTOFF + timedelta(minutes=10)
+    prior = replace(
+        row("A1", date(2025, 2, 21)),
+        known_at=CUTOFF,
+        history={
+            "list_date": (
+                (CUTOFF.replace(tzinfo=None), date(2023, 1, 1)),
+                (future, date(2025, 2, 1)),
+            )
+        },
+    )
+    event = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "known_at": CUTOFF,
+        "listing_date": date(2024, 1, 1),
+        "open_interest": 100,
+    }
+    calendar = [DECISION_DAY, DECISION_DAY + timedelta(days=1)]
+    state = [RolloverState("A", "A1", ())]
+    inputs = joseph_dal.build_bundle(
+        [event], calendar, state, cutoff=CUTOFF, identity="b", prior_contracts=[prior]
+    )
+    versions = inputs.contracts[0].history["list_date"]
+    assert versions == ((CUTOFF, date(2024, 1, 1)), (future, date(2025, 2, 1)))
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    earlier = resolve(declared, inputs, cutoff=CUTOFF)
+    assert earlier.decisions[0].status == "hold"
+    assert resolve(declared, inputs, cutoff=future).decisions[0].status == "gap"

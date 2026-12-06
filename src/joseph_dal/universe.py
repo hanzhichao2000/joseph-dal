@@ -218,8 +218,9 @@ def build_bundle(
             ("maturity_date", "maturity_date", maturity),
             ("multiplier", "multiplier", multiplier),
         ):
-            versions = list((prior.history or {}).get(name, ())) if prior else []
-            if prior and not versions and getattr(prior, name) is not None:
+            prior_versions = (prior.history or {}).get(name, ()) if prior else ()
+            versions = [(c, v) for c, v in prior_versions if c.utcoffset() is not None]
+            if prior and not prior_versions and getattr(prior, name) is not None:
                 prior_clock = (prior.availability or {}).get(name, prior.known_at)
                 if prior_clock is not None and prior_clock.utcoffset() is not None:
                     versions.append((prior_clock, getattr(prior, name)))
