@@ -5,9 +5,11 @@ The resolver reads only the supplied bundle. A field is visible iff its effectiv
 naive or missing clocks are unknown. Build bundles with the decision-time cutoff.
 A wholly unknown row is not an input. If the latest real observation lacks the ranking
 metric, its contract is excluded rather than falling back to an older observation; a
-missing eligible candidate produces a gap. Observations at the same event time are ordered
-by the ranking metric's effective clock, not by unrelated fields. Ranking ties break by earliest maturity, then
-symbol. DAL chooses no rule: the consumer declares it.
+missing eligible candidate produces a gap. At the same observation time (or within
+one trading day for undated rows), each field uses its own latest visible clock;
+conflicting values at that clock are unknown, but the conflict is recorded in the decision's
+input identities. Ranking ties break by earliest maturity, then symbol. DAL chooses no rule:
+the consumer declares it.
 
 Pass a prior bundle's contracts as build_bundle(prior_contracts=...) to carry metadata
 across streaming batches; each metadata field retains its effective-clock history. For night
@@ -20,7 +22,7 @@ building a bundle with the relevant decision-time cutoff.
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Any, Literal
 
@@ -46,7 +48,7 @@ class Observation:
     trading_date: date
     session: str
     timezone: str
-    observed_at: datetime
+    observed_at: datetime | None
     known_at: datetime
     open_interest: float | None
     volume: float | None
@@ -182,10 +184,6 @@ def build_bundle(
         clocks = [value for name in included if (value := clock_of(row, name)) is not None]
         return max(clocks, default=cutoff)
 
-    def observed_clock(row: Mapping[str, Any], known: datetime) -> datetime:
-        value = clock(row.get("observed_at"))
-        return value if value is not None else known
-
     for row in rows:
         symbol, product = row["symbol"], row["product"]
         trading_date = day(row["day"])
@@ -211,7 +209,7 @@ def build_bundle(
             ),
             default=known,
         )
-        observed = observed_clock(row, first_known)
+        observed = clock(row.get("observed_at"))
         history: dict[str, tuple[tuple[datetime, Any], ...]] = {}
         metadata_clocks: dict[str, datetime | None] = {}
         metadata_values: dict[str, Any] = {}
@@ -228,10 +226,15 @@ def build_bundle(
             new_clock = clock_of(row, source)
             if value is not None and new_clock is not None and (new_clock, value) not in versions:
                 versions.append((new_clock, value))
-            versions.sort(key=lambda item: item[0])
+            versions.sort(key=lambda item: (item[0], str(item[1])))
             history[name] = tuple(versions)
             metadata_clocks[name] = versions[-1][0] if versions else None
-            metadata_values[name] = versions[-1][1] if versions else None
+            metadata_values[name] = (
+                versions[-1][1]
+                if versions
+                and all(v == versions[-1][1] for c, v in versions if c == versions[-1][0])
+                else None
+            )
         contracts[key] = ContractRow(
             symbol,
             product,
@@ -248,7 +251,7 @@ def build_bundle(
                 symbol,
                 trading_date,
                 "day",
-                str(observed.tzinfo),
+                str(observed.tzinfo) if observed is not None else "",
                 observed,
                 known,
                 field(row, "open_interest"),
@@ -264,45 +267,89 @@ def build_bundle(
     )
 
 
+@dataclass(frozen=True)
+class _ObservationConflict:
+    symbol: str
+    trading_date: date
+    observed_at: datetime | None
+    field: str
+    known_at: datetime
+    values: tuple[float, ...]
+
+
 def _latest(
-    symbol: str, day: date, bundle: Bundle, cutoff: datetime, metric: str
-) -> Observation | None:
+    symbol: str, day: date, bundle: Bundle, cutoff: datetime
+) -> tuple[Observation | None, tuple[_ObservationConflict, ...]]:
     names = ("open_interest", "volume", "settle", "multiplier", "margin_rate")
-    rows = []
+    latest: tuple[date, tuple[datetime, ...]] | None = None
+    rows: list[tuple[Observation, dict[str, tuple[datetime, float]]]] = []
     for observation in bundle.observations:
         if observation.symbol != symbol or observation.trading_date > day:
             continue
+        observed = observation.observed_at
+        instant = (
+            observation.trading_date,
+            () if observed is None or observed.utcoffset() is None else (observed.astimezone(UTC),),
+        )
+        if latest is not None and instant < latest:
+            continue
         availability = observation.availability or {}
         visible = {
-            name: getattr(observation, name)
-            if (clock := availability.get(name, observation.known_at)) is not None
-            and _known(clock, cutoff)
-            else None
+            name: (clock.astimezone(UTC), value)
             for name in names
+            if (value := getattr(observation, name)) is not None
+            and (clock := availability.get(name, observation.known_at)) is not None
+            and _known(clock, cutoff)
         }
-        if any(value is not None for value in visible.values()):
-            rows.append(
-                replace(
-                    observation,
-                    open_interest=visible["open_interest"],
-                    volume=visible["volume"],
-                    settle=visible["settle"],
-                    multiplier=visible["multiplier"],
-                    margin_rate=visible["margin_rate"],
+        if not visible:
+            continue
+        if instant != latest:
+            latest = instant
+            rows.clear()
+        rows.append((observation, visible))
+
+    if not rows:
+        return None, ()
+    assert latest is not None
+    conflicts: list[_ObservationConflict] = []
+    selected: dict[str, float] = {}
+    clocks: dict[str, datetime] = {}
+    for name in names:
+        revisions = [visible[name] for _, visible in rows if name in visible]
+        if revisions:
+            clock, value = max(revisions, key=lambda revision: revision[0])
+            clocks[name] = clock
+            if all(
+                other_clock != clock or other_value == value
+                for other_clock, other_value in revisions
+            ):
+                selected[name] = value
+            else:
+                conflicts.append(
+                    _ObservationConflict(
+                        symbol,
+                        latest[0],
+                        latest[1][0] if latest[1] else None,
+                        name,
+                        clock,
+                        tuple(sorted({v for c, v in revisions if c == clock})),
+                    )
                 )
-            )
-    return max(
-        rows,
-        key=lambda o: (
-            o.trading_date,
-            o.observed_at,
-            (o.availability or {}).get(metric, o.known_at)
-            if getattr(o, metric) is not None
-            else datetime.min.replace(tzinfo=cutoff.tzinfo),
-            o.session,
-        ),
-        default=None,
-    )
+
+    observation = max((row for row, _ in rows), key=lambda row: row.session)
+    assert latest is not None
+    return replace(
+        observation,
+        timezone="UTC" if latest[1] else "",
+        observed_at=latest[1][0] if latest[1] else None,
+        known_at=max(clocks.values()),
+        open_interest=selected.get("open_interest"),
+        volume=selected.get("volume"),
+        settle=selected.get("settle"),
+        multiplier=selected.get("multiplier"),
+        margin_rate=selected.get("margin_rate"),
+        availability=clocks,
+    ), tuple(conflicts)
 
 
 def resolve(
@@ -385,33 +432,64 @@ def resolve(
         eligible: list[tuple[ContractRow, Observation]] = []
         used: list[object] = []
 
-        def metadata(source: ContractRow, name: str) -> Any:
+        def metadata(
+            source: ContractRow, name: str
+        ) -> tuple[Any, datetime | None, tuple[Any, ...]]:
             if source.history is not None and name in source.history:
                 visible = [
-                    (clock, value) for clock, value in source.history[name] if _known(clock, cutoff)
+                    (clock.astimezone(UTC), value)
+                    for clock, value in source.history[name]
+                    if _known(clock, cutoff)
                 ]
-                return max(visible, key=lambda item: item[0])[1] if visible else None
-            clock = (source.availability or {}).get(name, source.known_at)
-            return getattr(source, name) if clock is not None and _known(clock, cutoff) else None
+            else:
+                clock = (source.availability or {}).get(name, source.known_at)
+                value = getattr(source, name)
+                visible = (
+                    [(clock.astimezone(UTC), value)]
+                    if clock is not None and value is not None and _known(clock, cutoff)
+                    else []
+                )
+            if not visible:
+                return None, None, ()
+            latest_clock = max(clock for clock, _ in visible)
+            values = tuple(
+                sorted({value for clock, value in visible if clock == latest_clock}, key=str)
+            )
+            return (values[0] if len(values) == 1 else None), latest_clock, values
 
         for source_row in bundle.contracts:
+            if source_row.product != product:
+                continue
+            if not _known(source_row.known_at, cutoff):
+                annotations.append(f"excluded {source_row.symbol}: listing unknown at cutoff")
+                continue
+            fields = {
+                name: metadata(source_row, name)
+                for name in ("list_date", "maturity_date", "multiplier")
+            }
             row = replace(
                 source_row,
-                list_date=metadata(source_row, "list_date"),
-                maturity_date=metadata(source_row, "maturity_date"),
-                multiplier=metadata(source_row, "multiplier"),
+                list_date=fields["list_date"][0],
+                maturity_date=fields["maturity_date"][0],
+                multiplier=fields["multiplier"][0],
+                known_at=source_row.known_at.astimezone(UTC),
+                availability={name: field[1] for name, field in fields.items()},
+                history={
+                    name: tuple((field[1], value) for value in field[2] if field[1] is not None)
+                    for name, field in fields.items()
+                },
             )
+            if any(len(field[2]) > 1 for field in fields.values()):
+                used.append(row)
             if row.product != product or row.list_date is None or row.list_date > day:
-                continue
-            if not _known(row.known_at, cutoff):
-                annotations.append(f"excluded {row.symbol}: listing unknown at cutoff")
                 continue
             if rule.min_days_before_expiry is not None and (
                 row.maturity_date is None
                 or (row.maturity_date - effective).days <= rule.min_days_before_expiry
             ):
                 continue
-            observation = _latest(row.symbol, day, bundle, cutoff, rule.metric)
+            observation, conflicts = _latest(row.symbol, day, bundle, cutoff)
+            used.extend(conflicts)
             if observation is None:
                 annotations.append(f"excluded {row.symbol}: observation unknown at cutoff")
                 continue
@@ -446,7 +524,8 @@ def resolve(
         elif new is None:
             gaps.append(Gap(product, day, "missing eligible candidates or required observations"))
         elif new != old and rule.ratio is not None:
-            current = _latest(old, day, bundle, cutoff, rule.metric)
+            current, conflicts = _latest(old, day, bundle, cutoff)
+            used.extend(conflicts)
             if current is None or getattr(current, rule.metric) is None:
                 gaps.append(
                     Gap(product, day, f"current contract observation unknown at cutoff: {old}")
@@ -517,7 +596,7 @@ def _decision(
         next((d for d in previous.decisions if d.product == product), None) if previous else None
     )
     stable = prior is not None and prior.decision_id == digest and prior.cutoff == cutoff
-    version = 1 if prior is None or stable else prior.version + 1
+    version = 1 if prior is None else prior.version + (0 if stable else 1)
     if prior and prior.status == "gap" and not gaps:
         annotations.append(
             f"resolves gap {prior.decision_id[:12]} left at {prior.cutoff.isoformat()}"

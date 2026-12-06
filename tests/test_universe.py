@@ -1,5 +1,6 @@
 import json
-from datetime import date, datetime, timedelta, timezone
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta, timezone
 from importlib.resources import files
 from unittest.mock import patch
 
@@ -536,6 +537,255 @@ def test_metric_clock_alone_controls_visibility_at_resolve_cutoff():
     assert result.decisions[0].status == "hold"
 
 
+@pytest.mark.parametrize("settle_minutes", [0, 12, 13])
+@pytest.mark.parametrize("build_later", [False, True])
+def test_settlement_clock_does_not_change_open_interest_revision(settle_minutes, build_later):
+    observed = datetime(2025, 1, 15, 15, tzinfo=SH)
+    cutoff = observed + timedelta(minutes=12)
+    common = {
+        "product": "A",
+        "day": DECISION_DAY,
+        "observed_at": observed,
+        "listing_date": date(2024, 1, 1),
+    }
+    events = [
+        {
+            **common,
+            "symbol": "A1",
+            "open_interest": 100,
+            "settle": 20,
+            "known_at": observed,
+            "availability": {"settle": observed + timedelta(minutes=settle_minutes)},
+        },
+        {
+            **common,
+            "symbol": "A1",
+            "open_interest": 300,
+            "known_at": observed + timedelta(minutes=5),
+        },
+        {**common, "symbol": "A2", "open_interest": 200, "known_at": observed},
+    ]
+    inputs = joseph_dal.build_bundle(
+        events,
+        [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+        [RolloverState("A", "A2", ())],
+        cutoff=cutoff + timedelta(minutes=build_later),
+        identity="b",
+    )
+    assert any(item.settle == 20 for item in inputs.observations) == (
+        settle_minutes <= 12 + build_later
+    )
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    assert resolve(declared, inputs, cutoff=cutoff).decisions[0].new == "A1"
+
+    minimum = UniverseDeclaration(products=["A"], rule=rule(min_open_interest=300))
+    above = UniverseDeclaration(products=["A"], rule=rule(min_open_interest=301))
+    assert resolve(minimum, inputs, cutoff=cutoff).decisions[0].new == "A1"
+    assert resolve(above, inputs, cutoff=cutoff).decisions[0].status == "gap"
+
+
+@pytest.mark.parametrize("settle_minutes", [0, 12, 13])
+@pytest.mark.parametrize("has_row_clock", [False, True])
+def test_daily_revisions_without_observed_at_do_not_use_other_field_clocks(
+    settle_minutes, has_row_clock
+):
+    start = datetime(2025, 1, 15, 15, tzinfo=SH)
+    cutoff = start + timedelta(minutes=12)
+    settle_clock = start + timedelta(minutes=settle_minutes)
+    common = {"product": "A", "day": DECISION_DAY, "listing_date": date(2024, 1, 1)}
+
+    def revision(symbol, interest, minutes):
+        known = start + timedelta(minutes=minutes)
+        result = {
+            **common,
+            "symbol": symbol,
+            "open_interest": interest,
+            "availability": {"open_interest": known, "listing_date": known},
+        }
+        if has_row_clock:
+            result["known_at"] = known
+        return result
+
+    newer = revision("A1", 300, 5)
+    newer["settle"] = 20
+    newer["availability"]["settle"] = settle_clock
+    events = [newer, revision("A1", 100, 3), revision("A2", 200, 0)]
+    inputs = joseph_dal.build_bundle(
+        events,
+        [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+        [RolloverState("A", "A2", ())],
+        cutoff=cutoff,
+        identity="b",
+    )
+    assert any(item.settle == 20 for item in inputs.observations) == (settle_minutes <= 12)
+    for minimum in (None, 300):
+        declared = UniverseDeclaration(products=["A"], rule=rule(min_open_interest=minimum))
+        assert resolve(declared, inputs, cutoff=cutoff).decisions[0].new == "A1"
+    above = UniverseDeclaration(products=["A"], rule=rule(min_open_interest=301))
+    assert resolve(above, inputs, cutoff=cutoff).decisions[0].status == "gap"
+
+
+def test_known_field_on_new_explicit_observation_does_not_join_undated_revisions():
+    earlier = CUTOFF - timedelta(minutes=5)
+    common = {"symbol": "A1", "product": "A", "day": DECISION_DAY}
+    events = [
+        {**common, "listing_date": date(2024, 1, 1), "open_interest": 300, "known_at": earlier},
+        {**common, "observed_at": earlier, "settle": 20, "known_at": earlier},
+    ]
+    inputs = joseph_dal.build_bundle(
+        events,
+        [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+        [RolloverState("A", "A1", ())],
+        cutoff=CUTOFF,
+        identity="b",
+    )
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    assert resolve(declared, inputs, cutoff=CUTOFF).decisions[0].status == "gap"
+
+
+@pytest.mark.parametrize("representation", ["duplicate", "utc", "mixed", "reordered"])
+def test_equivalent_observations_do_not_change_decision_version(representation):
+    item = observation("A1", DECISION_DAY, 300)
+    utc_item = replace(
+        item,
+        timezone="UTC",
+        observed_at=item.observed_at.astimezone(UTC),
+        known_at=item.known_at.astimezone(UTC),
+        availability={"open_interest": item.known_at.astimezone(UTC)},
+    )
+    observations = {
+        "duplicate": [item, item],
+        "utc": [utc_item],
+        "mixed": [item, utc_item],
+        "reordered": [utc_item, item],
+    }
+    contracts = [row("A1", date(2025, 2, 21))]
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    first = resolve(declared, make_bundle(contracts, [item]), cutoff=CUTOFF)
+    same = resolve(
+        declared,
+        make_bundle(contracts, observations[representation]),
+        cutoff=CUTOFF,
+        previous=first,
+    )
+    assert first.decisions[0].status == same.decisions[0].status == "hold"
+    assert first.decisions[0].decision_id == same.decisions[0].decision_id
+    assert first.decisions[0].version == same.decisions[0].version == 1
+
+
+@pytest.mark.parametrize("change", ["value", "clock"])
+def test_visible_observation_revision_changes_decision_identity(change):
+    item = observation("A1", DECISION_DAY, 300)
+    revised = (
+        replace(item, open_interest=301)
+        if change == "value"
+        else replace(item, availability={"open_interest": CUTOFF - timedelta(minutes=1)})
+    )
+    contracts = [row("A1", date(2025, 2, 21))]
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    first = resolve(declared, make_bundle(contracts, [item]), cutoff=CUTOFF)
+    second = resolve(declared, make_bundle(contracts, [revised]), cutoff=CUTOFF, previous=first)
+    assert first.decisions[0].status == second.decisions[0].status == "hold"
+    assert first.decisions[0].decision_id != second.decisions[0].decision_id
+    assert second.decisions[0].version == 2
+    repeated = resolve(
+        declared, make_bundle(contracts, [revised, revised]), cutoff=CUTOFF, previous=second
+    )
+    assert repeated.decisions[0].decision_id == second.decisions[0].decision_id
+    assert repeated.decisions[0].version == 2
+
+
+def test_threshold_and_ranking_use_independent_revisions_at_one_observation_time():
+    common = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "observed_at": CUTOFF - timedelta(minutes=10),
+        "listing_date": date(2024, 1, 1),
+    }
+    events = [
+        {**common, "open_interest": 300, "known_at": CUTOFF - timedelta(minutes=1)},
+        {**common, "volume": 200, "known_at": CUTOFF},
+    ]
+    inputs = joseph_dal.build_bundle(
+        events,
+        [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+        [RolloverState("A", "A1", ())],
+        cutoff=CUTOFF,
+        identity="b",
+    )
+    for metric in ("open_interest", "volume"):
+        declared = UniverseDeclaration(
+            products=["A"], rule=rule(metric=metric, min_volume=200, min_open_interest=300)
+        )
+        assert resolve(declared, inputs, cutoff=CUTOFF).decisions[0].status == "hold"
+
+
+@pytest.mark.parametrize(("revision", "status"), [(300, "hold"), (400, "gap")])
+def test_equal_field_clocks_do_not_choose_conflicting_values_by_input_order(revision, status):
+    common = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "known_at": CUTOFF,
+        "observed_at": CUTOFF - timedelta(minutes=10),
+        "listing_date": date(2024, 1, 1),
+    }
+    events = [
+        {**common, "open_interest": 300},
+        {**common, "open_interest": revision},
+    ]
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    for order in (events, events[::-1]):
+        inputs = joseph_dal.build_bundle(
+            order,
+            [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+            [RolloverState("A", "A1", ())],
+            cutoff=CUTOFF,
+            identity="b",
+        )
+        assert resolve(declared, inputs, cutoff=CUTOFF).decisions[0].status == status
+
+
+@pytest.mark.parametrize("by_ratio", [False, True])
+def test_same_clock_conflict_is_a_versioned_gap_input(by_ratio):
+    current = observation("A1", DECISION_DAY, 100)
+    conflict = replace(current, open_interest=200)
+    changed = replace(conflict, open_interest=300)
+    contracts = [row("A1", date(2025, 2, 21))]
+    other = []
+    if by_ratio:
+        contracts.append(row("A2", date(2025, 3, 21)))
+        other.append(observation("A2", DECISION_DAY, 1000))
+    declared = UniverseDeclaration(products=["A"], rule=rule(ratio=1.1 if by_ratio else None))
+
+    def replay(observations, previous=None):
+        return resolve(
+            declared,
+            make_bundle(contracts, [*observations, *other]),
+            cutoff=CUTOFF,
+            previous=previous,
+        )
+
+    initial = replay([current, conflict])
+    equivalent = replay([conflict, current, current], initial)
+    revised = replay([current, changed], equivalent)
+    resolved = replay([current], revised)
+
+    first, same, revision, resolution = (
+        result.decisions[0] for result in (initial, equivalent, revised, resolved)
+    )
+    assert first.status == same.status == revision.status == "gap"
+    assert first.input_identities == same.input_identities
+    assert first.decision_id == same.decision_id
+    assert first.version == same.version == 1
+    assert revision.input_identities != same.input_identities
+    assert revision.decision_id != same.decision_id
+    assert revision.version == 2
+    assert resolution.status == ("roll" if by_ratio else "hold")
+    assert resolution.version == 3
+
+
 def test_build_bundle_effective_clock_boundary():
     event = {
         "symbol": "A1",
@@ -757,3 +1007,126 @@ def test_effective_clock_not_observation_time_controls_visibility():
     )
     declared = UniverseDeclaration(products=["A"], rule=rule())
     assert resolve(declared, inputs, cutoff=early).decisions[0].status == "hold"
+
+
+def test_metadata_conflict_is_order_independent_and_versioned():
+    common = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "known_at": CUTOFF,
+        "open_interest": 100,
+    }
+    events = [
+        {**common, "listing_date": date(2024, 1, 1)},
+        {**common, "listing_date": date(2025, 2, 1)},
+    ]
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+
+    def replay(rows, previous=None):
+        bundle = joseph_dal.build_bundle(
+            rows,
+            [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+            [RolloverState("A", "A1", ())],
+            cutoff=CUTOFF,
+            identity="b",
+        )
+        return bundle, resolve(declared, bundle, cutoff=CUTOFF, previous=previous)
+
+    bundle, first = replay(events)
+    reverse_bundle, reverse = replay(events[::-1], first)
+    assert bundle.contracts[0].list_date is reverse_bundle.contracts[0].list_date is None
+    assert first.decisions[0].status == reverse.decisions[0].status == "gap"
+    assert first.decisions[0].decision_id == reverse.decisions[0].decision_id
+    changed = [events[0], {**events[1], "listing_date": date(2025, 3, 1)}]
+    _, revised = replay(changed, reverse)
+    assert revised.decisions[0].decision_id != reverse.decisions[0].decision_id
+    assert revised.decisions[0].version == 2
+
+
+def test_future_metadata_does_not_change_earlier_decision_identity():
+    common = {
+        "symbol": "A1",
+        "product": "A",
+        "day": DECISION_DAY,
+        "open_interest": 100,
+        "known_at": CUTOFF,
+    }
+    first_row = {**common, "listing_date": date(2024, 1, 1)}
+    future_row = {
+        **common,
+        "listing_date": date(2024, 2, 1),
+        "known_at": CUTOFF + timedelta(minutes=10),
+    }
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+
+    def bundle(rows, cutoff):
+        return joseph_dal.build_bundle(
+            rows,
+            [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
+            [RolloverState("A", "A1", ())],
+            cutoff=cutoff,
+            identity="b",
+        )
+
+    first = resolve(declared, bundle([first_row], CUTOFF), cutoff=CUTOFF)
+    later = resolve(
+        declared,
+        bundle([first_row, future_row], CUTOFF + timedelta(minutes=10)),
+        cutoff=CUTOFF,
+        previous=first,
+    )
+    assert first.decisions[0].status == later.decisions[0].status == "hold"
+    assert first.decisions[0].decision_id == later.decisions[0].decision_id
+    assert later.decisions[0].version == 1
+
+
+@pytest.mark.parametrize("clock_kind", ["naive", "future"])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_unknown_contract_clock_excludes_row_and_conflict_from_identity(clock_kind, conflict):
+    visible = row("A1", date(2025, 2, 21))
+    clock = CUTOFF.replace(tzinfo=None) if clock_kind == "naive" else CUTOFF + timedelta(minutes=1)
+    invisible = replace(
+        row("A2", date(2025, 3, 21)),
+        known_at=clock,
+        availability={"list_date": CUTOFF, "maturity_date": CUTOFF},
+        history={
+            "list_date": (
+                (CUTOFF, date(2024, 1, 1)),
+                (CUTOFF, date(2024, 2, 1)) if conflict else (CUTOFF, date(2024, 1, 1)),
+            )
+        },
+    )
+    declared = UniverseDeclaration(products=["A"], rule=rule())
+    observations = [observation("A1", DECISION_DAY, 100), observation("A2", DECISION_DAY, 1000)]
+    first = resolve(declared, make_bundle([visible], observations), cutoff=CUTOFF)
+    second = resolve(
+        declared, make_bundle([visible, invisible], observations), cutoff=CUTOFF, previous=first
+    )
+    assert first.decisions[0].status == second.decisions[0].status == "hold"
+    assert first.decisions[0].decision_id == second.decisions[0].decision_id
+    assert first.decisions[0].input_identities == second.decisions[0].input_identities
+    assert second.decisions[0].version == 1
+
+
+def test_naive_contract_clock_cannot_become_visible_from_field_clocks():
+    data = load("deterministic")
+    original = bundle(data["bundle"])
+    changed = replace(
+        original,
+        contracts=tuple(
+            replace(
+                row,
+                known_at=row.known_at.replace(tzinfo=None),
+                availability={
+                    name: row.known_at for name in ("list_date", "maturity_date", "multiplier")
+                },
+            )
+            for row in original.contracts
+        ),
+    )
+    decision = resolve(
+        declaration(data), changed, cutoff=datetime.fromisoformat(data["cutoff"])
+    ).decisions[0]
+    assert decision.status == "gap"
+    assert decision.new is None
