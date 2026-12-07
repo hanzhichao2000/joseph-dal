@@ -1,6 +1,9 @@
 from datetime import UTC, date, datetime, timedelta
 from typing import ClassVar
 
+import universe_reference as reference
+from universe_fixture import boundaries, history
+
 from joseph_dal.universe import (
     Bundle,
     ContractRow,
@@ -11,6 +14,19 @@ from joseph_dal.universe import (
     _latest,
     resolve,
 )
+
+
+def test_reference_matches_itself():
+    rows, calendar, state, declaration, cutoffs = boundaries()
+    cases = [(rows, calendar, state, declaration, cutoffs)]
+    rows, calendar, state, declaration = history()
+    cases.append((rows, calendar, state, declaration, sorted({r["known_at"] for r in rows})))
+    for rows, calendar, state, declaration, cutoffs in cases:
+        for cutoff in cutoffs:
+            bundle = reference.build_bundle(rows, calendar, state, cutoff=cutoff, identity="id")
+            first = reference.resolve(declaration, bundle, cutoff=cutoff)
+            second = reference.resolve(declaration, bundle, cutoff=cutoff)
+            assert first == second
 
 
 class CountingObservation(Observation):
