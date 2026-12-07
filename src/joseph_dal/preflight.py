@@ -7,11 +7,14 @@ counters record only calls made here; nested live transport activity is unknown.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -227,15 +230,16 @@ def _check_cache_overlap(
     right: AdmittedRevision,
     overlap: frozenset[CoverageCell],
 ) -> None:
-    """Compare actual per-cell events; a whole-revision hash cannot prove equality."""
+    """Prove whole partitions equal or compare the remaining per-cell sequences."""
+    from joseph_dal.partitioned import _proved_overlap_cells
+    from joseph_dal.streaming import _decode_scoped
 
-    import math
-
-    missing = object()
+    nan = object()
+    end = object()
 
     def normalized(value: Any) -> Any:
         if isinstance(value, float) and math.isnan(value):
-            return missing
+            return nan
         if isinstance(value, dict):
             return {key: normalized(item) for key, item in value.items()}
         if isinstance(value, list):
@@ -244,18 +248,58 @@ def _check_cache_overlap(
             return tuple(normalized(item) for item in value)
         return value
 
-    def events(revision: AdmittedRevision) -> dict[CoverageCell, list[Any]]:
-        values: dict[CoverageCell, list[Any]] = {cell: [] for cell in overlap}
-        for cell, timestamp, event in provider.iter_events(revision, revision.record.capability_id):
-            if cell in values:
-                values[cell].append((timestamp, normalized(event)))
-        if any(not rows for rows in values.values()):
+    def events(
+        stack: ExitStack, revision: AdmittedRevision, cells: frozenset[CoverageCell]
+    ) -> Iterator[tuple[CoverageCell, tuple[Any, Any]]]:
+        decoded = _decode_scoped(provider, revision, revision.record.capability_id, cells)
+        close = getattr(decoded, "close", None)
+        if callable(close):
+            stack.callback(close)
+        return (
+            (cell, (timestamp, normalized(event)))
+            for cell, timestamp, event in decoded
+            if cell in cells
+        )
+
+    def compare_legacy() -> None:
+        pending: dict[CoverageCell, deque[tuple[Any, Any]]] = {cell: deque() for cell in overlap}
+        with ExitStack() as stack:
+            for cell, event in events(stack, left, overlap):
+                pending[cell].append(event)
+        if any(not rows for rows in pending.values()):
             raise ValueError("missing overlap data")
-        return values
+        with ExitStack() as stack:
+            for cell, event in events(stack, right, overlap):
+                rows = pending[cell]
+                if not rows or not rows.popleft() == event:
+                    raise ValueError("overlap differs")
+        if any(pending.values()):
+            raise ValueError("overlap differs")
 
     try:
-        if events(left) != events(right):
-            raise ValueError("overlap differs")
+        missing = object()
+        decoder = getattr(provider, "iter_events_scoped", missing)
+        if decoder is missing:
+            compare_legacy()
+            return
+        if callable(decoder) and getattr(provider, "_partition_digest_equivalence", False) is True:
+            overlap -= _proved_overlap_cells(left, right, overlap)
+        for cell in sorted(
+            overlap, key=lambda c: (c.day is not None, c.day, c.symbol is not None, c.symbol)
+        ):
+            cells = frozenset({cell})
+            with ExitStack() as stack:
+                lhs = events(stack, left, cells)
+                rhs = events(stack, right, cells)
+                a, b = next(lhs, end), next(rhs, end)
+                if a is end or b is end:
+                    raise ValueError("missing overlap data")
+                while a is not end and b is not end:
+                    if not a == b:
+                        raise ValueError("overlap differs")
+                    a, b = next(lhs, end), next(rhs, end)
+                if a is not end or b is not end:
+                    raise ValueError("overlap differs")
     except Exception:  # noqa: BLE001 - uncomparable provider events must fail closed
         raise ValueError(
             "cache overlap conflict or incomparable pins: "

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Generic, Protocol, TypeVar
+from typing import Any, Generic, Protocol, TypeVar
 
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.verify import AdmittedRevision
@@ -31,12 +31,48 @@ class StreamingProvider(Protocol[Revision_contra, Event_co]):
         ...
 
 
+class ScopedStreamingProvider(Protocol[Revision_contra, Event_co]):
+    def iter_events_scoped(
+        self,
+        revision: Revision_contra,
+        capability: str,
+        *,
+        cells: frozenset[CoverageCell],
+    ) -> Iterator[tuple[CoverageCell, datetime, Event_co]]:
+        """Decode only the requested coverage cells through the DAL's safe interface."""
+        ...
+
+
+_MISSING = object()
+
+
+def _decode_scoped(
+    provider: object | None,
+    revision: AdmittedRevision,
+    capability: str,
+    cells: frozenset[CoverageCell],
+) -> Iterator[tuple[CoverageCell, datetime, Any]]:
+    scoped = getattr(provider, "iter_events_scoped", _MISSING)
+    if scoped is not _MISSING:
+        if not callable(scoped):
+            raise TypeError("iter_events_scoped must be callable")
+        return iter(scoped(revision, capability, cells=cells))
+    legacy = getattr(provider, "iter_events", _MISSING)
+    if legacy is _MISSING:
+        raise ValueError("revision has no streaming provider")
+    if not callable(legacy):
+        raise TypeError("iter_events must be callable")
+    return iter(legacy(revision, capability))
+
+
 class Stream(Generic[Revision, Event]):
     def __init__(
         self,
         revisions: Iterable[ScopedRevision[Revision]],
         capability: str,
-        provider: StreamingProvider[Revision, Event] | None,
+        provider: StreamingProvider[Revision, Event]
+        | ScopedStreamingProvider[Revision, Event]
+        | None,
     ) -> None:
         self._revisions = iter(revisions)
         self._capability = capability
@@ -75,10 +111,12 @@ class Stream(Generic[Revision, Event]):
                     self._scope = scoped.scope
                     for entry in scoped.revision.record.files:
                         scoped.revision.verify_file(entry.path)
-                    provider = self._provider or scoped.provider
-                    if provider is None or not hasattr(provider, "iter_events"):
-                        raise ValueError("revision has no streaming provider")
-                    self._events = iter(provider.iter_events(scoped.revision, self._capability))
+                    if not self._scope:
+                        continue
+                    provider = self._provider if self._provider is not None else scoped.provider
+                    self._events = _decode_scoped(
+                        provider, scoped.revision, self._capability, self._scope
+                    )
                 try:
                     cell, timestamp, event = next(self._events)
                 except StopIteration:
@@ -121,7 +159,9 @@ class Stream(Generic[Revision, Event]):
 def open_stream(
     revisions: Iterable[ScopedRevision[Revision]],
     capability: str,
-    provider: StreamingProvider[Revision, Event] | None = None,
+    provider: StreamingProvider[Revision, Event]
+    | ScopedStreamingProvider[Revision, Event]
+    | None = None,
 ) -> Stream[Revision, Event]:
     return Stream(revisions, capability, provider)
 
@@ -131,6 +171,7 @@ open = open_stream
 __all__ = [
     "AdmittedRevision",
     "ScopedRevision",
+    "ScopedStreamingProvider",
     "Stream",
     "StreamingProvider",
     "open",

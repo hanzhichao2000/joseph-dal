@@ -1,0 +1,809 @@
+import json
+import os
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
+from types import ModuleType
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
+
+from joseph_dal import (
+    CapabilityDeclaration,
+    discover_batch_providers,
+    partitioned,
+    select_preflight,
+)
+from joseph_dal.coverage import Coverage, CoverageCell
+from joseph_dal.exceptions import RevisionVerificationError
+from joseph_dal.protocols import Window
+from joseph_dal.publish import publish_revision
+from joseph_dal.streaming import open_stream
+from joseph_dal.verify import admit_receipt_file
+
+JAN_31 = date(2025, 1, 31)
+FEB_1 = date(2025, 2, 1)
+STAMP = datetime(2025, 1, 31, 23, 30, tzinfo=UTC)
+SCHEMA = pa.schema(
+    [
+        ("day", pa.date32()),
+        ("symbol", pa.string()),
+        ("timestamp", pa.timestamp("us", tz="UTC")),
+        ("quantity", pa.int64()),
+        ("annotation", pa.string()),
+    ]
+)
+
+
+def _batch(*values):
+    return pa.RecordBatch.from_pylist(
+        [dict(zip(SCHEMA.names, (*row, "unused"), strict=True)) for row in values], schema=SCHEMA
+    )
+
+
+def _publish(tmp_path, *batches, name="revision"):
+    destination = tmp_path / name
+    record = publish_revision(
+        partitioned.PartitionedExport("fixture", "1", SCHEMA, iter(batches)),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        destination,
+        receipt_name="receipt.json",
+    )
+    return destination, record
+
+
+def test_partitioned_manifest_reports_exact_coverage_without_opening_data(tmp_path, monkeypatch):
+    root, record = _publish(
+        tmp_path,
+        _batch((JAN_31, "A", STAMP, 2), (FEB_1, None, STAMP, 3)),
+        _batch((FEB_1, "B", STAMP, 4)),
+    )
+
+    revision = admit_receipt_file(root, "receipt.json", record)
+    read_bytes = revision.read_bytes
+
+    def read_manifest_only(path):
+        assert path == "partitions.json"
+        return read_bytes(path)
+
+    def unexpected_open(path):
+        pytest.fail(f"coverage must not open a decoder stream: {path}")
+
+    monkeypatch.setattr(revision, "read_bytes", read_manifest_only)
+    monkeypatch.setattr(revision, "open_verified", unexpected_open)
+    manifest = partitioned.read_partition_manifest(revision)
+    assert record.schema_version == "1"
+    assert manifest.coverage == Coverage(
+        "fixture",
+        "1",
+        frozenset(
+            {
+                CoverageCell("bars", JAN_31, "A"),
+                CoverageCell("bars", FEB_1, None),
+                CoverageCell("bars", FEB_1, "B"),
+            }
+        ),
+        True,
+    )
+    assert [(p.start, p.end) for p in manifest.partitions] == [(JAN_31, JAN_31), (FEB_1, FEB_1)]
+    assert {p.path: p.digest for p in manifest.partitions} == {
+        f.path: f.digest for f in record.files if f.path.endswith(".parquet")
+    }
+
+
+def _track_manifest_parses(monkeypatch):
+    loads = json.loads
+    parsed = []
+
+    def track_loads(data, *args, **kwargs):
+        if kwargs.get("object_pairs_hook") is partitioned._unique_object:
+            parsed.append(data)
+        return loads(data, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", track_loads)
+    return parsed
+
+
+@pytest.mark.parametrize("change", ["bytes", "inode"])
+def test_partition_manifest_cache_is_bound_to_verified_reader(tmp_path, monkeypatch, change):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    first = admit_receipt_file(root, "receipt.json", record)
+    second = admit_receipt_file(root, "receipt.json", record)
+    parsed = _track_manifest_parses(monkeypatch)
+    manifest = partitioned.read_partition_manifest(first)
+    assert partitioned.read_partition_manifest(first) is manifest
+    assert partitioned.read_partition_manifest(second) == manifest
+    assert len(parsed) == 2
+
+    target = root / "partitions.json"
+    if change == "inode":
+        replacement = target.with_suffix(".tmp")
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+    else:
+        before = target.stat()
+        with target.open("r+b") as stream:
+            stream.write(b"!")
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = target.stat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        )
+    with pytest.raises(RevisionVerificationError, match="replaced|size or digest mismatch"):
+        partitioned.read_partition_manifest(first)
+    assert len(parsed) == 2
+
+
+def test_partitioned_export_rejects_interleaved_months_without_publishing(tmp_path):
+    with pytest.raises(ValueError, match="month order"):
+        _publish(
+            tmp_path,
+            _batch((JAN_31, "A", STAMP, 2), (FEB_1, "A", STAMP, 3), (JAN_31, "A", STAMP, 4)),
+        )
+    assert not (tmp_path / "revision").exists()
+
+
+def _rewrite_pinned_manifest(root, record, data):
+    (root / "partitions.json").write_bytes(data)
+    files = tuple(
+        entry.model_copy(update={"size": len(data), "digest": sha256(data).hexdigest()})
+        if entry.path == "partitions.json"
+        else entry
+        for entry in record.files
+    )
+    digest = RevisionRecord.compute_content_digest(
+        record.capability_id, record.schema_version, record.source, files
+    )
+    pin = record.model_copy(
+        update={"revision_id": digest, "content_digest": digest, "files": files}
+    )
+    (root / "receipt.json").write_text(pin.to_json())
+    return pin
+
+
+def test_manifest_rejects_partition_digest_that_differs_from_pinned_file(tmp_path, monkeypatch):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 2)))
+
+    path = root / "partitions.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["partitions"][0]["digest"] = "0" * 64
+    data = json.dumps(manifest).encode()
+    pin = _rewrite_pinned_manifest(root, record, data)
+    reader = admit_receipt_file(root, "receipt.json", pin)
+    parsed = _track_manifest_parses(monkeypatch)
+    for _ in range(2):
+        with pytest.raises(RevisionVerificationError, match="partition manifest"):
+            partitioned.read_partition_manifest(reader)
+    assert len(parsed) == 2
+
+
+def test_partitioned_reader_skips_disjoint_months_and_row_groups_and_projects(
+    tmp_path, monkeypatch
+):
+    root, record = _publish(
+        tmp_path,
+        _batch((JAN_31, "A", STAMP, 1)),
+        _batch((FEB_1, "A", STAMP, 2)),
+        _batch((FEB_1, None, STAMP, 3), (FEB_1, "B", STAMP, 4), (FEB_1, None, STAMP, 5)),
+        _batch((FEB_1, None, STAMP + timedelta(minutes=5), 6)),
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    opened, decoded = [], []
+    parquet_file = pq.ParquetFile
+    open_verified = revision.open_verified
+
+    def track_open(path):
+        opened.append(path)
+        return open_verified(path)
+
+    class TracedFile(parquet_file):
+        def iter_batches(self, *args, **kwargs):
+            decoded.append((kwargs["row_groups"], tuple(kwargs["columns"]), kwargs["batch_size"]))
+            return super().iter_batches(*args, **kwargs)
+
+    monkeypatch.setattr(revision, "open_verified", track_open)
+    monkeypatch.setattr(pq, "ParquetFile", TracedFile)
+    wanted = CoverageCell("bars", FEB_1, None)
+    unavailable = CoverageCell("bars", JAN_31, "B")
+    rows = list(
+        partitioned.iter_partitioned_rows(
+            revision, cells=frozenset({wanted, unavailable}), columns=("quantity",), batch_size=1
+        )
+    )
+    assert rows == [
+        (wanted, STAMP, {"quantity": 3}),
+        (wanted, STAMP, {"quantity": 5}),
+        (wanted, STAMP + timedelta(minutes=5), {"quantity": 6}),
+    ]
+    assert opened == ["partitions/2025-02.parquet"]
+    assert decoded == [([1, 2], ("day", "symbol", "timestamp", "quantity"), 1)]
+
+
+@pytest.mark.parametrize(("statistics", "groups"), [(True, [1]), (False, [0, 1])])
+def test_partitioned_reader_filters_days(tmp_path, monkeypatch, statistics, groups):
+    feb_2 = date(2025, 2, 2)
+    destination = tmp_path / "revision"
+    writer = pq.ParquetWriter
+    parquet_file = pq.ParquetFile
+    decoded = []
+
+    def set_statistics(*args, **kwargs):
+        return writer(*args, **kwargs, write_statistics=statistics)
+
+    class TracedFile(parquet_file):
+        def iter_batches(self, *args, **kwargs):
+            decoded.extend(kwargs["row_groups"])
+            return super().iter_batches(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetWriter", set_statistics)
+    monkeypatch.setattr(pq, "ParquetFile", TracedFile)
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((FEB_1, "A", STAMP, 1)), _batch((feb_2, "A", STAMP, 2))],
+        ),
+        "bars",
+        Window(start=FEB_1, end=feb_2),
+        destination,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(destination, "receipt.json", record)
+    wanted = CoverageCell("bars", feb_2, "A")
+    assert list(
+        partitioned.iter_partitioned_rows(revision, cells=frozenset({wanted}), columns=())
+    ) == [(wanted, STAMP, {})]
+    assert decoded == groups
+
+
+def test_partitioned_reader_empty_scope_opens_nothing_and_early_close_releases_file(
+    tmp_path, monkeypatch
+):
+    root, record = _publish(
+        tmp_path,
+        _batch((JAN_31, "A", STAMP, 1), (JAN_31, "A", STAMP, 2)),
+        _batch((FEB_1, "B", STAMP, 3)),
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    open_verified = revision.open_verified
+    open_handles = {}
+    manifest_reads = []
+    read_bytes = revision.read_bytes
+
+    @contextmanager
+    def track_open(path):
+        with open_verified(path) as handle:
+            open_handles[path] = handle
+            yield handle
+
+    def track_read(path):
+        manifest_reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(revision, "open_verified", track_open)
+    monkeypatch.setattr(revision, "read_bytes", track_read)
+    assert list(partitioned.iter_partitioned_rows(revision, cells=frozenset(), columns=())) == []
+    assert open_handles == {}
+    assert manifest_reads == []
+    wanted = CoverageCell("bars", JAN_31, "A")
+    iterator = partitioned.iter_partitioned_rows(
+        revision, cells=frozenset({wanted, CoverageCell("bars", FEB_1, "B")}), columns=("quantity",)
+    )
+    assert next(iterator) == (wanted, STAMP, {"quantity": 1})
+    assert manifest_reads == ["partitions.json"]
+    assert not open_handles["partitions/2025-01.parquet"].closed
+    iterator.close()
+    assert all(handle.closed for handle in open_handles.values())
+    assert "partitions/2025-02.parquet" not in open_handles
+
+
+def test_partitioned_reader_refuses_changed_partition_before_decoding(tmp_path):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    revision = admit_receipt_file(root, "receipt.json", record)
+    part = root / "partitions/2025-01.parquet"
+    with part.open("r+b") as stream:
+        stream.write(b"BROK")
+    with pytest.raises(RevisionVerificationError, match="digest"):
+        list(
+            partitioned.iter_partitioned_rows(
+                revision, cells=frozenset({CoverageCell("bars", JAN_31, "A")}), columns=()
+            )
+        )
+
+
+def test_strict_local_replay_matches_legacy_json_and_partitioned_parquet(tmp_path):
+    later = STAMP + timedelta(minutes=5)
+    rows = (
+        (JAN_31, "A", STAMP, 1),
+        (JAN_31, "B", STAMP, 99),
+        (FEB_1, None, STAMP, 2),
+        (FEB_1, "A", STAMP, 98),
+        (FEB_1, None, STAMP, 3),
+        (FEB_1, None, later, 4),
+    )
+    scope = frozenset({CoverageCell("bars", JAN_31, "A"), CoverageCell("bars", FEB_1, None)})
+    decoded = []
+
+    class JsonExport:
+        def export(self, capability, window, out_dir):
+            data = json.dumps(rows, default=lambda value: value.isoformat()).encode()
+            (out_dir / "events.json").write_bytes(data)
+            files = (
+                RevisionFile(path="events.json", size=len(data), digest=sha256(data).hexdigest()),
+            )
+            digest = RevisionRecord.compute_content_digest(capability, "1", "fixture", files)
+            return RevisionRecord(
+                capability_id=capability,
+                schema_version="1",
+                source="fixture",
+                revision_id=digest,
+                content_digest=digest,
+                files=files,
+                window=RevisionWindow(start=window.start, end=window.end),
+            )
+
+    class Legacy:
+        provider_id = "fixture"
+        transports = ("file",)
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="bars", source="fixture", schema_version="1", history_mode="by_date"
+            ),
+        )
+
+        def __init__(self):
+            pytest.fail("explicit replay must not activate a provider")
+
+        @staticmethod
+        def compatible(revision):
+            return revision.record.schema_version == "1"
+
+        @staticmethod
+        def coverage(revision):
+            with revision.open_verified("events.json") as data:
+                cells = frozenset(
+                    CoverageCell("bars", date.fromisoformat(day), symbol)
+                    for day, symbol, _, _ in json.load(data)
+                )
+            return Coverage("fixture", "1", cells, True)
+
+        @staticmethod
+        def iter_events(revision, capability):
+            with revision.open_verified("events.json") as data:
+                for day, symbol, timestamp, quantity in json.load(data):
+                    yield (
+                        CoverageCell(capability, date.fromisoformat(day), symbol),
+                        datetime.fromisoformat(timestamp),
+                        quantity,
+                    )
+
+    class Partitioned(Legacy):
+        @staticmethod
+        def coverage(revision):
+            return partitioned.read_partition_manifest(revision).coverage
+
+        @staticmethod
+        def iter_events(revision, capability):
+            pytest.fail("partitioned replay must use the scoped decoder")
+
+        @classmethod
+        def iter_events_scoped(cls, revision, capability, *, cells):
+            decoded.append(cells)
+            for cell, timestamp, row in partitioned.iter_partitioned_rows(
+                revision, cells=cells, columns=("quantity",)
+            ):
+                yield cell, timestamp, row["quantity"]
+
+    legacy_root = tmp_path / "legacy"
+    publish_revision(
+        JsonExport(),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        legacy_root,
+        receipt_name="receipt.json",
+    )
+    v2_root, _ = _publish(tmp_path, _batch(*rows))
+    sequences = []
+    for provider, root in ((Legacy, legacy_root), (Partitioned, v2_root)):
+        module = ModuleType("fixture_plugin")
+        module.DAL_PROVIDERS = {"fixture": provider}
+        providers = discover_batch_providers((module,))
+        _, result = select_preflight(
+            scope,
+            ("fixture",),
+            providers,
+            work_dir=tmp_path / "run",
+            revisions=(root,),
+            read_policy="strict_local",
+        )
+        assert len(result.revisions) == 1
+        (scoped,) = result.revisions
+        assert scoped.scope == scope
+        cursor = open_stream((scoped,), "bars")
+        events = []
+        try:
+            while (timestamp := cursor.peek()) is not None:
+                events.append((timestamp, cursor.next()))
+            with pytest.raises(StopIteration):
+                cursor.next()
+        finally:
+            cursor.close()
+        sequences.append(events)
+
+    assert sequences[0] == sequences[1] == [(STAMP, 1), (STAMP, 2), (STAMP, 3), (later, 4)]
+    assert decoded == [scope]
+
+
+@pytest.fixture
+def overlap_cache(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    namespace = cache / f"provider-{sha256(b'fixture').hexdigest()}"
+    namespace.mkdir(parents=True)
+    calls = []
+    opened = []
+    parquet_file = pq.ParquetFile
+
+    def track_parquet(*args, **kwargs):
+        opened.append(True)
+        return parquet_file(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", track_parquet)
+
+    class Provider:
+        provider_id = "fixture"
+        transports = ("file",)
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="bars", source="fixture", schema_version="1", history_mode="by_date"
+            ),
+        )
+
+        def __init__(self):
+            pytest.fail("covered cache demand must not activate a provider")
+
+        @staticmethod
+        def closed_week_before():
+            return date(2025, 2, 10)
+
+        @staticmethod
+        def compatible(revision):
+            return True
+
+        @staticmethod
+        def coverage(revision):
+            if any(file.path == "partitions.json" for file in revision.record.files):
+                return partitioned.read_partition_manifest(revision).coverage
+            with revision.open_verified("events.json") as data:
+                cells = frozenset(
+                    CoverageCell("bars", date.fromisoformat(day), symbol)
+                    for day, symbol, _, _ in json.load(data)
+                )
+            return Coverage("fixture", "1", cells, True)
+
+        @staticmethod
+        def iter_events(revision, capability):
+            pytest.fail("scoped fixture must not use the legacy entry point")
+
+        @staticmethod
+        def iter_events_scoped(revision, capability, *, cells):
+            calls.append((revision.record.revision_id, cells))
+            if any(file.path == "partitions.json" for file in revision.record.files):
+                for cell, timestamp, row in partitioned.iter_partitioned_rows(
+                    revision, cells=cells, columns=("quantity",)
+                ):
+                    yield cell, timestamp, row["quantity"]
+            else:
+                with revision.open_verified("events.json") as data:
+                    for day, symbol, stamp, quantity in json.load(data):
+                        cell = CoverageCell(capability, date.fromisoformat(day), symbol)
+                        if cell in cells:
+                            yield cell, datetime.fromisoformat(stamp), quantity
+
+    def preflight(provider, scope, *, trusted=None, manifest=None):
+        module = ModuleType("fixture_plugin")
+        module.DAL_PROVIDERS = {"fixture": provider}
+        providers = discover_batch_providers((module,), trusted_local_providers=trusted)
+        return select_preflight(
+            scope,
+            ("fixture",),
+            providers,
+            work_dir=tmp_path / "run",
+            cache_dir=cache if manifest is None else None,
+            manifest=manifest,
+        )[1]
+
+    return namespace, Provider, preflight, calls, opened
+
+
+def _publish_legacy_overlap(destination, *rows):
+    class Export:
+        def export(self, capability, window, out_dir):
+            data = json.dumps(rows, default=lambda value: value.isoformat()).encode()
+            (out_dir / "events.json").write_bytes(data)
+            files = (
+                RevisionFile(path="events.json", size=len(data), digest=sha256(data).hexdigest()),
+            )
+            digest = RevisionRecord.compute_content_digest(capability, "1", "fixture", files)
+            return RevisionRecord(
+                capability_id=capability,
+                schema_version="1",
+                source="fixture",
+                revision_id=digest,
+                content_digest=digest,
+                files=files,
+                window=RevisionWindow(start=window.start, end=window.end),
+            )
+
+    return publish_revision(
+        Export(), "bars", Window(start=JAN_31, end=FEB_1), destination, receipt_name="receipt.json"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "decoded", "parquet_opens"),
+    [
+        ("whole", (), 0),
+        ("untrusted", (JAN_31,), 2),
+        ("inherited", (JAN_31,), 2),
+        ("truthy", (JAN_31,), 2),
+        ("no-opt-in", (JAN_31,), 2),
+        ("partial", (JAN_31,), 2),
+        ("different-bytes", (JAN_31,), 2),
+        ("one-month-match", (FEB_1,), 2),
+        ("mixed", (JAN_31,), 1),
+        ("conflict", (FEB_1,), 2),
+    ],
+)
+def test_cache_overlap_only_skips_proved_full_partitions(
+    overlap_cache, case, decoded, parquet_opens
+):
+    namespace, provider, preflight, calls, opened = overlap_cache
+    if case != "no-opt-in":
+        provider.partition_digest_equivalence = 1 if case == "truthy" else True
+    if case == "inherited":
+        provider = type("DerivedProvider", (provider,), {})
+    trusted = {"fixture": provider} if case != "untrusted" else {"fixture": object}
+    jan = ((JAN_31, "A", STAMP, 1), (JAN_31, "A", STAMP, 2))
+    if case == "partial":
+        jan += ((JAN_31, "B", STAMP, 3),)
+    feb = ((FEB_1, None, STAMP, 4), (FEB_1, None, STAMP, 5))
+    left_feb = (_batch(*feb),) if case in {"one-month-match", "conflict"} else ()
+    _, left = _publish(namespace, _batch(*jan), *left_feb, name="a")
+    if case == "mixed":
+        right = _publish_legacy_overlap(namespace / "b", *jan, *feb)
+    else:
+        right_jan = (
+            tuple(_batch(row) for row in jan) if case == "different-bytes" else (_batch(*jan),)
+        )
+        right_feb = (
+            (_batch(*feb),) if case != "one-month-match" else tuple(_batch(row) for row in feb)
+        )
+        if case == "conflict":
+            right_feb = (_batch(feb[0], (FEB_1, None, STAMP, 6)),)
+        _, right = _publish(namespace, *right_jan, *right_feb, name="b")
+    assert left.revision_id != right.revision_id
+    scope = frozenset({CoverageCell("bars", JAN_31, "A"), CoverageCell("bars", FEB_1, None)})
+    if case == "conflict":
+        with pytest.raises(
+            ValueError, match=f"cache overlap conflict.*{left.revision_id}.*{right.revision_id}"
+        ):
+            preflight(provider, scope, trusted=trusted)
+    else:
+        result = preflight(provider, scope, trusted=trusted)
+        assert result.manifest["host_counters"]["dispatch_attempts"] == 0
+        assert result.revisions[0].revision.record == left
+        assert frozenset().union(*(r.scope for r in result.revisions)) == scope
+    assert calls == [
+        (record.revision_id, frozenset({cell}))
+        for day in decoded
+        for cell in scope
+        if cell.day == day
+        for record in (left, right)
+    ]
+    assert len(opened) == parquet_opens
+
+
+@pytest.mark.parametrize("mode", ["strict-local", "whole", "partial"])
+def test_partition_manifest_parsed_once_across_preflight_and_stream(
+    overlap_cache, monkeypatch, mode
+):
+    namespace, provider, preflight, calls, opened = overlap_cache
+    provider.partition_digest_equivalence = True
+    jan = ((JAN_31, "A", STAMP, 1),)
+    extra = ((JAN_31, "B", STAMP, 2),) if mode == "partial" else ()
+    root, left = _publish(namespace, _batch(*jan, *extra), name="a")
+    if mode != "strict-local":
+        _publish(namespace, _batch(*jan), _batch((FEB_1, None, STAMP, 4)), name="b")
+    scope = frozenset({CoverageCell("bars", JAN_31, "A")})
+    if mode == "strict-local":
+        module = ModuleType("fixture_plugin")
+        module.DAL_PROVIDERS = {"fixture": provider}
+        registrations = discover_batch_providers((module,))
+
+    parsed = _track_manifest_parses(monkeypatch)
+    if mode == "strict-local":
+        _, result = select_preflight(
+            scope,
+            ("fixture",),
+            registrations,
+            work_dir=None,
+            revisions=(root,),
+            read_policy="strict_local",
+        )
+    else:
+        result = preflight(provider, scope, trusted={"fixture": provider})
+    assert result.revisions[0].revision.record == left
+    assert len(parsed) == (1 if mode == "strict-local" else 2)
+    before = len(parsed)
+    expected_opens = 2 if mode == "partial" else 0
+    assert len(calls) == len(opened) == expected_opens
+    cursor = open_stream(result.revisions, "bars")
+    try:
+        assert cursor.next() == 1
+        assert cursor.peek() is None
+    finally:
+        cursor.close()
+    assert len(parsed) == before
+    assert len(calls) == len(opened) == expected_opens + 1
+
+
+def test_cache_overlap_opt_in_without_scoped_decoder_uses_legacy(overlap_cache, monkeypatch):
+    namespace, provider, preflight, calls, opened = overlap_cache
+    provider.partition_digest_equivalence = True
+    jan = _batch((JAN_31, "A", STAMP, 1))
+    _, left = _publish(namespace, jan, name="a")
+    _, right = _publish(namespace, jan, _batch((FEB_1, None, STAMP, 4)), name="b")
+    scoped = provider.iter_events_scoped
+    legacy = []
+
+    def iter_events(reader, capability):
+        legacy.append(reader.record.revision_id)
+        yield from scoped(reader, capability, cells=provider.coverage(reader).cells)
+
+    monkeypatch.delattr(provider, "iter_events_scoped")
+    monkeypatch.setattr(provider, "iter_events", staticmethod(iter_events))
+    scope = frozenset({CoverageCell("bars", JAN_31, "A")})
+    result = preflight(provider, scope, trusted={"fixture": provider})
+    assert result.revisions[0].revision.record == left
+    assert legacy == [left.revision_id, right.revision_id]
+    assert len(calls) == 2
+    assert len(opened) == 3
+
+
+def test_cache_overlap_rejects_pinned_manifest_inconsistent_with_receipt(
+    overlap_cache, monkeypatch
+):
+    namespace, provider, preflight, calls, opened = overlap_cache
+    provider.partition_digest_equivalence = True
+    jan = _batch((JAN_31, "A", STAMP, 1))
+    _, left = _publish(namespace, jan, name="a")
+    right_root, right = _publish(namespace, jan, _batch((FEB_1, None, STAMP, 4)), name="b")
+    manifest = json.loads((right_root / "partitions.json").read_bytes())
+    manifest["partitions"][0]["digest"] = "0" * 64
+    right = _rewrite_pinned_manifest(right_root, right, json.dumps(manifest).encode())
+    admit_receipt_file(right_root, "receipt.json", right)
+    original = provider.coverage
+    scope = frozenset({CoverageCell("bars", JAN_31, "A")})
+
+    def coverage(reader):
+        if reader.record == right:
+            return Coverage("fixture", "1", scope, True)
+        return original(reader)
+
+    monkeypatch.setattr(provider, "coverage", staticmethod(coverage))
+    with pytest.raises(
+        ValueError, match=f"cache overlap conflict.*{left.revision_id}.*{right.revision_id}"
+    ):
+        preflight(provider, scope, trusted={"fixture": provider})
+    assert calls == opened == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "change"),
+    [
+        ("preflight-finish", "bytes"),
+        ("preflight-finish", "inode"),
+        ("stream-start", "bytes"),
+        ("stream-start", "inode"),
+        ("fresh-replay", "bytes"),
+    ],
+)
+def test_unscoped_partition_is_verified_at_each_boundary(overlap_cache, monkeypatch, stage, change):
+    namespace, provider, preflight, calls, opened = overlap_cache
+    root, _ = _publish(
+        namespace,
+        _batch((JAN_31, "A", STAMP, 1)),
+        _batch((FEB_1, None, STAMP, 4)),
+        name="a",
+    )
+    target = root / "partitions/2025-02.parquet"
+    scope = frozenset({CoverageCell("bars", JAN_31, "A")})
+
+    def change_partition():
+        if change == "inode":
+            replacement = target.with_suffix(".tmp")
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+        else:
+            before = target.stat()
+            with target.open("r+b") as file:
+                assert file.read(1) != b"!"
+                file.seek(0)
+                file.write(b"!")
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = target.stat()
+            assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+                before.st_ino,
+                before.st_size,
+                before.st_mtime_ns,
+            )
+
+    error = "size or digest mismatch" if change == "bytes" else "replaced"
+    if stage == "preflight-finish":
+        original = provider.coverage
+
+        def coverage(reader):
+            result = original(reader)
+            change_partition()
+            return result
+
+        monkeypatch.setattr(provider, "coverage", staticmethod(coverage))
+        with pytest.raises(RevisionVerificationError, match=error) as failure:
+            preflight(provider, scope)
+        assert failure.value.manifest["revisions"] == []
+    else:
+        result = preflight(provider, scope)
+        change_partition()
+        if stage == "fresh-replay":
+            with pytest.raises(RevisionVerificationError, match=error):
+                preflight(provider, scope, manifest=result.manifest)
+        else:
+            cursor = open_stream(result.revisions, "bars")
+            try:
+                with pytest.raises(RevisionVerificationError, match=error):
+                    cursor.peek()
+            finally:
+                cursor.close()
+    assert calls == opened == []
+
+
+@pytest.mark.parametrize("change", ["partition-bytes", "partition-inode", "manifest-bytes"])
+def test_cache_overlap_rechecks_proof_files_after_admission(overlap_cache, monkeypatch, change):
+    namespace, provider, preflight, calls, opened = overlap_cache
+    provider.partition_digest_equivalence = True
+    jan = _batch((JAN_31, "A", STAMP, 1))
+    _, left = _publish(namespace, jan, name="a")
+    right_root, right = _publish(namespace, jan, _batch((FEB_1, None, STAMP, 4)), name="b")
+    original = provider.coverage
+
+    def coverage(reader):
+        result = original(reader)
+        if reader.record == right:
+            # The right candidate adds no requested cells and is not selected for final verification.
+            target = right_root / (
+                "partitions.json" if change == "manifest-bytes" else "partitions/2025-01.parquet"
+            )
+            if change == "partition-inode":
+                replacement = target.with_suffix(".tmp")
+                replacement.write_bytes(target.read_bytes())
+                replacement.replace(target)
+            else:
+                stat = target.stat()
+                with target.open("r+b") as file:
+                    file.write(b"!")
+                os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(provider, "coverage", staticmethod(coverage))
+    scope = frozenset({CoverageCell("bars", JAN_31, "A")})
+    with pytest.raises(
+        ValueError, match=f"cache overlap conflict.*{left.revision_id}.*{right.revision_id}"
+    ):
+        preflight(provider, scope, trusted={"fixture": provider})
+    assert calls == opened == []
