@@ -47,6 +47,81 @@ def test_resolution_matches_reference():
             )
 
 
+def test_bundle_builder_equals_full_rebuild(monkeypatch):
+    from joseph_dal import BundleBuilder
+
+    parses = 0
+    parse_row = universe._parse_bundle_row
+
+    def counted_parse(row):
+        nonlocal parses
+        parses += 1
+        return parse_row(row)
+
+    monkeypatch.setattr(universe, "_parse_bundle_row", counted_parse)
+    rows, calendar, state, _ = history()
+    builder = BundleBuilder(calendar, state)
+    admitted = []
+    previous = None
+    for day in calendar:
+        daily = [row for row in rows if row["day"] == day]
+        builder.add_rows(daily)
+        admitted.extend(daily)
+        cutoffs = sorted(
+            {row["known_at"] for row in daily}
+            | {
+                clock
+                for row in admitted
+                for clock in row["availability"].values()
+                if clock.date() == day
+            }
+        )
+        for cutoff in cutoffs:
+            bundle = builder.bundle(cutoff=cutoff, identity="id")
+            assert bundle == reference.build_bundle(
+                admitted, calendar, state, cutoff=cutoff, identity="id"
+            )
+            if day == calendar[10]:
+                assert bundle.observations[120].settle is None
+            if day == calendar[12]:
+                assert bundle.observations[120].settle == 20
+            if previous is not None:
+                for old, new in zip(previous.observations, bundle.observations):
+                    if old == new:
+                        assert old is new
+            previous = bundle
+    assert parses == len(rows)
+
+
+def test_bundle_builder_out_of_order_cutoffs_and_prior_contracts():
+    from joseph_dal import BundleBuilder
+
+    rows, calendar, state, _, cutoffs = boundaries()
+    prior = ContractRow(
+        "A0",
+        "A",
+        "X",
+        date(2018, 1, 1),
+        None,
+        2.0,
+        cutoffs[0],
+        history={"list_date": ((cutoffs[-1], date(2017, 1, 1)),)},
+    )
+    builder = BundleBuilder(calendar, state, prior_contracts=(prior,))
+    admitted = []
+    for batch, cutoff in (
+        (rows[:3], cutoffs[-1]),
+        (rows[3:9], cutoffs[0]),
+        (rows[9:], cutoffs[1]),
+        ([], cutoffs[-1]),
+    ):
+        builder.add_rows(batch)
+        admitted.extend(batch)
+        assert builder.bundle(cutoff=cutoff, identity="test") == reference.build_bundle(
+            admitted, calendar, state, cutoff=cutoff, identity="test", prior_contracts=(prior,)
+        )
+
+
 def test_unsorted_external_bundle_resolves_like_reference():
     rows, calendar, state, declaration, cutoffs = boundaries()
     for cutoff in cutoffs:

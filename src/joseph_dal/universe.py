@@ -189,6 +189,196 @@ def _known(value: datetime, cutoff: datetime) -> bool:
     return value.utcoffset() is not None and value <= cutoff
 
 
+_OBSERVATION_FIELDS = ("open_interest", "volume", "settle", "multiplier", "margin_rate")
+_ROW_FIELDS = (*_OBSERVATION_FIELDS, "listing_date", "maturity_date")
+
+
+def _parse_clock(value: Any) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, datetime) and value.utcoffset() is not None else None
+
+
+def _parse_day(value: Any) -> date | None:
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, date) and not isinstance(value, datetime) else None
+
+
+@dataclass(frozen=True)
+class _ParsedBundleRow:
+    symbol: str
+    product: str
+    trading_date: date
+    observed: datetime | None
+    values: Mapping[str, Any]
+    present: Mapping[str, bool]
+    clocks: Mapping[str, datetime | None]
+    ordered_clocks: tuple[datetime, ...]
+    ordered_names: tuple[str, ...]
+
+
+def _parse_bundle_row(row: Mapping[str, Any]) -> _ParsedBundleRow:
+    symbol, product = row["symbol"], row["product"]
+    trading_date = _parse_day(row["day"])
+    if trading_date is None:
+        raise ValueError("contract-day rows carry a trading date")
+    availability = row.get("availability") or {}
+    known_at = row.get("known_at")
+    clocks = {name: _parse_clock(availability.get(name, known_at)) for name in _ROW_FIELDS}
+    values = {name: row.get(name) for name in _ROW_FIELDS}
+    present = {name: value is not None for name, value in values.items()}
+    for name in ("listing_date", "maturity_date"):
+        values[name] = _parse_day(values[name])
+    ordered = sorted((clock, name) for name, clock in clocks.items() if clock is not None)
+    return _ParsedBundleRow(
+        symbol,
+        product,
+        trading_date,
+        _parse_clock(row.get("observed_at")),
+        values,
+        present,
+        clocks,
+        tuple(clock for clock, _ in ordered),
+        tuple(name for _, name in ordered),
+    )
+
+
+def _add_bundle_history(
+    histories: dict[tuple[str, str], dict[str, list[tuple[datetime, str, Any]]]],
+    row: _ParsedBundleRow,
+) -> None:
+    fields = histories.setdefault((row.product, row.symbol), {})
+    for name, source in (
+        ("list_date", "listing_date"),
+        ("maturity_date", "maturity_date"),
+        ("multiplier", "multiplier"),
+    ):
+        clock, value = row.clocks[source], row.values[source]
+        if clock is not None and value is not None:
+            versions = fields.setdefault(name, [])
+            position = bisect_right(versions, (clock, str(value)), key=lambda item: item[:2])
+            versions.insert(position, (clock, str(value), value))
+
+
+def _build_parsed_bundle(
+    rows: Sequence[_ParsedBundleRow],
+    calendar: Sequence[date],
+    state: Sequence[RolloverState],
+    *,
+    cutoff: datetime,
+    identity: str,
+    prior_contracts: Sequence[ContractRow],
+    observation_cache: dict[int, Observation] | None = None,
+    full_history: dict[tuple[str, str], dict[str, list[tuple[datetime, str, Any]]]] | None = None,
+) -> Bundle:
+    if cutoff.utcoffset() is None:
+        raise ValueError("cutoff must be timezone-aware")
+    contracts = {
+        (row.product, row.symbol): row for row in prior_contracts if _known(row.known_at, cutoff)
+    }
+    observations: list[Observation] = []
+    if full_history is None:
+        full_history = {}
+        for parsed in rows:
+            _add_bundle_history(full_history, parsed)
+    completed: set[tuple[str, str]] = set()
+    for index, row in enumerate(rows):
+        visible = set(row.ordered_names[: bisect_right(row.ordered_clocks, cutoff)])
+        if not any(row.present[name] and name in visible for name in _ROW_FIELDS):
+            continue
+        key = (row.product, row.symbol)
+        prior = contracts.get(key)
+
+        def field(name: str, row: _ParsedBundleRow = row, visible: set[str] = visible) -> Any:
+            return row.values[name] if name in visible else None
+
+        included = [name for name in _OBSERVATION_FIELDS if field(name) is not None]
+        included_clocks = [row.clocks[name] for name in included]
+        known = max((clock for clock in included_clocks if clock is not None), default=cutoff)
+        first_known = min(
+            (
+                clock
+                for name in _ROW_FIELDS
+                if row.present[name] and name in visible and (clock := row.clocks[name]) is not None
+            ),
+            default=known,
+        )
+        if key not in completed:
+            history: dict[str, tuple[tuple[datetime, Any], ...]] = {}
+            metadata_clocks: dict[str, datetime | None] = {}
+            metadata_values: dict[str, Any] = {}
+            for name in ("list_date", "maturity_date", "multiplier"):
+                prior_versions = (prior.history or {}).get(name, ()) if prior else ()
+                versions = [(c, v) for c, v in prior_versions if c.utcoffset() is not None]
+                if prior and not prior_versions and getattr(prior, name) is not None:
+                    prior_clock = (prior.availability or {}).get(name, prior.known_at)
+                    if prior_clock is not None and prior_clock.utcoffset() is not None:
+                        versions.append((prior_clock, getattr(prior, name)))
+                indexed = full_history[key].get(name, [])
+                position = bisect_right(indexed, cutoff, key=lambda item: item[0])
+                for clock, _, value in indexed[:position]:
+                    if (clock, value) not in versions:
+                        versions.append((clock, value))
+                versions.sort(key=lambda item: (item[0], str(item[1])))
+                history[name] = tuple(versions)
+                metadata_clocks[name] = versions[-1][0] if versions else None
+                metadata_values[name] = (
+                    versions[-1][1]
+                    if versions
+                    and all(v == versions[-1][1] for c, v in versions if c == versions[-1][0])
+                    else None
+                )
+            completed.add(key)
+        else:
+            assert prior is not None
+            history = dict(prior.history or {})
+            metadata_clocks = dict(prior.availability or {})
+            metadata_values = {
+                name: getattr(prior, name) for name in ("list_date", "maturity_date", "multiplier")
+            }
+        contracts[key] = ContractRow(
+            row.symbol,
+            row.product,
+            "",
+            metadata_values["list_date"],
+            metadata_values["maturity_date"],
+            metadata_values["multiplier"],
+            first_known if prior is None else min(prior.known_at, first_known),
+            metadata_clocks,
+            history,
+        )
+        observation = Observation(
+            row.symbol,
+            row.trading_date,
+            "day",
+            str(row.observed.tzinfo) if row.observed else "",
+            row.observed,
+            known,
+            field("open_interest"),
+            field("volume"),
+            field("settle"),
+            field("multiplier"),
+            field("margin_rate"),
+            {name: row.clocks[name] for name in included},
+        )
+        if observation_cache is not None:
+            previous = observation_cache.get(index)
+            if previous == observation:
+                observation = previous
+            observation_cache[index] = observation
+        observations.append(observation)
+    return Bundle(
+        identity, tuple(calendar), tuple(contracts.values()), tuple(observations), tuple(state)
+    )
+
+
 def build_bundle(
     rows: Sequence[Mapping[str, Any]],
     calendar: Sequence[date],
@@ -201,126 +391,50 @@ def build_bundle(
     """Build inputs at the decision cutoff, carrying forward previously admitted contracts."""
     if cutoff.utcoffset() is None:
         raise ValueError("cutoff must be timezone-aware")
-    contracts = {
-        (row.product, row.symbol): row for row in prior_contracts if _known(row.known_at, cutoff)
-    }
-    observations: list[Observation] = []
-
-    names = ("open_interest", "volume", "settle", "multiplier", "margin_rate")
-
-    def clock(value: Any) -> datetime | None:
-        # Admitted events carry ISO strings; a naive or unparsable clock is unknown.
-        if isinstance(value, str):
-            try:
-                value = datetime.fromisoformat(value)
-            except ValueError:
-                return None
-        return value if isinstance(value, datetime) and value.utcoffset() is not None else None
-
-    def day(value: Any) -> date | None:
-        if isinstance(value, str):
-            try:
-                return date.fromisoformat(value)
-            except ValueError:
-                return None
-        return value if isinstance(value, date) and not isinstance(value, datetime) else None
-
-    def clock_of(row: Mapping[str, Any], name: str) -> datetime | None:
-        value = clock((row.get("availability") or {}).get(name, row.get("known_at")))
-        return value if value is not None and _known(value, cutoff) else None
-
-    def field(row: Mapping[str, Any], name: str) -> Any:
-        if clock_of(row, name) is None:
-            return None
-        return day(row.get(name)) if name in ("listing_date", "maturity_date") else row.get(name)
-
-    def known_clock(row: Mapping[str, Any], included: Sequence[str]) -> datetime:
-        # The whole row counts as known only once every included field is known.
-        clocks = [value for name in included if (value := clock_of(row, name)) is not None]
-        return max(clocks, default=cutoff)
-
-    for row in rows:
-        symbol, product = row["symbol"], row["product"]
-        trading_date = day(row["day"])
-        if trading_date is None:
-            raise ValueError("contract-day rows carry a trading date")
-        key = (product, symbol)
-        prior = contracts.get(key)
-        if not any(
-            row.get(name) is not None and clock_of(row, name) is not None
-            for name in (*names, "listing_date", "maturity_date")
-        ):
-            continue
-        listing = field(row, "listing_date")
-        maturity = field(row, "maturity_date")
-        multiplier = field(row, "multiplier")
-        included = [name for name in names if field(row, name) is not None]
-        known = known_clock(row, included)
-        first_known = min(
-            (
-                value
-                for name in (*names, "listing_date", "maturity_date")
-                if row.get(name) is not None and (value := clock_of(row, name)) is not None
-            ),
-            default=known,
-        )
-        observed = clock(row.get("observed_at"))
-        history: dict[str, tuple[tuple[datetime, Any], ...]] = {}
-        metadata_clocks: dict[str, datetime | None] = {}
-        metadata_values: dict[str, Any] = {}
-        for name, source, value in (
-            ("list_date", "listing_date", listing),
-            ("maturity_date", "maturity_date", maturity),
-            ("multiplier", "multiplier", multiplier),
-        ):
-            prior_versions = (prior.history or {}).get(name, ()) if prior else ()
-            versions = [(c, v) for c, v in prior_versions if c.utcoffset() is not None]
-            if prior and not prior_versions and getattr(prior, name) is not None:
-                prior_clock = (prior.availability or {}).get(name, prior.known_at)
-                if prior_clock is not None and prior_clock.utcoffset() is not None:
-                    versions.append((prior_clock, getattr(prior, name)))
-            new_clock = clock_of(row, source)
-            if value is not None and new_clock is not None and (new_clock, value) not in versions:
-                versions.append((new_clock, value))
-            versions.sort(key=lambda item: (item[0], str(item[1])))
-            history[name] = tuple(versions)
-            metadata_clocks[name] = versions[-1][0] if versions else None
-            metadata_values[name] = (
-                versions[-1][1]
-                if versions
-                and all(v == versions[-1][1] for c, v in versions if c == versions[-1][0])
-                else None
-            )
-        contracts[key] = ContractRow(
-            symbol,
-            product,
-            "",
-            metadata_values["list_date"],
-            metadata_values["maturity_date"],
-            metadata_values["multiplier"],
-            first_known if prior is None else min(prior.known_at, first_known),
-            metadata_clocks,
-            history,
-        )
-        observations.append(
-            Observation(
-                symbol,
-                trading_date,
-                "day",
-                str(observed.tzinfo) if observed is not None else "",
-                observed,
-                known,
-                field(row, "open_interest"),
-                field(row, "volume"),
-                field(row, "settle"),
-                multiplier,
-                field(row, "margin_rate"),
-                {name: clock_of(row, name) for name in included},
-            )
-        )
-    return Bundle(
-        identity, tuple(calendar), tuple(contracts.values()), tuple(observations), tuple(state)
+    return _build_parsed_bundle(
+        [_parse_bundle_row(row) for row in rows],
+        calendar,
+        state,
+        cutoff=cutoff,
+        identity=identity,
+        prior_contracts=prior_contracts,
     )
+
+
+class BundleBuilder:
+    """Accumulate parsed contract-day rows for cutoff-specific bundles."""
+
+    def __init__(
+        self,
+        calendar: Sequence[date],
+        state: Sequence[RolloverState],
+        *,
+        prior_contracts: Sequence[ContractRow] = (),
+    ) -> None:
+        self._calendar = tuple(calendar)
+        self._state = tuple(state)
+        self._prior_contracts = tuple(prior_contracts)
+        self._rows: list[_ParsedBundleRow] = []
+        self._observations: dict[int, Observation] = {}
+        self._histories: dict[tuple[str, str], dict[str, list[tuple[datetime, str, Any]]]] = {}
+
+    def add_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        for row in rows:
+            parsed = _parse_bundle_row(row)
+            self._rows.append(parsed)
+            _add_bundle_history(self._histories, parsed)
+
+    def bundle(self, *, cutoff: datetime, identity: str) -> Bundle:
+        return _build_parsed_bundle(
+            self._rows,
+            self._calendar,
+            self._state,
+            cutoff=cutoff,
+            identity=identity,
+            prior_contracts=self._prior_contracts,
+            observation_cache=self._observations,
+            full_history=self._histories,
+        )
 
 
 @dataclass(frozen=True)
