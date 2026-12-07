@@ -4,6 +4,7 @@ from typing import ClassVar
 import universe_reference as reference
 from universe_fixture import boundaries, history
 
+from joseph_dal import universe
 from joseph_dal.universe import (
     Bundle,
     ContractRow,
@@ -74,6 +75,35 @@ def test_unsorted_external_bundle_resolves_like_reference():
         assert resolve(declaration, bundle, cutoff=cutoff) == reference.resolve(
             declaration, bundle, cutoff=cutoff
         )
+
+
+def test_resolver_rows_and_identity_digests_are_reused(monkeypatch):
+    rows, calendar, state, declaration, cutoffs = boundaries()
+    cutoff = cutoffs[0]
+    bundle = reference.build_bundle(rows, calendar, state, cutoff=cutoff, identity="id")
+    asdict = universe.asdict
+    sha256 = universe.sha256
+    counts = {"asdict": 0, "sha256": 0}
+
+    def counted_asdict(value):
+        counts["asdict"] += 1
+        return asdict(value)
+
+    def counted_sha256(value):
+        counts["sha256"] += 1
+        return sha256(value)
+
+    monkeypatch.setattr(universe, "asdict", counted_asdict)
+    monkeypatch.setattr(universe, "sha256", counted_sha256)
+    first = resolve(declaration, bundle, cutoff=cutoff)
+    counts.update(asdict=0, sha256=0)
+    second = resolve(declaration, bundle, cutoff=cutoff)
+    assert second == first
+    assert counts == {"asdict": len(declaration.products), "sha256": len(declaration.products)}
+    counts.update(asdict=0, sha256=0)
+    later = resolve(declaration, bundle, cutoff=cutoff + timedelta(minutes=1))
+    assert later == reference.resolve(declaration, bundle, cutoff=cutoff + timedelta(minutes=1))
+    assert counts == {"asdict": len(declaration.products), "sha256": len(declaration.products)}
 
 
 class CountingObservation(Observation):

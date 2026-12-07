@@ -375,6 +375,16 @@ def _latest(
     if not rows:
         return None, ()
     assert latest is not None
+    cache = getattr(bundle, "_latest_cache", None)
+    if cache is None:
+        cache = {}
+        object.__setattr__(bundle, "_latest_cache", cache)
+    key = tuple(
+        (id(row), tuple((name, clock) for name, (clock, _) in visible.items()))
+        for row, visible in rows
+    )
+    if key in cache:
+        return cast(tuple[Observation, tuple[_ObservationConflict, ...]], cache[key])
     conflicts: list[_ObservationConflict] = []
     selected: dict[str, float] = {}
     clocks: dict[str, datetime] = {}
@@ -402,18 +412,23 @@ def _latest(
 
     observation = max((row for row, _ in rows), key=lambda row: row.session)
     assert latest is not None
-    return replace(
-        observation,
-        timezone="UTC" if latest[1] else "",
-        observed_at=latest[1][0] if latest[1] else None,
-        known_at=max(clocks.values()),
-        open_interest=selected.get("open_interest"),
-        volume=selected.get("volume"),
-        settle=selected.get("settle"),
-        multiplier=selected.get("multiplier"),
-        margin_rate=selected.get("margin_rate"),
-        availability=clocks,
-    ), tuple(conflicts)
+    result = (
+        replace(
+            observation,
+            timezone="UTC" if latest[1] else "",
+            observed_at=latest[1][0] if latest[1] else None,
+            known_at=max(clocks.values()),
+            open_interest=selected.get("open_interest"),
+            volume=selected.get("volume"),
+            settle=selected.get("settle"),
+            multiplier=selected.get("multiplier"),
+            margin_rate=selected.get("margin_rate"),
+            availability=clocks,
+        ),
+        tuple(conflicts),
+    )
+    cache[key] = result
+    return result
 
 
 def resolve(
@@ -548,18 +563,26 @@ def resolve(
             )
             if not conflict and not eligible_metadata:
                 continue
-            row = replace(
-                source_row,
-                list_date=fields["list_date"][0],
-                maturity_date=fields["maturity_date"][0],
-                multiplier=fields["multiplier"][0],
-                known_at=source_row.known_at.astimezone(UTC),
-                availability={name: field[1] for name, field in fields.items()},
-                history={
-                    name: tuple((field[1], value) for value in field[2] if field[1] is not None)
-                    for name, field in fields.items()
-                },
-            )
+            row_cache = getattr(bundle, "_row_cache", None)
+            if row_cache is None:
+                row_cache = {}
+                object.__setattr__(bundle, "_row_cache", row_cache)
+            row_key = (id(source_row), tuple(field[1] for field in fields.values()))
+            row = row_cache.get(row_key)
+            if row is None:
+                row = replace(
+                    source_row,
+                    list_date=fields["list_date"][0],
+                    maturity_date=fields["maturity_date"][0],
+                    multiplier=fields["multiplier"][0],
+                    known_at=source_row.known_at.astimezone(UTC),
+                    availability={name: field[1] for name, field in fields.items()},
+                    history={
+                        name: tuple((field[1], value) for value in field[2] if field[1] is not None)
+                        for name, field in fields.items()
+                    },
+                )
+                row_cache[row_key] = row
             if conflict:
                 used.append(row)
             if not eligible_metadata:
@@ -650,7 +673,17 @@ def _decision(
     annotations: list[str],
     previous: Resolution | None,
 ) -> Decision:
-    relevant = tuple(sorted({_identity(value) for value in used}))
+    cache = getattr(bundle, "_identity_cache", None)
+    if cache is None:
+        cache = {}
+        object.__setattr__(bundle, "_identity_cache", cache)
+    identities = []
+    for value in used:
+        key = id(value)
+        if key not in cache:
+            cache[key] = (value, _identity(value))
+        identities.append(cache[key][1])
+    relevant = tuple(sorted(set(identities)))
     digest = sha256(
         json.dumps(
             [
