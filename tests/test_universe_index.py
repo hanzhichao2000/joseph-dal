@@ -31,11 +31,19 @@ def test_reference_matches_itself():
 
 def test_resolution_matches_reference():
     rows, calendar, state, declaration, cutoffs = boundaries()
-    for cutoff in cutoffs:
-        bundle = reference.build_bundle(rows, calendar, state, cutoff=cutoff, identity="id")
-        assert resolve(declaration, bundle, cutoff=cutoff) == reference.resolve(
-            declaration, bundle, cutoff=cutoff
-        )
+    cases = [(rows, calendar, state, declaration, cutoffs)]
+    rows, calendar, state, declaration = history()
+    cutoffs = sorted(
+        {row["known_at"] for row in rows}
+        | {clock for row in rows for clock in row["availability"].values()}
+    )
+    cases.append((rows, calendar, state, declaration, cutoffs))
+    for rows, calendar, state, declaration, cutoffs in cases:
+        for cutoff in cutoffs:
+            bundle = reference.build_bundle(rows, calendar, state, cutoff=cutoff, identity="id")
+            assert resolve(declaration, bundle, cutoff=cutoff) == reference.resolve(
+                declaration, bundle, cutoff=cutoff
+            )
 
 
 def test_unsorted_external_bundle_resolves_like_reference():
