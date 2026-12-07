@@ -17,6 +17,9 @@ sessions pass the bar's trading day to resolve(..., trading_day=...) and
 effective(..., trading_day=...); otherwise calendar dates are used. Mini can pass the
 bar's trading day and remove its _known_rows and prior cutoff workarounds, while still
 building a bundle with the relevant decision-time cutoff.
+
+Mappings remain live: replacing or removing their immutable values is supported, but
+in-place mutation of a mutable value inside a mapping is not supported.
 """
 
 import json
@@ -118,9 +121,32 @@ def _indexes(
     for rows in observations.values():
         rows.sort(key=coordinate, reverse=True)
     histories: dict[int, dict[str, tuple[tuple[datetime, ...], tuple[tuple[Any, ...], ...]]]] = {}
-    for row in bundle.contracts:
+    result = (observations, histories)
+    object.__setattr__(bundle, "_resolution_indexes", result)
+    return result
+
+
+def _mapping_signature(mapping: Mapping[str, Any] | None) -> dict[str, Any]:
+    return dict(mapping or {})
+
+
+def _same_signature(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return left.keys() == right.keys() and all(left[key] is right[key] for key in left)
+
+
+def _history_index(
+    bundle: Bundle, row: ContractRow
+) -> dict[str, tuple[tuple[datetime, ...], tuple[tuple[Any, ...], ...]]]:
+    histories = _indexes(bundle)[1]
+    signatures = getattr(bundle, "_history_signatures", None)
+    if signatures is None:
+        signatures = {}
+        object.__setattr__(bundle, "_history_signatures", signatures)
+    signature = _mapping_signature(row.history)
+    previous = signatures.get(id(row))
+    if previous is None or not _same_signature(previous, signature):
         fields = {}
-        for name, history in (row.history or {}).items():
+        for name, history in signature.items():
             versions = sorted(
                 (
                     (clock.astimezone(UTC), value)
@@ -138,9 +164,8 @@ def _indexes(
                 groups[-1].add(value)
             fields[name] = (tuple(clocks), tuple(tuple(sorted(group, key=str)) for group in groups))
         histories[id(row)] = fields
-    result = (observations, histories)
-    object.__setattr__(bundle, "_resolution_indexes", result)
-    return result
+        signatures[id(row)] = signature
+    return histories[id(row)]
 
 
 @dataclass(frozen=True)
@@ -629,7 +654,7 @@ def resolve(
             source: ContractRow, name: str
         ) -> tuple[Any, datetime | None, tuple[Any, ...]]:
             if source.history is not None and name in source.history:
-                clocks, groups = _indexes(bundle)[1][id(source)][name]
+                clocks, groups = _history_index(bundle, source)[name]
                 position = bisect_right(clocks, cutoff) - 1
                 if position < 0:
                     return None, None, ()
@@ -681,7 +706,7 @@ def resolve(
             if row_cache is None:
                 row_cache = {}
                 object.__setattr__(bundle, "_row_cache", row_cache)
-            row_key = (id(source_row), tuple(field[1] for field in fields.values()))
+            row_key = (id(source_row), tuple((field[1], field[2]) for field in fields.values()))
             row = row_cache.get(row_key)
             if row is None:
                 row = replace(
@@ -794,8 +819,18 @@ def _decision(
     identities = []
     for value in used:
         key = id(value)
-        if key not in cache:
-            cache[key] = (value, _identity(value))
+        signatures = tuple(
+            _mapping_signature(getattr(value, name))
+            for name in ("availability", "history")
+            if isinstance(getattr(value, name, None), Mapping)
+        )
+        entry = cache.get(key)
+        if (
+            entry is None
+            or len(entry[2]) != len(signatures)
+            or not all(_same_signature(old, new) for old, new in zip(entry[2], signatures))
+        ):
+            cache[key] = (value, _identity(value), signatures)
         identities.append(cache[key][1])
     relevant = tuple(sorted(set(identities)))
     digest = sha256(

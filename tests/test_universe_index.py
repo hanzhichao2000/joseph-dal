@@ -152,6 +152,39 @@ def test_unsorted_external_bundle_resolves_like_reference():
         )
 
 
+def test_resolution_reflects_mutated_history_and_availability():
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    later = start + timedelta(hours=1)
+    histories = {"list_date": ((start, date(2019, 1, 1)),)}
+    availability = {"open_interest": start}
+    contract = ContractRow("A", "P", "X", date(2019, 1, 1), None, None, start, history=histories)
+    observation = Observation(
+        "A", date(2020, 1, 1), "day", "UTC", start, start, 10, None, None, availability=availability
+    )
+    bundle = Bundle(
+        "id",
+        (date(2020, 1, 1), date(2020, 1, 2)),
+        (contract,),
+        (observation,),
+        (RolloverState("P", "A", ()),),
+    )
+    declaration = UniverseDeclaration(
+        products=["P"], rule=Rule("r", "1", None, None, None, "open_interest", None)
+    )
+    assert resolve(declaration, bundle, cutoff=later) == reference.resolve(
+        declaration, bundle, cutoff=later
+    )
+    histories["list_date"] = (*histories["list_date"], (later, date(2021, 1, 1)))
+    assert resolve(declaration, bundle, cutoff=later) == reference.resolve(
+        declaration, bundle, cutoff=later
+    )
+    histories["list_date"] = ((start, date(2019, 1, 1)),)
+    availability["open_interest"] = later + timedelta(hours=1)
+    assert resolve(declaration, bundle, cutoff=later) == reference.resolve(
+        declaration, bundle, cutoff=later
+    )
+
+
 def test_resolver_rows_and_identity_digests_are_reused(monkeypatch):
     rows, calendar, state, declaration, cutoffs = boundaries()
     cutoff = cutoffs[0]
@@ -282,3 +315,57 @@ def test_unsorted_metadata_conflict_is_recorded_for_ineligible_contract():
     result = resolve(declaration, bundle, cutoff=later)
     assert len(result.decisions[0].input_identities) == 4
     assert result.decisions[0].status == "gap"
+
+
+def test_shared_mutable_inputs_have_independent_caches():
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    later = start + timedelta(hours=1)
+    histories = {"list_date": ((start, date(2019, 1, 1)),)}
+    availability = {"open_interest": start}
+    contract = ContractRow("A", "P", "X", date(2019, 1, 1), None, None, start, history=histories)
+    observation = Observation(
+        "A", start.date(), "day", "UTC", start, start, 10, None, None, availability=availability
+    )
+    args = (
+        "id",
+        (start.date(), start.date() + timedelta(days=1)),
+        (contract,),
+        (observation,),
+        (RolloverState("P", "A", ()),),
+    )
+    bundles = (Bundle(*args), Bundle(*args))
+    declaration = UniverseDeclaration(
+        products=["P"], rule=Rule("r", "1", None, None, None, "open_interest", None)
+    )
+    for bundle in bundles:
+        assert resolve(declaration, bundle, cutoff=later) == reference.resolve(
+            declaration, bundle, cutoff=later
+        )
+    histories["list_date"] = ((start, date(2018, 1, 1)),)
+    for bundle in bundles:
+        assert resolve(declaration, bundle, cutoff=later) == reference.resolve(
+            declaration, bundle, cutoff=later
+        )
+    assert bundles[0]._resolution_indexes is not bundles[1]._resolution_indexes
+
+
+def test_replaced_history_value_at_same_clock_changes_identity():
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    histories = {"list_date": ((start, date(2019, 1, 1)),)}
+    contract = ContractRow("A", "P", "X", date(2019, 1, 1), None, None, start, history=histories)
+    observation = Observation("A", start.date(), "day", "UTC", start, start, 10, None, None)
+    bundle = Bundle(
+        "id",
+        (start.date(), start.date() + timedelta(days=1)),
+        (contract,),
+        (observation,),
+        (RolloverState("P", "A", ()),),
+    )
+    declaration = UniverseDeclaration(
+        products=["P"], rule=Rule("r", "1", None, None, None, "open_interest", None)
+    )
+    resolve(declaration, bundle, cutoff=start)
+    histories["list_date"] = ((start, date(2018, 1, 1)),)
+    assert resolve(declaration, bundle, cutoff=start) == reference.resolve(
+        declaration, bundle, cutoff=start
+    )
