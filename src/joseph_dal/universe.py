@@ -304,6 +304,14 @@ def _latest(
         }
         if not visible:
             continue
+        if (
+            observed is not None
+            and observed.utcoffset() is not None
+            and observed > cutoff
+            and visible.keys() <= {"multiplier", "margin_rate"}
+        ):
+            # Previously known economics do not make a future market observation visible.
+            continue
         if instant != latest:
             latest = instant
             rows.clear()

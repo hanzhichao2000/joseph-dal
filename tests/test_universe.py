@@ -481,7 +481,19 @@ def test_unknown_entire_row_does_not_shadow_previous_observation():
     assert len(inputs.observations) == 1
 
 
-def test_latest_partially_known_row_with_unknown_metric_excludes_contract():
+@pytest.mark.parametrize(
+    ("observed_offset", "field", "expected_status"),
+    [
+        (None, "volume", "gap"),
+        (0, "volume", "gap"),
+        (15, "volume", "gap"),
+        (0, "multiplier", "gap"),
+        (15, "multiplier", "hold"),
+    ],
+)
+def test_latest_partially_known_row_with_unknown_metric_excludes_contract(
+    observed_offset, field, expected_status
+):
     events = [
         {
             "symbol": "A1",
@@ -497,10 +509,12 @@ def test_latest_partially_known_row_with_unknown_metric_excludes_contract():
             "day": DECISION_DAY,
             "known_at": CUTOFF,
             "open_interest": 200,
-            "volume": 1,
+            field: 1,
             "availability": {"open_interest": CUTOFF + timedelta(minutes=1)},
         },
     ]
+    if observed_offset is not None:
+        events[1]["observed_at"] = CUTOFF + timedelta(minutes=observed_offset)
     inputs = joseph_dal.build_bundle(
         events,
         [DECISION_DAY, DECISION_DAY + timedelta(days=1)],
@@ -509,10 +523,12 @@ def test_latest_partially_known_row_with_unknown_metric_excludes_contract():
         identity="b",
     )
     result = resolve(UniverseDeclaration(products=["A"], rule=rule()), inputs, cutoff=CUTOFF)
-    assert result.decisions[0].status == "gap"
-    assert (
-        result.decisions[0].gaps[0].reason == "missing eligible candidates or required observations"
-    )
+    assert result.decisions[0].status == expected_status
+    if expected_status == "gap":
+        assert (
+            result.decisions[0].gaps[0].reason
+            == "missing eligible candidates or required observations"
+        )
 
 
 def test_metric_clock_alone_controls_visibility_at_resolve_cutoff():
