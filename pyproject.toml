@@ -16,6 +16,7 @@ joseph-dal = "joseph_dal.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pyarrow>=17", "pre-commit>=3"]
+parquet = ["pyarrow>=17"]
 
 [tool.uv.workspace]
 members = ["providers/cnequity", "providers/tiingo"]

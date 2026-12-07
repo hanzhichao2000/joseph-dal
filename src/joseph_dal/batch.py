@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from hashlib import sha256
@@ -32,6 +32,7 @@ from joseph_dal.protocols import (
     ReadPolicy,
     Transport,
 )
+from joseph_dal.streaming import _decode_scoped
 from joseph_dal.verify import AdmittedRevision
 
 
@@ -168,10 +169,14 @@ class _BatchSource:
 
     def _check_offline_methods(self, *, cached: bool) -> None:
         methods = ["compatible", "coverage", "iter_events"]
+        provider = self.registration.provider
+        missing = object()
+        if getattr_static(provider, "iter_events_scoped", missing) is not missing:
+            methods.append("iter_events_scoped")
         if cached:
             methods.append("closed_week_before")
         for method in methods:
-            descriptor = getattr_static(self.registration.provider, method, None)
+            descriptor = getattr_static(provider, method, None)
             if not isinstance(descriptor, (staticmethod, classmethod)):
                 raise ProviderDiscoveryError(
                     f"provider {self.registration.provider_id!r} requires an offline {method} method"
@@ -210,6 +215,30 @@ class _BatchSource:
     ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
         try:
             yield from self.registration.provider.iter_events(revision, capability)
+        except Exception as exc:  # noqa: BLE001
+            raise self._failed("revision decoding", exc) from None
+
+    @property
+    def _partition_digest_equivalence(self) -> bool:
+        provider = self.registration.provider
+        return (
+            self.registration.trusted_local
+            and vars(provider).get("partition_digest_equivalence") is True
+            and callable(getattr(provider, "iter_events_scoped", None))
+        )
+
+    @property
+    def iter_events_scoped(self) -> Callable[..., Iterator[tuple[CoverageCell, datetime, Any]]]:
+        missing = object()
+        if getattr_static(self.registration.provider, "iter_events_scoped", missing) is missing:
+            raise AttributeError("provider has no scoped decoder")
+        return self._iter_events_scoped
+
+    def _iter_events_scoped(
+        self, revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
+    ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
+        try:
+            yield from _decode_scoped(self.registration.provider, revision, capability, cells)
         except Exception as exc:  # noqa: BLE001
             raise self._failed("revision decoding", exc) from None
 

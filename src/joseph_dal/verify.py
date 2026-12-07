@@ -9,11 +9,15 @@ import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from threading import Lock
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal.exceptions import RevisionVerificationError
+
+if TYPE_CHECKING:
+    from joseph_dal.partitioned import PartitionManifest
 
 
 def _safe_path(path: str) -> bool:
@@ -225,6 +229,8 @@ class AdmittedRevision:
         self.record = record
         self._files = {entry.path: entry for entry in record.files}
         self._identities = identities
+        self._partition_manifest: tuple[RevisionRecord, PartitionManifest] | None = None
+        self._partition_manifest_lock = Lock()
 
     @contextmanager
     def open_verified(self, path: str) -> Iterator[BinaryIO]:
