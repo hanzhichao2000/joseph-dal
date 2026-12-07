@@ -25,6 +25,7 @@ from joseph_dal.protocols import (
 from joseph_dal.publish import publish_revision
 from joseph_dal.universe import (
     Bundle,
+    BundleBuilder,
     ContractRow,
     Decision,
     Gap,
@@ -45,6 +46,7 @@ __all__ = [
     "AuthDeclaring",
     "BatchProviderRegistration",
     "Bundle",
+    "BundleBuilder",
     "CapabilityDeclaration",
     "ContractRow",
     "CoverageCell",
