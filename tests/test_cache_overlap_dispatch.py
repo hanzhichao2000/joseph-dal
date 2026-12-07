@@ -126,3 +126,150 @@ def test_conflict_outside_requested_scope_does_not_block(tmp_path):
     result = cached_preflight([cell("2024-01-02")], provider, retained)
     assert len(result.revisions) == 1
     assert provider.calls == []
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_overlap_uses_exact_scope_without_legacy_retry(tmp_path, broken):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    provider.publish("one", [row("2024-01-02", 10), row("2024-01-03", 11)])
+    provider.publish("two", [row("2024-01-02", 10), row("2024-01-03", 99)])
+    scope = frozenset({cell("2024-01-02")})
+    original = provider.iter_events
+    opened = []
+    closed = []
+    legacy_calls = []
+
+    def scoped(reader, capability, *, cells):
+        name = reader.record.revision_id
+        opened.append((name, capability, cells))
+        try:
+            for key, stamp, value in original(reader, capability):
+                if broken and name == "two":
+                    raise TypeError("scoped decoder failed")
+                if key in cells:
+                    yield key, stamp, value
+        finally:
+            closed.append(name)
+
+    def legacy(*args):
+        legacy_calls.append(args)
+        raise AssertionError("legacy decoder called")
+
+    provider.iter_events_scoped = scoped
+    provider.iter_events = legacy
+    if broken:
+        with pytest.raises(ValueError, match="cache overlap conflict.*one.*two"):
+            cached_preflight(scope, SourceSpec(provider), retained)
+    else:
+        result = cached_preflight(scope, SourceSpec(provider), retained)
+        assert [(r.revision.record.revision_id, r.scope) for r in result.revisions] == [
+            ("one", scope)
+        ]
+    assert opened == [("one", "daily", scope), ("two", "daily", scope)]
+    assert sorted(closed) == ["one", "two"]
+    assert legacy_calls == provider.calls == []
+
+
+@pytest.mark.parametrize("change", [None, "order", "extra", "missing"])
+def test_overlap_compares_per_cell_sequences_and_closes_early(tmp_path, change):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    first = "2024-01-02"
+    second = "2024-01-03"
+    nan_row = row(first, {"adjusted": [float("nan"), 1]})
+    other = row(first, 10)
+    interleaved = row(second, 20)
+    provider.publish("one", [nan_row, interleaved, other, other])
+    tail = [nan_row, other, other]
+    if change == "order":
+        tail = [other, nan_row, other]
+    elif change == "extra":
+        tail.append(other)
+    elif change == "missing":
+        tail.pop()
+    provider.publish("two", [interleaved, *tail])
+    original = provider.iter_events
+    closed = []
+    drained = []
+
+    def events(reader, capability, *, cells):
+        name = reader.record.revision_id
+        try:
+            for key, stamp, value in original(reader, capability):
+                if key in cells:
+                    yield key, stamp, value
+            drained.append(name)
+        finally:
+            closed.append(name)
+
+    provider.iter_events_scoped = events
+    scope = [cell(first), cell(second)]
+    if change is None:
+        assert len(cached_preflight(scope, provider, retained).revisions) == 1
+    else:
+        with pytest.raises(ValueError, match="cache overlap conflict.*one.*two"):
+            cached_preflight(scope, provider, retained)
+    assert sorted(closed) == sorted(["one", "two"] * (2 if change is None else 1))
+    if change == "order":
+        assert drained == []
+    assert provider.calls == []
+
+
+def test_overlap_does_not_retain_event_lists(tmp_path):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    day = "2024-01-02"
+    provider.publish("one", [row(day, 10)])
+    provider.publish("two", [row(day, 10)])
+    original = provider.iter_events
+    previous = {"one": [], "two": []}
+
+    class Value:
+        def __init__(self, index):
+            self.index = index
+
+        def __eq__(self, other):
+            return isinstance(other, Value) and self.index == other.index
+
+    def events(reader, capability, *, cells):
+        from weakref import ref
+
+        assert cells == frozenset({cell(day)})
+        history = previous[reader.record.revision_id]
+        key, stamp, _ = next(original(reader, capability))
+        for i in range(1_000):
+            if len(history) == 4:
+                assert history.pop(0)() is None
+            value = Value(i)
+            history.append(ref(value))
+            yield key, stamp, value
+
+    provider.iter_events_scoped = events
+    result = cached_preflight([cell(day)], provider, retained)
+    assert len(result.revisions) == 1
+    assert all(len(history) == 4 for history in previous.values())
+    assert all(reference() is None for history in previous.values() for reference in history)
+
+
+def test_legacy_overlap_reads_each_revision_only_once(tmp_path):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    rows = [row("2024-01-02", 10), row("2024-01-03", 11)]
+    provider.publish("one", rows)
+    provider.publish("two", list(reversed(rows)))
+    original = provider.iter_events
+    opened = []
+
+    def legacy(reader, capability):
+        opened.append(reader.record.revision_id)
+        yield from original(reader, capability)
+
+    provider.iter_events = legacy
+    assert len(cached_preflight([cell(r["day"]) for r in rows], provider, retained).revisions) == 1
+    assert opened == ["one", "two"]
+    assert provider.calls == []

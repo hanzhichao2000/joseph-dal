@@ -160,3 +160,58 @@ def test_modified_admitted_file_rejected_before_decoder(admitted, tmp_path: Path
     with pytest.raises(RevisionVerificationError):
         cursor.peek()
     assert provider.calls == 0
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_stream_prefers_scoped_decoder_and_still_filters_output(admitted, bound):
+    revision = admitted()
+    scope = frozenset({CELL})
+    calls = []
+
+    class ScopedProvider(Provider):
+        def iter_events_scoped(self, revision, capability, *, cells):
+            calls.append((revision, capability, cells))
+            yield OTHER, T1, "excluded"
+            yield CELL, T2, "included"
+
+    provider = ScopedProvider()
+    cursor = open_stream(
+        (ScopedRevision(revision, scope, provider if bound else None),),
+        "bars",
+        None if bound else provider,
+    )
+    assert cursor.peek() == cursor.peek() == T2
+    assert cursor.next() == "included"
+    assert cursor.peek() is None
+    assert calls == [(revision, "bars", scope)]
+    assert calls[0][2] is scope
+    assert provider.calls == 0
+
+
+def test_empty_scope_is_eof_without_decoding(admitted):
+    provider = Provider()
+    cursor = open_stream((ScopedRevision(admitted(), frozenset()),), "bars", provider)
+    assert cursor.peek() is None
+    with pytest.raises(StopIteration):
+        cursor.next()
+    assert provider.calls == 0
+
+
+def test_scoped_decoder_type_error_is_sticky_and_does_not_fall_back(admitted):
+    expected = TypeError("decoder failed")
+
+    class ScopedProvider(Provider):
+        def iter_events_scoped(self, revision, capability, *, cells):
+            raise expected
+
+    provider = ScopedProvider([[]])
+    cursor = open_stream((ScopedRevision(admitted(), frozenset({CELL})),), "bars", provider)
+    for read in (cursor.peek, cursor.next):
+        with pytest.raises(TypeError) as error:
+            read()
+        assert error.value is expected
+    assert provider.calls == 0
+    cursor.close()
+    cursor.close()
+    with pytest.raises(ValueError, match="closed"):
+        cursor.peek()

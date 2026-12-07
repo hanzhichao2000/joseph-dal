@@ -337,3 +337,75 @@ def test_acquisition_cannot_replace_retained_cells(plugins, tmp_path, monkeypatc
         select_preflight(
             {CELL, OTHER}, ["preferred"], providers, work_dir=tmp_path / "run", cache_dir=cache
         )
+
+
+def test_legacy_batch_overlap_decodes_each_candidate_once(plugins, tmp_path, monkeypatch):
+    modules, calls = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
+    namespace = _namespace(tmp_path / "cache", "preferred")
+    left = _publish(namespace, "preferred", {CELL, OTHER})
+    extra = CoverageCell("daily", date(2024, 1, 4), "A")
+    right = _publish(namespace, "preferred", {CELL, OTHER, extra})
+    decode_calls = []
+    original_decode = preferred.iter_events
+
+    def coverage(reader):
+        cells = frozenset(cell for cell, _, _ in original_decode(reader, "daily"))
+        return Coverage("preferred", "1", cells, True)
+
+    def decode(reader, capability):
+        decode_calls.append(reader.record.revision_id)
+        yield from original_decode(reader, capability)
+
+    monkeypatch.setattr(preferred, "coverage", staticmethod(coverage))
+    monkeypatch.setattr(preferred, "iter_events", staticmethod(decode))
+    providers = discover_batch_providers(modules)
+
+    source, result = select_preflight(
+        {CELL, OTHER}, ["preferred"], providers, work_dir=tmp_path, cache_dir=tmp_path / "cache"
+    )
+
+    assert source == "preferred"
+    assert [scope.scope for scope in result.revisions] == [frozenset({CELL, OTHER})]
+    assert decode_calls == [left.name, right.name]
+    assert calls == []
+
+
+def test_scoped_decode_wraps_type_error_without_retrying_legacy(plugins, tmp_path, monkeypatch):
+    modules, calls = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
+    root = _publish(tmp_path, "preferred", {CELL})
+    decoded = []
+
+    def fail(revision, capability, *, cells):
+        decoded.append(cells)
+        raise TypeError("sensitive decoder detail")
+
+    monkeypatch.setattr(preferred, "iter_events_scoped", staticmethod(fail), raising=False)
+    providers = discover_batch_providers(modules[:1])
+    _, result = select_preflight(
+        {CELL}, ["preferred"], providers, work_dir=tmp_path / "run", revisions=(root,)
+    )
+    cursor = open_stream(result.revisions, "daily")
+    with pytest.raises(DalHostError, match=r"failed revision decoding \(TypeError\)") as error:
+        cursor.peek()
+    assert "sensitive decoder detail" not in str(error.value)
+    assert decoded == [frozenset({CELL})]
+    assert calls == []
+
+
+def test_instance_scoped_decoder_is_not_an_offline_method(plugins, tmp_path, monkeypatch):
+    modules, calls = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
+    root = _publish(tmp_path, "preferred", {CELL})
+
+    def scoped(self, revision, capability, *, cells):
+        pytest.fail("instance method must never run for offline replay")
+
+    monkeypatch.setattr(preferred, "iter_events_scoped", scoped, raising=False)
+    providers = discover_batch_providers(modules[:1])
+    with pytest.raises(ProviderDiscoveryError, match="offline iter_events_scoped method"):
+        select_preflight(
+            {CELL}, ["preferred"], providers, work_dir=tmp_path / "run", revisions=(root,)
+        )
+    assert calls == []

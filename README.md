@@ -138,6 +138,18 @@ bar = stream.next()
 stream.close()
 ```
 
+### Partitioned Parquet revisions
+
+Install the `parquet` extra (`pip install 'joseph-dal[parquet]'`) to write or read the host's
+v2 monthly Parquet layout. For a local wheel, install `path/to/joseph_dal-<version>-py3-none-any.whl[parquet]`
+instead. The base host does not require PyArrow; an installed provider may require it independently.
+
+Use `joseph_dal.partitioned.PartitionedExport(source, schema_version, schema, batches)` with
+`publish_revision` to publish the monthly files and their `partitions.json` manifest atomically.
+Supply Arrow record batches in nondecreasing calendar-month order. After admission,
+`iter_partitioned_rows(revision, cells=..., columns=...)` reads only the requested cells and
+projects the requested columns. The layout version is separate from the provider's schema version.
+
 ### Scoped batch preflight
 
 `discover_providers()` uses installed entry points for eager discovery. For Batch,
@@ -158,18 +170,40 @@ using the normal admission rules, constructs the provider, and calls
 `acquire(gaps, target_dir=...)`. The provider publishes immutable revision directories directly
 under `target_dir` with `receipt.json` receipts (or its declared `receipt_name`).
 
+A batch provider can also expose `iter_events_scoped(revision, capability, *, cells)` as a
+static or class method. `open_stream` prefers it and passes the exact admitted coverage cells;
+`None` in a cell is a value, not a wildcard. Providers without this method still use
+`iter_events`. DAL filters both decoders' output to the admitted cells and does not retry the
+legacy decoder if a scoped decoder fails.
+
 Batch cache directories are scoped to provider IDs even when providers declare the same
 source, schema, and capability. Each namespace is `<cache_dir>/provider-<SHA-256-of-provider-id>`
 and cannot be a symlink. Provider IDs start with an ASCII letter or digit and may also
 contain periods, underscores, and hyphens.
 
 Each priority is checked for compatible closed-week coverage before verified gaps are requested.
-Batch scopes assign each cell once. Preflight lists retained revisions before newly acquired
-revisions, so a cached later day can precede an earlier fetched gap. To read a batch result in
-event-time order, open one scoped revision at a time with `open_stream((revision,), capability)`.
-Use each stream's `peek()` timestamp to order events across revisions and close each stream after
-reading. Pass multiple revisions to one `open_stream` only when their scoped events are already
-globally ordered, because the stream consumes revisions sequentially.
+Overlapping cache candidates must agree on each requested overlapping cell's event sequence.
+A batch provider explicitly trusted by the caller through `trusted_local_providers` can set
+`partition_digest_equivalence = True` on its own class to skip decoding matching whole v2
+partitions. Only opt in with a callable offline scoped decoder and when compatible revisions'
+pinned manifests accurately list the nonempty cells. For a given source, schema, capability,
+and exact scope, the partition bytes must determine each cell's complete ordered event sequence;
+it must not depend on the revision ID, window, other partitions, or external state.
+DAL verifies both manifests and matching files, and skips decoding only when bounds, exact cells,
+size, and digest match and the overlap includes every cell in the partition. Coverage, overlap
+checks, and streaming reuse the parsed v2 manifest for the same admitted revision. Each use
+still verifies the manifest's digest and file identity; a new admission parses it independently.
+The admitted reader retains partition and coverage metadata, not decoded events. Different
+digests are not a conflict by themselves: DAL compares remaining cells using the scoped decoder without
+accumulating their events in the host. For providers without a scoped decoder, DAL reads each
+candidate once per comparison and buffers one side's overlapping events.
+Batch scopes assign each cell once. Preflight lists retained
+revisions before newly acquired revisions, so a cached later day can precede an earlier fetched gap.
+To read a batch result in event-time order, open one scoped revision at a time with
+`open_stream((revision,), capability)`. Use each stream's `peek()` timestamp to order events
+across revisions and close each stream after reading. Pass multiple revisions to one
+`open_stream` only when their scoped events are already globally ordered, because the stream
+consumes revisions sequentially.
 
 An acquisition must not return coverage overlapping retained cells in the demand. The
 next provider is tried for the entire demand after an unsupported capability, explicit
