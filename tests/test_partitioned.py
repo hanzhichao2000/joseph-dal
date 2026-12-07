@@ -650,7 +650,8 @@ def test_partition_manifest_parsed_once_across_preflight_and_stream(
     finally:
         cursor.close()
     assert len(parsed) == before
-    assert len(calls) == len(opened) == expected_opens + 1
+    assert len(calls) == expected_opens + 1
+    assert len(opened) == (expected_opens if mode == "partial" else 1)
 
 
 def test_cache_overlap_opt_in_without_scoped_decoder_uses_legacy(overlap_cache, monkeypatch):
@@ -807,3 +808,181 @@ def test_cache_overlap_rechecks_proof_files_after_admission(overlap_cache, monke
     ):
         preflight(provider, scope, trusted={"fixture": provider})
     assert calls == opened == []
+
+
+def test_partition_rows_are_served_from_reuse(tmp_path, monkeypatch):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    revision = admit_receipt_file(root, "receipt.json", record)
+    parquet_file = pq.ParquetFile
+    opened = []
+
+    def track(*args, **kwargs):
+        opened.append(True)
+        return parquet_file(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", track)
+    scope = frozenset({CoverageCell("bars", JAN_31, "A")})
+
+    def read():
+        return list(partitioned.iter_partitioned_rows(revision, cells=scope, columns=("quantity",)))
+
+    assert read() == [(next(iter(scope)), STAMP, {"quantity": 1})]
+    assert read() == [(next(iter(scope)), STAMP, {"quantity": 1})]
+    assert len(opened) == 1
+
+
+def test_reuse_isolates_nested_mutable_payloads(tmp_path):
+    schema = SCHEMA.append(pa.field("nested", pa.list_(pa.int64())))
+    batch = pa.RecordBatch.from_pylist(
+        [
+            {
+                "day": JAN_31,
+                "symbol": "A",
+                "timestamp": STAMP,
+                "quantity": 1,
+                "annotation": "unused",
+                "nested": [1, 2],
+            }
+        ],
+        schema=schema,
+    )
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport("fixture", "1", schema, [batch]),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    cell = CoverageCell("bars", JAN_31, "A")
+
+    def read():
+        return list(
+            partitioned.iter_partitioned_rows(
+                revision, cells=frozenset({cell}), columns=("nested",)
+            )
+        )
+
+    rows = read()
+    rows[0][2]["nested"].append(3)
+    assert read() == [(cell, STAMP, {"nested": [1, 2]})]
+
+
+def test_reuse_is_keyed_by_revision_digest_and_columns(tmp_path, monkeypatch):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    first = admit_receipt_file(root, "receipt.json", record)
+    second = admit_receipt_file(root, "receipt.json", record)
+    original = pq.ParquetFile
+    opens = []
+
+    def track(*args, **kwargs):
+        opens.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", track)
+    scope = frozenset({CoverageCell("bars", JAN_31, "A")})
+
+    def read(revision, columns):
+        return list(partitioned.iter_partitioned_rows(revision, cells=scope, columns=columns))
+
+    expected = [(next(iter(scope)), STAMP, {"quantity": 1})]
+    rows = read(first, ("quantity",))
+    rows[0][2]["quantity"] = 999
+    assert read(first, ("quantity",)) == expected
+    assert read(first, ("annotation",)) == [(next(iter(scope)), STAMP, {"annotation": "unused"})]
+    assert read(second, ("quantity",)) == expected
+    assert len(opens) == 3
+    first.record = first.record.model_copy(update={"revision_id": "different"})
+    assert read(first, ("quantity",)) == expected
+    first.record = first.record.model_copy(update={"content_digest": "different"})
+    assert read(first, ("quantity",)) == expected
+    assert len(opens) == 5
+
+
+@pytest.mark.parametrize("prior", [False, True])
+def test_row_outside_manifest_coverage_fails_as_before(tmp_path, prior):
+    root, record = _publish(
+        tmp_path,
+        _batch((JAN_31, "A", STAMP, 1)),
+        _batch((JAN_31, "B", STAMP, 2), (JAN_31, "C", STAMP, 3)),
+    )
+    manifest = json.loads((root / "partitions.json").read_bytes())
+    manifest["partitions"][0]["cells"].remove([JAN_31.isoformat(), "C"])
+    pin = _rewrite_pinned_manifest(root, record, json.dumps(manifest).encode())
+    revision = admit_receipt_file(root, "receipt.json", pin)
+    if prior:
+        first = CoverageCell("bars", JAN_31, "A")
+        assert list(
+            partitioned.iter_partitioned_rows(revision, cells=frozenset({first}), columns=())
+        ) == [(first, STAMP, {})]
+    scope = frozenset({CoverageCell("bars", JAN_31, "B")})
+    with pytest.raises(RevisionVerificationError, match="outside manifest coverage"):
+        list(partitioned.iter_partitioned_rows(revision, cells=scope, columns=()))
+
+
+def test_evicted_partition_is_converted_again(tmp_path, monkeypatch):
+    days = [date(2025, month, 1) for month in range(1, 6)]
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture", "1", SCHEMA, [_batch((day, "A", STAMP, i)) for i, day in enumerate(days)]
+        ),
+        "bars",
+        Window(start=days[0], end=days[-1]),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    original = pq.ParquetFile
+    opens = []
+
+    def track(*args, **kwargs):
+        opens.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", track)
+
+    def read(day):
+        cell = CoverageCell("bars", day, "A")
+        return list(
+            partitioned.iter_partitioned_rows(
+                revision, cells=frozenset({cell}), columns=("quantity",)
+            )
+        )
+
+    for day in days:
+        assert len(read(day)) == 1
+    assert len(opens) == 5
+    assert read(days[0]) == [(CoverageCell("bars", days[0], "A"), STAMP, {"quantity": 0})]
+    assert len(opens) == 6
+
+
+def test_replaced_file_fails_verification_with_reuse(tmp_path):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    revision = admit_receipt_file(root, "receipt.json", record)
+    cell = CoverageCell("bars", JAN_31, "A")
+    scope = frozenset({cell})
+
+    class Provider:
+        @staticmethod
+        def iter_events_scoped(revision, capability, *, cells):
+            return partitioned.iter_partitioned_rows(revision, cells=cells, columns=("quantity",))
+
+    from joseph_dal.streaming import ScopedRevision
+
+    def stream():
+        return open_stream((ScopedRevision(revision, scope),), "bars", Provider())
+
+    cursor = stream()
+    assert cursor.next() == {"quantity": 1}
+    assert cursor.peek() is None
+    cursor.close()
+    target = root / "partitions/2025-01.parquet"
+    replacement = target.with_suffix(".tmp")
+    replacement.write_bytes(target.read_bytes())
+    replacement.replace(target)
+    cursor = stream()
+    with pytest.raises(RevisionVerificationError, match="replaced"):
+        cursor.peek()
+    cursor.close()

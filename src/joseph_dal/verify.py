@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -231,6 +232,8 @@ class AdmittedRevision:
         self._identities = identities
         self._partition_manifest: tuple[RevisionRecord, PartitionManifest] | None = None
         self._partition_manifest_lock = Lock()
+        self._partition_rows: OrderedDict[Any, Any] = OrderedDict()
+        self._partition_rows_lock = Lock()
 
     @contextmanager
     def open_verified(self, path: str) -> Iterator[BinaryIO]:
