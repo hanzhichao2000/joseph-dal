@@ -29,6 +29,45 @@ def test_reference_matches_itself():
             assert first == second
 
 
+def test_resolution_matches_reference():
+    rows, calendar, state, declaration, cutoffs = boundaries()
+    for cutoff in cutoffs:
+        bundle = reference.build_bundle(rows, calendar, state, cutoff=cutoff, identity="id")
+        assert resolve(declaration, bundle, cutoff=cutoff) == reference.resolve(
+            declaration, bundle, cutoff=cutoff
+        )
+
+
+def test_unsorted_external_bundle_resolves_like_reference():
+    rows, calendar, state, declaration, cutoffs = boundaries()
+    for cutoff in cutoffs:
+        bundle = reference.build_bundle(rows, calendar, state, cutoff=cutoff, identity="id")
+        contracts = tuple(
+            ContractRow(
+                row.symbol,
+                row.product,
+                row.exchange,
+                row.list_date,
+                row.maturity_date,
+                row.multiplier,
+                row.known_at,
+                row.availability,
+                {name: tuple(reversed(versions)) for name, versions in (row.history or {}).items()},
+            )
+            for row in reversed(bundle.contracts)
+        )
+        bundle = Bundle(
+            bundle.identity,
+            bundle.calendar,
+            contracts,
+            tuple(reversed(bundle.observations)),
+            bundle.state,
+        )
+        assert resolve(declaration, bundle, cutoff=cutoff) == reference.resolve(
+            declaration, bundle, cutoff=cutoff
+        )
+
+
 class CountingObservation(Observation):
     visits: ClassVar[dict[str, int]] = {}
 
