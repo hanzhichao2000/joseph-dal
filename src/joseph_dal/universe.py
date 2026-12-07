@@ -20,11 +20,12 @@ building a bundle with the relevant decision-time cutoff.
 """
 
 import json
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel
 
@@ -86,6 +87,60 @@ class Bundle:
     contracts: tuple[ContractRow, ...]
     observations: tuple[Observation, ...]
     state: tuple[RolloverState, ...]
+
+
+def _indexes(
+    bundle: Bundle,
+) -> tuple[
+    dict[str, list[Observation]],
+    dict[int, dict[str, tuple[tuple[datetime, ...], tuple[tuple[Any, ...], ...]]]],
+]:
+    cached = getattr(bundle, "_resolution_indexes", None)
+    if cached is not None:
+        return cast(
+            tuple[
+                dict[str, list[Observation]],
+                dict[int, dict[str, tuple[tuple[datetime, ...], tuple[tuple[Any, ...], ...]]]],
+            ],
+            cached,
+        )
+    observations: dict[str, list[Observation]] = {}
+    for observation in bundle.observations:
+        observations.setdefault(observation.symbol, []).append(observation)
+
+    def coordinate(observation: Observation) -> tuple[date, tuple[datetime, ...]]:
+        observed = observation.observed_at
+        return (
+            observation.trading_date,
+            () if observed is None or observed.utcoffset() is None else (observed.astimezone(UTC),),
+        )
+
+    for rows in observations.values():
+        rows.sort(key=coordinate, reverse=True)
+    histories: dict[int, dict[str, tuple[tuple[datetime, ...], tuple[tuple[Any, ...], ...]]]] = {}
+    for row in bundle.contracts:
+        fields = {}
+        for name, history in (row.history or {}).items():
+            versions = sorted(
+                (
+                    (clock.astimezone(UTC), value)
+                    for clock, value in history
+                    if clock.utcoffset() is not None
+                ),
+                key=lambda item: item[0],
+            )
+            clocks: list[datetime] = []
+            groups: list[set[Any]] = []
+            for clock, value in versions:
+                if not clocks or clocks[-1] != clock:
+                    clocks.append(clock)
+                    groups.append(set())
+                groups[-1].add(value)
+            fields[name] = (tuple(clocks), tuple(tuple(sorted(group, key=str)) for group in groups))
+        histories[id(row)] = fields
+    result = (observations, histories)
+    object.__setattr__(bundle, "_resolution_indexes", result)
+    return result
 
 
 @dataclass(frozen=True)
@@ -284,8 +339,8 @@ def _latest(
     names = ("open_interest", "volume", "settle", "multiplier", "margin_rate")
     latest: tuple[date, tuple[datetime, ...]] | None = None
     rows: list[tuple[Observation, dict[str, tuple[datetime, float]]]] = []
-    for observation in bundle.observations:
-        if observation.symbol != symbol or observation.trading_date > day:
+    for observation in _indexes(bundle)[0].get(symbol, ()):
+        if observation.trading_date > day:
             continue
         observed = observation.observed_at
         instant = (
@@ -293,7 +348,7 @@ def _latest(
             () if observed is None or observed.utcoffset() is None else (observed.astimezone(UTC),),
         )
         if latest is not None and instant < latest:
-            continue
+            break
         availability = observation.availability or {}
         visible = {
             name: (clock.astimezone(UTC), value)
@@ -445,11 +500,12 @@ def resolve(
             source: ContractRow, name: str
         ) -> tuple[Any, datetime | None, tuple[Any, ...]]:
             if source.history is not None and name in source.history:
-                visible = [
-                    (clock.astimezone(UTC), value)
-                    for clock, value in source.history[name]
-                    if _known(clock, cutoff)
-                ]
+                clocks, groups = _indexes(bundle)[1][id(source)][name]
+                position = bisect_right(clocks, cutoff) - 1
+                if position < 0:
+                    return None, None, ()
+                values = groups[position]
+                return (values[0] if len(values) == 1 else None), clocks[position], values
             else:
                 clock = (source.availability or {}).get(name, source.known_at)
                 value = getattr(source, name)
@@ -476,6 +532,22 @@ def resolve(
                 name: metadata(source_row, name)
                 for name in ("list_date", "maturity_date", "multiplier")
             }
+            conflict = any(len(field[2]) > 1 for field in fields.values())
+            listing = fields["list_date"][0]
+            maturity = fields["maturity_date"][0]
+            eligible_metadata = (
+                listing is not None
+                and listing <= day
+                and (
+                    rule.min_days_before_expiry is None
+                    or (
+                        maturity is not None
+                        and (maturity - effective).days > rule.min_days_before_expiry
+                    )
+                )
+            )
+            if not conflict and not eligible_metadata:
+                continue
             row = replace(
                 source_row,
                 list_date=fields["list_date"][0],
@@ -488,14 +560,9 @@ def resolve(
                     for name, field in fields.items()
                 },
             )
-            if any(len(field[2]) > 1 for field in fields.values()):
+            if conflict:
                 used.append(row)
-            if row.product != product or row.list_date is None or row.list_date > day:
-                continue
-            if rule.min_days_before_expiry is not None and (
-                row.maturity_date is None
-                or (row.maturity_date - effective).days <= rule.min_days_before_expiry
-            ):
+            if not eligible_metadata:
                 continue
             observation, conflicts = _latest(row.symbol, day, bundle, cutoff)
             used.extend(conflicts)

@@ -1,0 +1,116 @@
+from datetime import UTC, date, datetime, timedelta
+from typing import ClassVar
+
+from joseph_dal.universe import (
+    Bundle,
+    ContractRow,
+    Observation,
+    RolloverState,
+    Rule,
+    UniverseDeclaration,
+    _latest,
+    resolve,
+)
+
+
+class CountingObservation(Observation):
+    visits: ClassVar[dict[str, int]] = {}
+
+    def __getattribute__(self, name):
+        if name == "symbol":
+            symbol = object.__getattribute__(self, "symbol")
+            self.visits[symbol] = self.visits.get(symbol, 0) + 1
+        return super().__getattribute__(name)
+
+
+class CountingHistory(tuple):
+    visits = 0
+
+    def __iter__(self):
+        for item in super().__iter__():
+            type(self).visits += 1
+            yield item
+
+
+def test_latest_visits_do_not_grow_with_history():
+    start = date(2020, 1, 1)
+    observations = tuple(
+        CountingObservation(
+            symbol,
+            start + timedelta(days=i),
+            "day",
+            "UTC",
+            None,
+            datetime(2020, 1, 1, tzinfo=UTC) + timedelta(days=i),
+            1.0,
+            None,
+            None,
+        )
+        for i in range(240)
+        for symbol in ("A", "B")
+    )
+    cutoff = datetime(2021, 1, 1, tzinfo=UTC)
+    counts = []
+    for days in (20, 240):
+        bundle = Bundle("id", (), (), observations[: days * 2], ())
+        day = start + timedelta(days=days - 1)
+        _latest("A", day, bundle, cutoff)
+        CountingObservation.visits.clear()
+        result, _ = _latest("A", day, bundle, cutoff)
+        assert result is not None
+        counts.append(CountingObservation.visits.get("A", 0))
+        assert CountingObservation.visits.get("B", 0) == 0
+    assert counts[1] <= counts[0] + 1
+
+
+def test_metadata_reads_are_positional():
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    history = CountingHistory((start + timedelta(days=i), date(2019, 1, 1)) for i in range(240))
+    contract = ContractRow(
+        "A", "P", "X", date(2019, 1, 1), None, None, start, history={"list_date": history}
+    )
+    bundle = Bundle(
+        "id",
+        (date(2020, 8, 27), date(2020, 8, 28)),
+        (contract,),
+        (),
+        (RolloverState("P", "A", ()),),
+    )
+    declaration = UniverseDeclaration(
+        products=["P"], rule=Rule("r", "1", None, None, None, "open_interest", None)
+    )
+    cutoff = start + timedelta(days=239)
+    resolve(declaration, bundle, cutoff=cutoff)
+    CountingHistory.visits = 0
+    resolve(declaration, bundle, cutoff=cutoff)
+    assert CountingHistory.visits == 0
+
+
+def test_unsorted_metadata_conflict_is_recorded_for_ineligible_contract():
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    later = start + timedelta(days=1)
+    contract = ContractRow(
+        "A",
+        "P",
+        "X",
+        None,
+        None,
+        None,
+        start,
+        history={
+            "list_date": (
+                (later, date(2021, 1, 1)),
+                (start, date(2019, 1, 1)),
+                (later, date(2022, 1, 1)),
+            )
+        },
+    )
+    bundle = Bundle(
+        "id", (date(2020, 1, 2), date(2020, 1, 3)), (contract,), (), (RolloverState("P", "A", ()),)
+    )
+    declaration = UniverseDeclaration(
+        products=["P"], rule=Rule("r", "1", None, None, None, "open_interest", None)
+    )
+    result = resolve(declaration, bundle, cutoff=later)
+    assert len(result.decisions[0].input_identities) == 4
+    assert result.decisions[0].status == "gap"
