@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 from collections.abc import Generator, Iterable
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -337,6 +339,14 @@ def _row_groups(file: pq.ParquetFile, cells: frozenset[CoverageCell]) -> list[in
     return groups
 
 
+def _isolate_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    immutable = (type(None), bool, int, float, str, bytes, date, datetime, Decimal)
+    return {
+        name: value if type(value) in immutable else deepcopy(value)
+        for name, value in payload.items()
+    }
+
+
 def _iter_partition_rows(
     revision: AdmittedRevision,
     part: Partition,
@@ -346,6 +356,32 @@ def _iter_partition_rows(
 ) -> Generator[tuple[CoverageCell, datetime, dict[str, Any]], None, None]:
     import pyarrow as pa
     import pyarrow.parquet as pq
+
+    key = (
+        revision.record.revision_id,
+        revision.record.content_digest,
+        part.path,
+        part.digest,
+        columns,
+    )
+    with revision._partition_rows_lock:
+        cached = revision._partition_rows.get(key)
+        if cached is not None:
+            revision._partition_rows.move_to_end(key)
+    if cached is not None and cells <= cached[0]:
+        revision.verify_file(part.path)
+        selected = sorted(
+            (ordinal, cell, stamp, payload)
+            for cell in cells
+            for ordinal, stamp, payload in cached[1].get(cell, ())
+        )
+        for _, cell, stamp, payload in selected:
+            if not isinstance(stamp, datetime):
+                raise RevisionVerificationError(
+                    f"cannot decode partition {part.path!r}: decoded row has no event timestamp"
+                )
+            yield cell, stamp, _isolate_payload(payload)
+        return
 
     try:
         with revision.open_verified(part.path) as stream, pq.ParquetFile(stream) as file:
@@ -357,6 +393,13 @@ def _iter_partition_rows(
             groups = _row_groups(file, cells)
             if not groups:
                 return
+            covered = frozenset(
+                cell
+                for cell in part.cells
+                if set(_row_groups(file, frozenset({cell}))) <= set(groups)
+            )
+            rows: dict[CoverageCell, list[tuple[int, Any, dict[str, Any]]]] = {}
+            ordinal = 0
             for batch in file.iter_batches(
                 batch_size=batch_size, row_groups=groups, columns=projection, use_threads=False
             ):
@@ -366,11 +409,19 @@ def _iter_partition_rows(
                     cell = CoverageCell(revision.record.capability_id, day.as_py(), symbol.as_py())
                     if cell not in part.cells:
                         raise ValueError("decoded row is outside manifest coverage")
+                    stamp = stamps[i].as_py()
+                    row = {name: values[i].as_py() for name, values in payload}
+                    rows.setdefault(cell, []).append((ordinal, stamp, row))
+                    ordinal += 1
                     if cell in cells:
-                        stamp = stamps[i].as_py()
                         if not isinstance(stamp, datetime):
                             raise ValueError("decoded row has no event timestamp")
-                        yield cell, stamp, {name: values[i].as_py() for name, values in payload}
+                        yield cell, stamp, _isolate_payload(row)
+            with revision._partition_rows_lock:
+                revision._partition_rows[key] = (covered, rows)
+                revision._partition_rows.move_to_end(key)
+                while len(revision._partition_rows) > 4:
+                    revision._partition_rows.popitem(last=False)
     except (pa.ArrowException, ValueError, OSError, KeyError) as exc:
         raise RevisionVerificationError(f"cannot decode partition {part.path!r}: {exc}") from exc
 
