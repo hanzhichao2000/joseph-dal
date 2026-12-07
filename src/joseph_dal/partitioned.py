@@ -9,6 +9,7 @@ from collections.abc import Generator, Iterable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -338,6 +339,14 @@ def _row_groups(file: pq.ParquetFile, cells: frozenset[CoverageCell]) -> list[in
     return groups
 
 
+def _isolate_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    immutable = (type(None), bool, int, float, str, bytes, date, datetime, Decimal)
+    return {
+        name: value if type(value) in immutable else deepcopy(value)
+        for name, value in payload.items()
+    }
+
+
 def _iter_partition_rows(
     revision: AdmittedRevision,
     part: Partition,
@@ -371,7 +380,7 @@ def _iter_partition_rows(
                 raise RevisionVerificationError(
                     f"cannot decode partition {part.path!r}: decoded row has no event timestamp"
                 )
-            yield cell, stamp, deepcopy(payload)
+            yield cell, stamp, _isolate_payload(payload)
         return
 
     try:
@@ -407,7 +416,7 @@ def _iter_partition_rows(
                     if cell in cells:
                         if not isinstance(stamp, datetime):
                             raise ValueError("decoded row has no event timestamp")
-                        yield cell, stamp, deepcopy(row)
+                        yield cell, stamp, _isolate_payload(row)
             with revision._partition_rows_lock:
                 revision._partition_rows[key] = (covered, rows)
                 revision._partition_rows.move_to_end(key)

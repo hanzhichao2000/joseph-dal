@@ -831,6 +831,31 @@ def test_partition_rows_are_served_from_reuse(tmp_path, monkeypatch):
     assert len(opened) == 1
 
 
+def test_scalar_rows_do_not_use_deepcopy(tmp_path, monkeypatch):
+    import copy
+
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    revision = admit_receipt_file(root, "receipt.json", record)
+    cell = CoverageCell("bars", JAN_31, "A")
+    calls = []
+    original = copy.deepcopy
+
+    def track(value, *args, **kwargs):
+        calls.append(value)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(copy, "deepcopy", track)
+    if hasattr(partitioned, "deepcopy"):
+        monkeypatch.setattr(partitioned, "deepcopy", track)
+    for _ in range(2):
+        assert list(
+            partitioned.iter_partitioned_rows(
+                revision, cells=frozenset({cell}), columns=("quantity", "annotation")
+            )
+        ) == [(cell, STAMP, {"quantity": 1, "annotation": "unused"})]
+    assert calls == []
+
+
 def test_reuse_isolates_nested_mutable_payloads(tmp_path):
     schema = SCHEMA.append(pa.field("nested", pa.list_(pa.int64())))
     batch = pa.RecordBatch.from_pylist(
