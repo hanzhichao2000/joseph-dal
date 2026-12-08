@@ -8,7 +8,7 @@ version = "0.4.2"
 description = "DAL plugin host: capability protocols, entry-point discovery, strict-local refusal, revision verification."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@f3fd16c7fb1bc301a37f276d7909de0dda58644a"]
+dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a3e7c0a211e6edda1000b33282c20ce90742422f"]
 license = { text = "Apache-2.0" }
 
 [project.scripts]
@@ -19,7 +19,7 @@ dev = ["pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pyarrow>=17", "pre-commit>=3
 parquet = ["pyarrow>=17"]
 
 [tool.uv.workspace]
-members = ["providers/cnequity", "providers/tiingo"]
+members = ["providers/cnequity", "providers/tiingo", "providers/universe-futures"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -33,7 +33,7 @@ target-version = "py311"
 
 [tool.mypy]
 strict = true
-files = ["src/joseph_dal", "providers/cnequity/src/joseph_dal_cnequity"]
+files = ["src/joseph_dal", "providers/cnequity/src/joseph_dal_cnequity", "providers/universe-futures/src/joseph_dal_universe_futures"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

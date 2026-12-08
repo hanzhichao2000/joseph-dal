@@ -11,6 +11,7 @@ members = [
     "joseph-dal",
     "joseph-dal-cnequity",
     "joseph-dal-tiingo",
+    "joseph-dal-universe-futures",
 ]
 
 [[package]]
@@ -143,7 +144,7 @@ wheels = [
 [[package]]
 name = "joseph-api"
 version = "0.2.1"
-source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=f3fd16c7fb1bc301a37f276d7909de0dda58644a#f3fd16c7fb1bc301a37f276d7909de0dda58644a" }
+source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=a3e7c0a211e6edda1000b33282c20ce90742422f#a3e7c0a211e6edda1000b33282c20ce90742422f" }
 dependencies = [
     { name = "pydantic" },
 ]
@@ -170,7 +171,7 @@ parquet = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=f3fd16c7fb1bc301a37f276d7909de0dda58644a" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=a3e7c0a211e6edda1000b33282c20ce90742422f" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },
     { name = "pyarrow", marker = "extra == 'dev'", specifier = ">=17" },
@@ -192,7 +193,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=f3fd16c7fb1bc301a37f276d7909de0dda58644a" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=a3e7c0a211e6edda1000b33282c20ce90742422f" },
     { name = "joseph-dal", editable = "." },
     { name = "pyarrow", specifier = ">=17" },
 ]
@@ -201,6 +202,17 @@ requires-dist = [
 name = "joseph-dal-tiingo"
 version = "0.1.0"
 source = { editable = "providers/tiingo" }
+dependencies = [
+    { name = "joseph-dal" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "joseph-dal", editable = "." }]
+
+[[package]]
+name = "joseph-dal-universe-futures"
+version = "0.1.0"
+source = { editable = "providers/universe-futures" }
 dependencies = [
     { name = "joseph-dal" },
 ]

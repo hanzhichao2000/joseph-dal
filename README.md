@@ -27,6 +27,26 @@ The `industry_members` capability is a sparse industry-mapping snapshot: the lak
 only a single snapshot and no historical month-end coverage is promised. A window is optional and
 does not imply completeness.
 
+## Universe filter prototype
+
+The separate futures filter entry point must be explicitly activated. Its `expand` accepts actual
+previous trading sessions and returns catalog `CoverageCell` demand; `observation_demand` derives
+candidate cells from an admitted complete catalog. `preflight_demands` groups cells by capability
+and delegates each group to `select_preflight`. Each capability's manifest and journal are stored in
+`work_dir/capability-<sha256 of UTF-8 capability ID>/`, including for separate single-capability calls;
+reuse of a directory for the same capability replaces its previous manifest. Callers retain fixed and carried contract demand by
+unioning those cells. Sparse contract snapshots do not prove catalog completeness. A complete catalog
+requires an admitted `contract-catalog` revision whose provider coverage explicitly declares complete
+and contains the product cell. Its `CatalogCompleteness` evidence must bind that cell, revision ID,
+content digest, and a timezone-aware availability time no later than the cutoff. Providers must derive
+this evidence from verified revision content, not caller assertions. Observation payloads must carry
+`trading_date` as an ISO date string matching their coverage cell. Catalog rows require timezone-aware `known_at` and a `field_known_at`
+map with separate timezone-aware clocks for `symbol`, `product`, `listing_date`, and `maturity_date`;
+each must be no later than the selection cutoff. Overlapping catalog or observation revisions for a
+requested cell fail closed. Resolved and normal-null receipts include selector, instance, filters,
+plugin distribution version, selection day, previous session, cutoff, and admitted revision identities. Replay pin authenticity
+remains the caller's responsibility.
+
 ## Revision layout and integrity
 
 A cnequity publication places exported files under `<revision>/<capability>/`, an optional
@@ -64,6 +84,27 @@ and of the destination during copying and subsequent use; verification is not a 
 or protection against concurrent writers. Do not mutate published revisions in place. Keep separate
 copies for independent owners, and never treat an in-progress copy as published.
 
+## Execution cost inputs
+
+`ExecutionCostInputs` reads an admitted revision with capability `execution-costs` and schema
+version `1`. Its admitted `execution-costs.json` is a JSON array of records. Each record has
+`symbol`, ISO `trading_date`, timezone-aware ISO `known_at`, nonnegative `rate` and
+`fixed_per_lot`, and strictly positive `multiplier`. Optional nonnegative fields are `close_rate`,
+`close_today_rate`, `close_fixed_per_lot`, and `close_today_fixed_per_lot`. Rates are proportional
+fees and fixed amounts are fees per lot; both components apply and must be added by the consumer.
+Optional fields that are absent remain `None`; this interface does not define fallback rules.
+
+First admit the revision against an independently trusted pin using `admit_revision`, then pass the
+admitted revision to `joseph_dal.execution_costs.ExecutionCostInputs`. `cost(symbol, trading_day, at)`
+returns a `CostRecord` for the exact symbol and trading date with the latest `known_at` no later than
+the timezone-aware query time. Missing or unavailable cells and conflicting latest records fail
+closed. `fee(symbol, trading_day, at)` remains a compatibility alias, and
+`multiplier(symbol, trading_day, at)` returns the same record's multiplier. `receipt` exposes
+the admitted `RevisionRecord` as the input identity. Each query rechecks the admitted file. Invalid
+records fail closed; consumers must not replace errors with zero costs. This `CostRecord` is not the
+older `joseph_api.Fee` interface and consumers must explicitly support its fields.
+
+
 ## Staging-only publication
 
 `publish_revision(provider, capability, window, destination, receipt_name=...)` calls the
@@ -79,6 +120,21 @@ The caller must protect the destination parent against untrusted concurrent modi
 published revisions immutable. Verification is not isolation against writers with filesystem access.
 Atomic visibility does not guarantee power-loss durability; a process crash may leave private staging
 orphans requiring separately controlled cleanup.
+
+## Configured batch providers
+
+`discover_batch_providers(..., offline_config=values)` snapshots a caller-resolved mapping for
+file-only providers implementing `offline_session`. Providers declare settings as a nonempty tuple of
+`joseph_api.env.Declaration` objects in `offline_declarations`; names must contain only uppercase
+ASCII letters, digits and underscores and start with a letter. Conflicting declarations fail
+discovery and required fields are checked before session construction. The factory receives a
+read-only mapping containing only its declared fields. A configuration exception may expose a
+`field` attribute naming a declared setting; the host reports that name but not exception text or
+values. The returned session must be a frozen dataclass; providers must also keep its nested state
+immutable and must not resolve credentials, connect to a source, or read ambient environment.
+Its methods share one session per preflight.
+The caller is responsible for resolving configuration and protecting trusted provider code.
+
 
 ## Preflight API status
 

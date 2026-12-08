@@ -1,0 +1,159 @@
+import hashlib
+import json
+import traceback
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import pytest
+from joseph_api import RevisionFile, RevisionRecord
+
+from joseph_dal import RevisionVerificationError, admit_revision
+
+
+def revision(root: Path, rows: list[dict]):
+    data = json.dumps(rows).encode()
+    (root / "execution-costs.json").write_bytes(data)
+    files = (
+        RevisionFile(
+            path="execution-costs.json", size=len(data), digest=hashlib.sha256(data).hexdigest()
+        ),
+    )
+    rec = RevisionRecord(
+        capability_id="execution-costs",
+        schema_version="1",
+        source="test",
+        revision_id="r1",
+        content_digest=RevisionRecord.compute_content_digest("execution-costs", "1", "test", files),
+        files=files,
+    )
+    return admit_revision(root, rec.to_json(), rec)
+
+
+def row(**updates):
+    result = {
+        "symbol": "IF",
+        "trading_date": "2026-01-02",
+        "known_at": "2026-01-02T01:00:00+00:00",
+        "rate": 0.001,
+        "fixed_per_lot": 2,
+        "multiplier": 300,
+    }
+    result.update(updates)
+    return result
+
+
+def test_cost_interface_returns_record_and_receipt(tmp_path):
+    from joseph_dal.execution_costs import CostRecord, ExecutionCostInputs
+
+    admitted = revision(tmp_path, [row()])
+    costs = ExecutionCostInputs(admitted)
+    result = costs.cost("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC))
+    assert isinstance(result, CostRecord)
+    assert (result.rate, result.fixed_per_lot, result.multiplier) == (0.001, 2, 300)
+    assert costs.receipt == admitted.record
+    with pytest.raises(ValueError):
+        costs.cost("OTHER", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC))
+
+
+def test_receipt_cannot_be_replaced(tmp_path):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    admitted = revision(tmp_path, [row()])
+    costs = ExecutionCostInputs(admitted)
+    with pytest.raises(AttributeError):
+        costs.receipt = admitted.record.model_copy(update={"revision_id": "other"})
+    assert costs.receipt == admitted.record
+    assert costs.cost("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC)).rate == 0.001
+
+
+@pytest.mark.parametrize("field", ["trading_date", "known_at"])
+def test_invalid_datetime_traceback_hides_input(tmp_path, field):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    canary = "sensitive-canary-83127"
+    admitted = revision(tmp_path, [row(**{field: canary})])
+    with pytest.raises(ValueError) as caught:
+        ExecutionCostInputs(admitted)
+    formatted = "".join(traceback.format_exception(caught.value))
+    assert canary not in formatted
+
+
+def test_reads_admitted_costs_and_identity(tmp_path):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    admitted = revision(tmp_path, [row(close_rate=0.002, close_today_fixed_per_lot=3)])
+    costs = ExecutionCostInputs(admitted)
+    value = costs.fee("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC))
+    assert (value.rate, value.fixed_per_lot, value.close_rate, value.close_today_fixed_per_lot) == (
+        0.001,
+        2,
+        0.002,
+        3,
+    )
+    assert costs.multiplier("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC)) == 300
+    assert costs.receipt == admitted.record
+
+
+@pytest.mark.parametrize(
+    "rows,symbol,day,at",
+    [
+        ([row()], "OTHER", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC)),
+        ([row()], "IF", date(2026, 1, 3), datetime(2026, 1, 3, 2, tzinfo=UTC)),
+        ([row()], "IF", date(2026, 1, 2), datetime(2026, 1, 2, 0, tzinfo=UTC)),
+        (
+            [row(), row(rate=0.002)],
+            "IF",
+            date(2026, 1, 2),
+            datetime(2026, 1, 2, 2, tzinfo=UTC),
+        ),
+    ],
+)
+def test_missing_late_or_conflicting_inputs_fail_closed(tmp_path, rows, symbol, day, at):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    costs = ExecutionCostInputs(revision(tmp_path, rows))
+    with pytest.raises(ValueError):
+        costs.fee(symbol, day, at)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("rate", -1),
+        ("fixed_per_lot", float("nan")),
+        ("multiplier", 0),
+        ("close_rate", float("inf")),
+    ],
+)
+def test_invalid_numeric_fields_fail_closed(tmp_path, field, value):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    with pytest.raises(ValueError):
+        ExecutionCostInputs(revision(tmp_path, [row(**{field: value})]))
+
+
+def test_latest_visible_version_and_no_future_leak(tmp_path):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    costs = ExecutionCostInputs(
+        revision(tmp_path, [row(), row(known_at="2026-01-02T03:00:00+00:00", rate=0.003)])
+    )
+    assert costs.fee("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC)).rate == 0.001
+    assert costs.fee("IF", date(2026, 1, 2), datetime(2026, 1, 2, 4, tzinfo=UTC)).rate == 0.003
+
+
+def test_naive_query_fails(tmp_path):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    costs = ExecutionCostInputs(revision(tmp_path, [row()]))
+    with pytest.raises(ValueError):
+        costs.fee("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2))
+
+
+def test_mutated_admitted_file_rejected(tmp_path):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    costs = ExecutionCostInputs(revision(tmp_path, [row()]))
+    (tmp_path / "execution-costs.json").write_text("[]")
+    with pytest.raises(RevisionVerificationError):
+        costs.fee("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC))
