@@ -30,6 +30,8 @@ from joseph_dal import verify_revision
 from joseph_dal.protocols import CapabilityDeclaration, ReplayPolicy, Transport, Window
 from joseph_dal.verify import admit_receipt_file
 
+from .etf import ETF_CAPABILITY, ETF_SCHEMA, EtfBundleConfig, stage_etf_bundle
+
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
 _CALENDAR = "trading_calendar"
 _DATE_COLUMN = "trade_date"
@@ -78,9 +80,16 @@ class CnequityProvider:
     transports: tuple[Transport, ...] = ("live", "file")
     replay_policy: ReplayPolicy = "idempotent_refetch"
 
-    def __init__(self, cne_bin: str = "cne", source_version: str | None = None) -> None:
+    def __init__(
+        self,
+        cne_bin: str = "cne",
+        source_version: str | None = None,
+        *,
+        etf_bundle: EtfBundleConfig | None = None,
+    ) -> None:
         self._cne_bin = cne_bin
         self._source_version = source_version
+        self._etf_bundle = etf_bundle
 
     def _version(self) -> str:
         if self._source_version is None:
@@ -93,7 +102,7 @@ class CnequityProvider:
     @property
     def capabilities(self) -> tuple[CapabilityDeclaration, ...]:
         source = f"cnequity@{self._version()}"
-        return tuple(
+        legacy = tuple(
             CapabilityDeclaration(
                 capability_id=name,
                 schema_version=_SCHEMA_VERSION,
@@ -103,6 +112,17 @@ class CnequityProvider:
                 derived_from=spec.derived_from,
             )
             for name, spec in _DATASETS.items()
+        )
+        if self._etf_bundle is None:
+            return legacy
+        return (
+            *legacy,
+            CapabilityDeclaration(
+                capability_id=ETF_CAPABILITY,
+                schema_version=ETF_SCHEMA,
+                source=f"cnequity@{self._etf_bundle.source_version}",
+                history_mode="by_date",
+            ),
         )
 
     def _check_window(self, capability: str, spec: DatasetSpec, window: Window | None) -> None:
@@ -143,9 +163,10 @@ class CnequityProvider:
         if (exact_calendar and capability != _CALENDAR) or (allow_partial and not exact_calendar):
             raise ValueError("exact calendar options require trading_calendar")
         spec = _DATASETS.get(capability)
-        if spec is None:
+        bundle = self._etf_bundle if capability == ETF_CAPABILITY else None
+        if bundle is None and spec is None:
             raise ValueError(f"unknown cnequity dataset {capability!r}")
-        self._check_window(capability, spec, window)
+        self._check_window(capability, spec or DatasetSpec("by_date"), window)
         out_dir = Path(out_dir)
         out_dir.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
@@ -153,9 +174,15 @@ class CnequityProvider:
         ) as tmp:
             staging = Path(tmp) / "revision"
             staging.mkdir()
-            record = self._export_staged(
-                capability, window, staging, spec, exact_calendar, allow_partial
-            )
+            if bundle is not None:
+                assert window is not None
+                stage_etf_bundle(bundle, window, staging)
+                record = _etf_receipt(staging, window, bundle.source_version)
+            else:
+                assert spec is not None
+                record = self._export_staged(
+                    capability, window, staging, spec, exact_calendar, allow_partial
+                )
             verify_revision(staging, record)
             try:
                 _publish_no_replace(staging, out_dir)
@@ -283,6 +310,26 @@ class CnequityProvider:
         return root / record.files[0].path
 
 
+def _etf_receipt(root: Path, window: Window, source_version: str) -> RevisionRecord:
+    files = tuple(
+        RevisionFile(path=path.name, digest=_hash_file(path), size=path.stat().st_size)
+        for path in sorted(root.iterdir())
+    )
+    source = f"cnequity@{source_version}"
+    digest = RevisionRecord.compute_content_digest(ETF_CAPABILITY, ETF_SCHEMA, source, files)
+    record = RevisionRecord(
+        capability_id=ETF_CAPABILITY,
+        schema_version=ETF_SCHEMA,
+        source=source,
+        revision_id=f"{ETF_CAPABILITY}:{digest}",
+        content_digest=digest,
+        files=files,
+        window=RevisionWindow(start=window.start, end=window.end),
+    )
+    (root / f"{ETF_CAPABILITY}.revision.json").write_text(record.to_json(), encoding="utf-8")
+    return record
+
+
 def _check_exact_calendar(
     window: Window, files: tuple[RevisionFile, ...], root: Path, allow_partial: bool
 ) -> None:
@@ -370,4 +417,4 @@ def load_receipt(path: Path) -> RevisionRecord:
     return RevisionRecord.model_validate(data)
 
 
-__all__ = ["CnequityProvider", "CoverageError", "DatasetSpec", "load_receipt"]
+__all__ = ["CnequityProvider", "CoverageError", "DatasetSpec", "EtfBundleConfig", "load_receipt"]
