@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from joseph_api import RevisionFile, RevisionRecord
 
-from joseph_dal import RevisionVerificationError, admit_revision
+from joseph_dal import admit_revision
 
 
 def revision(root: Path, rows: list[dict]):
@@ -150,10 +150,26 @@ def test_naive_query_fails(tmp_path):
         costs.fee("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2))
 
 
-def test_mutated_admitted_file_rejected(tmp_path):
+def test_serves_the_admitted_snapshot_after_file_mutation(tmp_path):
     from joseph_dal.execution_costs import ExecutionCostInputs
 
     costs = ExecutionCostInputs(revision(tmp_path, [row()]))
     (tmp_path / "execution-costs.json").write_text("[]")
-    with pytest.raises(RevisionVerificationError):
-        costs.fee("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC))
+    assert costs.fee("IF", date(2026, 1, 2), datetime(2026, 1, 2, 2, tzinfo=UTC)).rate == 0.001
+
+
+def test_fee_reads_the_revision_once(tmp_path, monkeypatch):
+    from joseph_dal.execution_costs import ExecutionCostInputs
+
+    admitted = revision(tmp_path, [row(), row(symbol="IC", rate=0.002)])
+    costs = ExecutionCostInputs(admitted)
+    reads = []
+    original = admitted.read_bytes
+    monkeypatch.setattr(
+        admitted, "read_bytes", lambda path: (reads.append(path), original(path))[1]
+    )
+    at = datetime(2026, 1, 2, 2, tzinfo=UTC)
+    for _ in range(5):
+        assert costs.fee("IF", date(2026, 1, 2), at).rate == 0.001
+        assert costs.fee("IC", date(2026, 1, 2), at).rate == 0.002
+    assert reads == []

@@ -18,7 +18,9 @@ The capability is `execution-costs` and its schema version must be `"1"`.
 No other keys are allowed. Rates and fixed-per-lot values without a close
 qualifier describe opening fees; the close and close-today fields describe their
 respective closing fees. `fee(symbol, day, at)` selects the latest record known
-at or before the aware query time and fails if none is available.
+at or before the aware query time and fails if none is available. Records are
+parsed and validated once when the inputs are constructed from the admitted
+revision; later lookups serve that verified snapshot without re-reading the file.
 
 Coverage is `Coverage(source, "1", frozenset({CoverageCell("execution-costs", day, None)}), True)`.
 The cost coverage cell has `symbol=None`. `iter_events` yields
