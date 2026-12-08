@@ -24,7 +24,6 @@ class CalendarAcquisition:
                 or not isinstance(cell.day, date)
                 or isinstance(cell.day, datetime)
                 or cell.symbol is not None
-                or cell.day < date(2023, 11, 26)
             ):
                 raise ValueError("unsupported calendar gap")
         days = sorted(cell.day for cell in gaps if cell.day is not None)

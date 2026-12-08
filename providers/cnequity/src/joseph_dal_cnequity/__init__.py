@@ -47,8 +47,7 @@ class DatasetSpec:
 
 
 # dataset -> (history mode, coverage start, derived from). `coverage_start` is the first date
-# the lake actually holds for that dataset: option_bars and option_greeks start 2023-11-01,
-# while trading_calendar itself starts 2023-11-26. Earlier dates are not calendar-verified.
+# the lake actually holds for that dataset. Calendar coverage is determined from each revision.
 _DATASETS: dict[str, DatasetSpec] = {
     "instruments": DatasetSpec("snapshot_only"),
     "index_constituents": DatasetSpec("snapshot_with_backfill"),
@@ -65,7 +64,7 @@ _DATASETS: dict[str, DatasetSpec] = {
         coverage_start=date(2023, 11, 1),
         derived_from=("option_bars", "option_contracts"),
     ),
-    _CALENDAR: DatasetSpec("by_date", coverage_start=date(2023, 11, 26)),
+    _CALENDAR: DatasetSpec("by_date"),
 }
 _SCHEMA_VERSION = "cne-contract-0.25.0"
 
@@ -213,6 +212,10 @@ class CnequityProvider:
         )
         if not files:
             raise RuntimeError(f"cne storage export wrote no files for {capability!r}")
+        if capability == _CALENDAR and not any(
+            pq.ParquetFile(out_dir / entry.path).metadata.num_rows for entry in files
+        ):
+            raise CoverageError("calendar export is empty")
         unverified = None
         if exact_calendar and window is not None:
             _check_exact_calendar(window, files, out_dir, allow_partial)

@@ -23,6 +23,11 @@ an exported row for every trading day; missing dates or a window beyond the cale
 A window entirely before the calendar start is wholly unverified. The declaration records the
 calendar's known start, not a measurement of data completeness in the prefix.
 
+The `trading_calendar` export has no fixed start date. Its receipt records the requested window;
+actual coverage comes from the dates in its verified revision files. Ordinary exports allow gaps;
+`exact_calendar=True` requires every calendar day in the window, while `allow_partial=True`
+permits gaps for acquisition. Empty exports fail.
+
 The `industry_members` capability is a sparse industry-mapping snapshot: the lake currently has
 only a single snapshot and no historical month-end coverage is promised. A window is optional and
 does not imply completeness.

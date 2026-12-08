@@ -157,3 +157,74 @@ def test_adapter_partial_response_remains_gap(cne: LakeConfigurer, tmp_path: Pat
             adapter_factory=lambda: CalendarAcquisition(provider, tmp_path / "operator"),
         )
     assert exc.value.gaps == {CoverageCell("trading_calendar", date(2024, 2, 2), None)}
+
+
+def test_calendar_export_uses_revision_coverage(cne: LakeConfigurer, tmp_path: Path) -> None:
+    from joseph_dal_cnequity.coverage import extract_coverage
+
+    from joseph_dal.verify import admit_revision
+
+    lake = default_lake()
+    lake["calendar"].update(first="2013-10-08", last="2026-09-30", holes=["2014-01-01"])
+    provider = CnequityProvider(cne_bin=cne(lake), source_version="0.25.0")
+    window = Window(start=date(2013, 10, 8), end=date(2026, 9, 30))
+    root = tmp_path / "long"
+    record = provider.export("trading_calendar", window, root)
+    cells = extract_coverage(admit_revision(root, record.to_json(), record)).cells
+    assert CoverageCell("trading_calendar", date(2013, 10, 8), None) in cells
+    assert CoverageCell("trading_calendar", date(2026, 9, 30), None) in cells
+    assert CoverageCell("trading_calendar", date(2014, 1, 1), None) not in cells
+    with pytest.raises(CoverageError):
+        provider.export("trading_calendar", window, tmp_path / "strict", exact_calendar=True)
+    with pytest.raises((CoverageError, RuntimeError), match="no files|empty"):
+        provider.export(
+            "trading_calendar",
+            Window(start=date(2010, 1, 1), end=date(2010, 1, 2)),
+            tmp_path / "empty",
+        )
+
+
+def test_adapter_accepts_older_calendar_gap(cne: LakeConfigurer, tmp_path: Path) -> None:
+    from joseph_dal_cnequity.acquisition import CalendarAcquisition
+    from joseph_dal_cnequity.coverage import extract_coverage
+
+    from joseph_dal.verify import admit_revision
+
+    lake = default_lake()
+    lake["calendar"]["first"] = "2013-10-08"
+    provider = CnequityProvider(cne_bin=cne(lake), source_version="0.25.0")
+    cell = CoverageCell("trading_calendar", date(2013, 10, 8), None)
+    (pin,) = CalendarAcquisition(provider, tmp_path / "operator")(frozenset({cell}))
+    assert extract_coverage(admit_revision(pin.root, pin.receipt, pin.pin)).cells == {cell}
+
+
+def test_calendar_empty_parquet_is_refused(
+    cne: LakeConfigurer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    provider = CnequityProvider(cne_bin=cne(default_lake()), source_version="0.25.0")
+    original = provider._export_raw
+
+    def empty(out: Path, window: Window | None, datasets: list[str]):
+        report = original(out, window, datasets)
+        path = next((out / "trading_calendar").rglob("*.parquet"))
+        pq.write_table(
+            pa.table(
+                {
+                    "trade_date": pa.array([], type=pa.date32()),
+                    "is_trading": pa.array([], type=pa.bool_()),
+                }
+            ),
+            path,
+        )
+        return report
+
+    monkeypatch.setattr(provider, "_export_raw", empty)
+    with pytest.raises(CoverageError, match="empty"):
+        provider.export(
+            "trading_calendar",
+            Window(start=date(2024, 2, 1), end=date(2024, 2, 1)),
+            tmp_path / "empty",
+        )
