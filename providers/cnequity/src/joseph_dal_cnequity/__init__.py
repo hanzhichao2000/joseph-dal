@@ -47,8 +47,7 @@ class DatasetSpec:
 
 
 # dataset -> (history mode, coverage start, derived from). `coverage_start` is the first date
-# the lake actually holds for that dataset: option_bars and option_greeks start 2023-11-01,
-# while trading_calendar itself starts 2023-11-26. Earlier dates are not calendar-verified.
+# the lake actually holds for that dataset. Calendar coverage is determined from each revision.
 _DATASETS: dict[str, DatasetSpec] = {
     "instruments": DatasetSpec("snapshot_only"),
     "index_constituents": DatasetSpec("snapshot_with_backfill"),
@@ -65,7 +64,7 @@ _DATASETS: dict[str, DatasetSpec] = {
         coverage_start=date(2023, 11, 1),
         derived_from=("option_bars", "option_contracts"),
     ),
-    _CALENDAR: DatasetSpec("by_date", coverage_start=date(2023, 11, 26)),
+    _CALENDAR: DatasetSpec("by_date"),
 }
 _SCHEMA_VERSION = "cne-contract-0.25.0"
 
@@ -214,8 +213,8 @@ class CnequityProvider:
         if not files:
             raise RuntimeError(f"cne storage export wrote no files for {capability!r}")
         unverified = None
-        if exact_calendar and window is not None:
-            _check_exact_calendar(window, files, out_dir, allow_partial)
+        if capability == _CALENDAR and window is not None:
+            _check_exact_calendar(window, files, out_dir, allow_partial or not exact_calendar)
         elif window is not None and spec.coverage_start is not None:
             unverified = self._check_coverage(capability, window, files, out_dir)
         if unverified is not None:
@@ -346,7 +345,9 @@ def _check_exact_calendar(
             if day in days and days[day] != flag:
                 raise CoverageError("conflicting calendar rows")
             days[day] = flag
-    if not days or (not allow_partial and set(days) != _dates_between(window.start, window.end)):
+    if not days:
+        raise CoverageError("calendar export is empty")
+    if not allow_partial and set(days) != _dates_between(window.start, window.end):
         raise CoverageError("calendar export does not cover requested window")
 
 

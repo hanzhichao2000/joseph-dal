@@ -22,7 +22,7 @@ DATASET_EXPECTATIONS = (
     ("option_contracts", "snapshot_only", None, None),
     ("option_bars", "by_date", date(2023, 11, 1), None),
     ("option_greeks", "by_date", date(2023, 11, 1), ("option_bars", "option_contracts")),
-    ("trading_calendar", "by_date", date(2023, 11, 26), None),
+    ("trading_calendar", "by_date", None, None),
 )
 
 
