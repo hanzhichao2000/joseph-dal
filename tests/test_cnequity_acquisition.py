@@ -74,8 +74,9 @@ def test_adapter_rejects_invalid_cells_before_cli(
 
 
 @pytest.mark.parametrize("case", ["outside", "conflict", "invalid"])
-def test_exact_calendar_rejects_bad_staged_rows(
-    cne: LakeConfigurer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+@pytest.mark.parametrize("exact", [False, True])
+def test_calendar_rejects_bad_staged_rows(
+    cne: LakeConfigurer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, exact: bool
 ) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -102,8 +103,8 @@ def test_exact_calendar_rejects_bad_staged_rows(
             "trading_calendar",
             Window(start=date(2024, 2, 1), end=date(2024, 2, 2)),
             out,
-            exact_calendar=True,
-            allow_partial=True,
+            exact_calendar=exact,
+            allow_partial=exact,
         )
     assert not out.exists()
 

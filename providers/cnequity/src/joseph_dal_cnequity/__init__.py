@@ -212,13 +212,9 @@ class CnequityProvider:
         )
         if not files:
             raise RuntimeError(f"cne storage export wrote no files for {capability!r}")
-        if capability == _CALENDAR and not any(
-            pq.ParquetFile(out_dir / entry.path).metadata.num_rows for entry in files
-        ):
-            raise CoverageError("calendar export is empty")
         unverified = None
-        if exact_calendar and window is not None:
-            _check_exact_calendar(window, files, out_dir, allow_partial)
+        if capability == _CALENDAR and window is not None:
+            _check_exact_calendar(window, files, out_dir, allow_partial or not exact_calendar)
         elif window is not None and spec.coverage_start is not None:
             unverified = self._check_coverage(capability, window, files, out_dir)
         if unverified is not None:
@@ -349,7 +345,9 @@ def _check_exact_calendar(
             if day in days and days[day] != flag:
                 raise CoverageError("conflicting calendar rows")
             days[day] = flag
-    if not days or (not allow_partial and set(days) != _dates_between(window.start, window.end)):
+    if not days:
+        raise CoverageError("calendar export is empty")
+    if not allow_partial and set(days) != _dates_between(window.start, window.end):
         raise CoverageError("calendar export does not cover requested window")
 
 
