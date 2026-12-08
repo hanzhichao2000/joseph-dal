@@ -284,3 +284,65 @@ Boundaries:
 
 Run `uv sync --locked --all-packages --extra dev`, then `.venv/bin/pre-commit install && .venv/bin/pre-commit install --hook-type pre-push`.
 `keywords/public-boundary.txt` holds publishable markers only; private-term scanning runs in the private hub on the PR head.
+
+### CNEquity ETF input bundle
+
+Configure `CnequityProvider` with `EtfBundleConfig` to enable `etf_daily_inputs`.
+The setup requires CNEquity 0.25.0, a path to its Python interpreter and an
+explicit CNEquity configuration file and expected source lake root. The selected
+runtime verifies the resolved lake root before reading and handles native exports
+and total-return reads with the same configuration. The CNEquity Python package
+runs in its own environment; it is not a DAL dependency.
+
+```python
+from pathlib import Path
+
+from joseph_dal_cnequity import CnequityProvider, EtfBundleConfig
+
+# Use trusted revision IDs and the SHA-256 of the reviewed dividend inventory.
+provider = CnequityProvider(
+    cne_bin="cne",
+    etf_bundle=EtfBundleConfig(
+        python_bin=str(Path("source-env/bin/python").absolute()),
+        config_path=Path("source.toml").absolute(),
+        lake_root=Path("source-lake").absolute(),
+        source_version="0.25.0",
+        symbols=ordered_etf_symbols,
+        revision_map={
+            "daily_bars": daily_revision,
+            "trading_calendar": calendar_revision,
+            "instruments": instruments_revision,
+            "corporate_actions": actions_revision,
+            "adj_factors": factors_revision,
+        },
+        inventory_path=Path("reviewed-dividends.json"),
+        inventory_digest=reviewed_inventory_sha256,
+    ),
+)
+record = provider.export("etf_daily_inputs", window, Path("etf-revision"))
+```
+
+Inventory schema version `1` has `corporate_actions_revision` and `coverage`,
+`events`, and `boundary_events` lists. Each coverage row records `symbol`,
+ISO `start` and `end`, and the nonempty list of `checked_sources`. Each event
+has `symbol`, `publication_date`, `record_date`, `ex_date`, `payment_date`,
+`cash_yuan_per_unit` as a positive decimal string, `notice_url`, and
+`notice_sha256`. Boundary rows in this scope record entitlement in the
+requested window with an ex-date and payment after it. They stay in the
+inventory and do not enter in-window cash or returns. A pre-window ex-date
+with an in-window payment, or a non-cash corporate action in the request,
+requires separate qualification.
+
+The bundle includes native bars, ETF identities, the exact calendar,
+CNEquity total-return observations and the upstream read receipt. Native
+`close` remains the execution price; `adj_close` implements the source's
+cash-reinvested return convention. `dividends.json` carries in-window cash
+events in CNY per fund unit and `dividend-inventory.json` carries the exact
+reviewed inventory. An empty cash file is admissible when the verified
+inventory establishes zero for the same scope. A drifted native revision,
+missing dependency pin, missing observation, or event disagreement refuses
+the bundle before publication.
+
+Replay with the trusted `RevisionRecord` and `admit_receipt_file`; it verifies
+the bundle locally without a source interpreter or lake. Receipt validation
+and factor coverage do not certify historical availability at a signal cutoff.
