@@ -17,7 +17,7 @@ UV_PROJECT_ENVIRONMENT="$check_dir/dev" uv sync --locked --all-packages --extra 
 "$check_dir/dev/bin/ruff" check src tests providers
 "$check_dir/dev/bin/ruff" format --check src tests providers
 "$check_dir/dev/bin/mypy"
-"$check_dir/dev/bin/pytest" -q tests providers/tiingo/tests
+"$check_dir/dev/bin/pytest" -q tests providers/tiingo/tests providers/universe-futures/tests
 ```
 
 The public keyword check uses the installed `joseph-dev` and the publishable wordlist. The public list only catches listed literals, not arbitrary bare vendor names or every
@@ -31,14 +31,15 @@ Build the host and provider wheels, then install and check them in a separate, f
 environment outside the source tree.
 
 ```sh
-for pkg in . ./providers/cnequity ./providers/tiingo; do
+for pkg in . ./providers/cnequity ./providers/tiingo ./providers/universe-futures; do
   uv build --wheel --out-dir "$check_dir/wheels" "$pkg"
 done
 python3 -m venv "$check_dir/clean"
+cp tests/installed_universe_scenario.py "$check_dir/scenario.py"
 (
   set -e
   cd "$check_dir"
-  ./clean/bin/python -m pip install wheels/joseph_dal-*.whl wheels/joseph_dal_cnequity-*.whl wheels/joseph_dal_tiingo-*.whl
+  ./clean/bin/python -m pip install wheels/joseph_dal-*.whl wheels/joseph_dal_cnequity-*.whl wheels/joseph_dal_tiingo-*.whl wheels/joseph_dal_universe_futures-*.whl
   ./clean/bin/python - <<'PYTHON'
 from importlib.metadata import entry_points
 
@@ -48,6 +49,7 @@ plugins = entry_points(group=PROVIDER_ENTRY_POINT_GROUP)
 assert all(any(plugin.name == name and callable(plugin.load()) for plugin in plugins)
            for name in ("cnequity", "tiingo"))
 PYTHON
+  ./clean/bin/python scenario.py
 )
 ```
 
@@ -62,7 +64,7 @@ phase, in an ordinary pull request that records the SHA and the upstream pull re
 phase no version bump, tag or Release is produced. The dependency policy is the
 `jeco-dependency-versioning` skill in `joseph-dev`.
 
-The repository is a `uv` workspace: `uv.lock` covers the host and both providers together.
+The repository is a `uv` workspace: `uv.lock` covers the host and all three providers together.
 Declare third-party dependencies with `>=` lower bounds; exact versions live in `uv.lock`.
 Regenerate the lock in the same change as a dependency edit; CI fails when the lock is stale.
 

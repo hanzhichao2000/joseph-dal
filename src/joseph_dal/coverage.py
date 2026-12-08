@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 
 @dataclass(frozen=True)
@@ -15,11 +15,21 @@ class CoverageCell:
 
 
 @dataclass(frozen=True)
+class CatalogCompleteness:
+    cell: CoverageCell
+    revision_id: str
+    content_digest: str
+    known_at: datetime
+
+
+@dataclass(frozen=True)
 class Coverage:
     source: str
     schema_version: str
     cells: frozenset[CoverageCell]
     supported: bool
+    complete: bool = False
+    catalog_completeness: tuple[CatalogCompleteness, ...] = ()
 
 
 def coverage_gaps(

@@ -409,3 +409,19 @@ def test_instance_scoped_decoder_is_not_an_offline_method(plugins, tmp_path, mon
             {CELL}, ["preferred"], providers, work_dir=tmp_path / "run", revisions=(root,)
         )
     assert calls == []
+
+
+def test_universe_demand_runs_real_select_preflight(plugins, tmp_path):
+    from joseph_dal.universe_filter import DataDemand, preflight_demands
+
+    modules, _ = plugins
+    root = _publish(tmp_path / "pins", "preferred", {CELL, OTHER})
+    providers = discover_batch_providers(modules)
+    results = preflight_demands(
+        DataDemand(frozenset({CELL, OTHER})),
+        {"daily": (["preferred"], {"revisions": (root,)})},
+        providers,
+        work_dir=tmp_path / "work",
+    )
+    assert results["daily"][0] == "preferred"
+    assert results["daily"][1].revisions

@@ -9,11 +9,11 @@ from hashlib import sha256
 from inspect import getattr_static
 from pathlib import Path
 from re import fullmatch
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Any, cast
 
 from joseph_api import AuthDeclaration
-from joseph_api.env import Registry
+from joseph_api.env import Declaration, Registry
 
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
@@ -58,6 +58,7 @@ class BatchProviderRegistration:
     explicit: Mapping[str, str] | None = field(repr=False)
     controlled: bool
     trusted_local: bool
+    offline_config: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def activate(self, read_policy: ReadPolicy) -> object:
         if read_policy == "strict_local" and (
@@ -89,6 +90,7 @@ def discover_batch_providers(
     registry: Registry | None = None,
     explicit: Mapping[str, str] | None = None,
     controlled: bool = False,
+    offline_config: Mapping[str, str] | None = None,
 ) -> dict[str, BatchProviderRegistration]:
     """Read selected modules' DAL_PROVIDERS mappings without activating providers."""
     exports: dict[str, type[Any]] = {}
@@ -108,7 +110,27 @@ def discover_batch_providers(
 
     providers: dict[str, BatchProviderRegistration] = {}
     declarations: dict[str, AuthDeclaration] = {}
+    offline_declarations: dict[str, Declaration] = {}
     for name, provider in exports.items():
+        settings = getattr(provider, "offline_declarations", ())
+        if (
+            not isinstance(settings, tuple)
+            or not all(isinstance(item, Declaration) for item in settings)
+            or (getattr(provider, "offline_session", None) is not None and not settings)
+        ):
+            raise ProviderDiscoveryError(f"provider {name!r} has invalid offline declarations")
+        for setting in settings:
+            if (
+                not isinstance(setting.name, str)
+                or fullmatch(r"[A-Z][A-Z0-9_]*", setting.name) is None
+            ):
+                raise ProviderDiscoveryError(f"provider {name!r} has invalid offline field name")
+            previous_setting = offline_declarations.get(setting.name)
+            if previous_setting is not None and previous_setting != setting:
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} has conflicting offline declaration {setting.name}"
+                )
+            offline_declarations[setting.name] = setting
         capabilities = getattr(provider, "capabilities", None)
         transports = getattr(provider, "transports", None)
         if (
@@ -141,6 +163,7 @@ def discover_batch_providers(
             explicit,
             controlled,
             trusted_local_providers is not None and trusted_local_providers.get(name) is provider,
+            MappingProxyType(dict(offline_config or {})),
         )
     return providers
 
@@ -154,6 +177,49 @@ class _BatchSource:
     target_dir: Path
     on_gap: OnGap = "dispatch"
     exclusive_scopes: bool = True
+    offline: Any = field(init=False, repr=False)
+    configured: bool = field(init=False, default=False)
+
+    def __post_init__(self) -> None:
+        factory = getattr(self.registration.provider, "offline_session", None)
+        if factory is None:
+            self.offline = self.registration.provider
+            return
+        if not callable(factory) or self.registration.transports != ("file",):
+            raise ProviderDiscoveryError(
+                f"provider {self.registration.provider_id!r} has invalid offline session declaration"
+            )
+        settings = getattr(self.registration.provider, "offline_declarations", ())
+        for setting in settings:
+            value = self.registration.offline_config.get(setting.name)
+            if setting.required and (not isinstance(value, str) or not value.strip()):
+                raise DalHostError(
+                    f"provider {self.registration.provider_id!r} missing offline configuration field {setting.name}"
+                )
+        try:
+            values = MappingProxyType(
+                {
+                    item.name: self.registration.offline_config[item.name]
+                    for item in settings
+                    if item.name in self.registration.offline_config
+                }
+            )
+            self.offline = factory(values)
+        except Exception as exc:  # noqa: BLE001
+            error_field = getattr(exc, "field", None)
+            if isinstance(error_field, str) and error_field in {item.name for item in settings}:
+                raise DalHostError(
+                    f"provider {self.registration.provider_id!r} invalid offline field {error_field}"
+                ) from None
+            raise DalHostError(
+                f"provider {self.registration.provider_id!r} failed offline configuration ({type(exc).__name__})"
+            ) from None
+        params = getattr(type(self.offline), "__dataclass_params__", None)
+        if params is None or not params.frozen:
+            raise ProviderDiscoveryError(
+                f"provider {self.registration.provider_id!r} requires an immutable offline session"
+            )
+        self.configured = True
 
     @property
     def source(self) -> str:
@@ -171,23 +237,31 @@ class _BatchSource:
         methods = ["compatible", "coverage", "iter_events"]
         provider = self.registration.provider
         missing = object()
-        if getattr_static(provider, "iter_events_scoped", missing) is not missing:
+        scoped = self.offline if self.configured else provider
+        if getattr_static(scoped, "iter_events_scoped", missing) is not missing:
             methods.append("iter_events_scoped")
         if cached:
             methods.append("closed_week_before")
         for method in methods:
             descriptor = getattr_static(provider, method, None)
-            if not isinstance(descriptor, (staticmethod, classmethod)):
+            if self.configured:
+                valid = callable(getattr(self.offline, method, None))
+            else:
+                valid = isinstance(descriptor, (staticmethod, classmethod))
+            if not valid:
                 raise ProviderDiscoveryError(
                     f"provider {self.registration.provider_id!r} requires an offline {method} method"
                 )
 
     def closed_week_before(self) -> date:
-        return cast(date, self.registration.provider.closed_week_before())
+        try:
+            return cast(date, self.offline.closed_week_before())
+        except Exception as exc:  # noqa: BLE001
+            raise self._failed("closed-week check", exc) from None
 
     def compatible(self, revision: AdmittedRevision) -> bool:
         try:
-            compatible = self.registration.provider.compatible(revision)
+            compatible = self.offline.compatible(revision)
         except Exception as exc:  # noqa: BLE001
             raise self._failed("compatibility check", exc) from None
         if type(compatible) is not bool:
@@ -198,7 +272,7 @@ class _BatchSource:
 
     def coverage(self, revision: AdmittedRevision) -> Coverage:
         try:
-            value = self.registration.provider.coverage(revision)
+            value = self.offline.coverage(revision)
         except Exception as exc:  # noqa: BLE001
             raise self._failed("coverage check", exc) from None
         if not isinstance(value, Coverage) or (
@@ -214,7 +288,7 @@ class _BatchSource:
         self, revision: AdmittedRevision, capability: str
     ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
         try:
-            yield from self.registration.provider.iter_events(revision, capability)
+            yield from self.offline.iter_events(revision, capability)
         except Exception as exc:  # noqa: BLE001
             raise self._failed("revision decoding", exc) from None
 
@@ -224,13 +298,14 @@ class _BatchSource:
         return (
             self.registration.trusted_local
             and vars(provider).get("partition_digest_equivalence") is True
-            and callable(getattr(provider, "iter_events_scoped", None))
+            and callable(getattr(self.offline, "iter_events_scoped", None))
         )
 
     @property
     def iter_events_scoped(self) -> Callable[..., Iterator[tuple[CoverageCell, datetime, Any]]]:
         missing = object()
-        if getattr_static(self.registration.provider, "iter_events_scoped", missing) is missing:
+        target = self.offline if self.configured else self.registration.provider
+        if getattr_static(target, "iter_events_scoped", missing) is missing:
             raise AttributeError("provider has no scoped decoder")
         return self._iter_events_scoped
 
@@ -238,14 +313,18 @@ class _BatchSource:
         self, revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
     ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
         try:
-            yield from _decode_scoped(self.registration.provider, revision, capability, cells)
+            yield from _decode_scoped(self.offline, revision, capability, cells)
         except Exception as exc:  # noqa: BLE001
             raise self._failed("revision decoding", exc) from None
 
     def acquire(self, demand: frozenset[CoverageCell]) -> Iterator[Path]:
+        if self.read_policy == "strict_local" and (
+            not self.registration.trusted_local or self.registration.transports != ("file",)
+        ):
+            raise LiveTransportRefused(self.registration.provider_id)
         self.target_dir.mkdir(parents=True, exist_ok=True)
         _check_cache_namespace(self.target_dir)
-        provider = self.registration.activate(self.read_policy)
+        provider = self.offline if self.configured else self.registration.activate(self.read_policy)
         acquire = getattr(provider, "acquire", None)
         if not callable(acquire):
             raise ProviderDiscoveryError(
