@@ -324,7 +324,12 @@ def _preflight(
     from types import SimpleNamespace
 
     from joseph_dal.streaming import ScopedRevision
-    from joseph_dal.verify import _admit_receipt_file, admit_receipt_file, count_hash_bytes
+    from joseph_dal.verify import (
+        _admit_receipt_file,
+        admit_receipt_file,
+        count_admissions,
+        count_hash_bytes,
+    )
 
     requested = frozenset(demand)
     supplied = source if isinstance(source, SourceSpec) else SourceSpec(source)
@@ -371,14 +376,19 @@ def _preflight(
                 counters[key] += count[0]
 
     def admit(*args: Any, candidate: bool = False) -> AdmittedRevision:
-        counters["admissions"] += 1
         memo = getattr(provider, "_admission_memo", None) if candidate else None
-        if memo is not None:
-            return cast(
-                AdmittedRevision,
-                measured("hash_bytes_admission", _admit_receipt_file, *args, None, memo),
-            )
-        return cast(AdmittedRevision, measured("hash_bytes_admission", admit_receipt_file, *args))
+        with count_admissions() as count:
+            try:
+                if memo is not None:
+                    return cast(
+                        AdmittedRevision,
+                        measured("hash_bytes_admission", _admit_receipt_file, *args, None, memo),
+                    )
+                return cast(
+                    AdmittedRevision, measured("hash_bytes_admission", admit_receipt_file, *args)
+                )
+            finally:
+                counters["admissions"] += count[0]
 
     manifest: dict[str, Any] = {
         "status": "failure",

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 # Counters are scoped to a call context, so concurrent preflights do not mix.
 _HASH_COUNTER: ContextVar[list[int] | None] = ContextVar("hash_counter", default=None)
+_ADMISSION_COUNTER: ContextVar[list[int] | None] = ContextVar("admission_counter", default=None)
 
 
 class _AdmissionMemo:
@@ -43,6 +44,17 @@ def count_hash_bytes() -> Iterator[list[int]]:
         yield count
     finally:
         _HASH_COUNTER.reset(token)
+
+
+@contextmanager
+def count_admissions() -> Iterator[list[int]]:
+    """Count full receipt verification attempts in this call context."""
+    count = [0]
+    token = _ADMISSION_COUNTER.set(count)
+    try:
+        yield count
+    finally:
+        _ADMISSION_COUNTER.reset(token)
 
 
 def _safe_path(path: str) -> bool:
@@ -217,6 +229,9 @@ def admit_revision(root: Path, receipt: str, pin: RevisionRecord) -> AdmittedRev
 def _admit_revision(
     root: Path, root_fd: int, receipt: str, pin: RevisionRecord
 ) -> AdmittedRevision:
+    counter = _ADMISSION_COUNTER.get()
+    if counter is not None:
+        counter[0] += 1
     try:
         raw = json.loads(receipt, object_pairs_hook=_object)
         for entry in raw["files"]:

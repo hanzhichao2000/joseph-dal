@@ -117,7 +117,7 @@ def test_counters_are_per_preflight_and_concurrent(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: run(), range(2)))
     for counters in results:
-        assert counters["admissions"] == 1 and counters["hash_bytes_admission"] == 0
+        assert counters["admissions"] == 0 and counters["hash_bytes_admission"] == 0
         assert counters["hash_bytes_compatible"] > 0 and counters["hash_bytes_coverage"] > 0
 
 
@@ -167,3 +167,42 @@ def test_concurrent_independent_memos_do_not_share_evidence(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         values = list(pool.map(run, (_AdmissionMemo(), _AdmissionMemo())))
     assert values[0] == values[1] > 0
+
+
+def test_counter_counts_reverification_on_invalidation(tmp_path):
+    provider = FixtureProvider(tmp_path)
+    provider._admission_memo = _AdmissionMemo()
+    provider.work_dir = None
+    root = provider.publish("a", [{"day": "2024-01-02", "symbol": "A", "close": 1}])
+
+    def run():
+        return cached_preflight([cell("2024-01-02")], provider, tmp_path).manifest["host_counters"]
+
+    cold = run()
+    warm = run()
+    path = root / "data.json"
+    contents = path.read_bytes()
+    path.unlink()
+    path.write_bytes(contents)
+    invalidated = run()
+    assert cold["admissions"] == 1 and cold["hash_bytes_admission"] == len(contents)
+    assert warm["admissions"] == 0 and warm["hash_bytes_admission"] == 0
+    assert invalidated["admissions"] == 1 and invalidated["hash_bytes_admission"] == len(contents)
+
+
+def test_concurrent_cold_preflights_attribute_single_verification(tmp_path):
+    provider = FixtureProvider(tmp_path)
+    provider._admission_memo = _AdmissionMemo()
+    provider.work_dir = None
+    root = provider.publish("a", [{"day": "2024-01-02", "symbol": "A", "close": 1}])
+
+    def run():
+        return cached_preflight([cell("2024-01-02")], provider, tmp_path).manifest["host_counters"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: run(), range(2)))
+    assert sorted(item["admissions"] for item in results) == [0, 1]
+    assert sorted(item["hash_bytes_admission"] for item in results) == [
+        0,
+        (root / "data.json").stat().st_size,
+    ]
