@@ -365,6 +365,8 @@ def _preflight(
             "hash_bytes_admission": 0,
             "hash_bytes_compatible": 0,
             "hash_bytes_coverage": 0,
+            "index_candidates": 0,
+            "index_entries_read": 0,
         }
     )
 
@@ -490,9 +492,11 @@ def _preflight(
                 raise ValueError("cache requires dated demand")
             candidates: list[tuple[Path, AdmittedRevision, frozenset[CoverageCell]]] = []
             if spec.cache_dir.exists():
-                for root in sorted(spec.cache_dir.iterdir()):
-                    if root.is_symlink() or not root.is_dir() or root.name.startswith("."):
-                        continue
+                loaded: dict[Path, tuple[AdmittedRevision, frozenset[CoverageCell]]] = {}
+                retired = False
+
+                def load_candidate(root: Path) -> frozenset[CoverageCell] | None:
+                    nonlocal retired
                     try:
                         candidate = admit(root, spec.receipt_name, candidate=True)
                         if (
@@ -500,12 +504,12 @@ def _preflight(
                             candidate.record.schema_version,
                             candidate.record.capability_id,
                         ) != (spec.source, spec.schema_version, spec.capability_id):
-                            continue
+                            return None
                         if (
                             measured("hash_bytes_compatible", spec.provider.compatible, candidate)
                             is not True
                         ):
-                            continue
+                            return None
                         candidate_coverage = measured(
                             "hash_bytes_coverage", spec.provider.coverage, candidate
                         )
@@ -513,14 +517,14 @@ def _preflight(
                             spec.source,
                             spec.schema_version,
                         ) or not candidate_coverage.supported:
-                            continue
-                        eligible = frozenset(
+                            return None
+                        cells = frozenset(
                             c
-                            for c in candidate_coverage.cells & requested
-                            if c.day is not None
-                            and c.day < boundary
-                            and c.capability_id == spec.capability_id
+                            for c in candidate_coverage.cells
+                            if c.capability_id == spec.capability_id
                         )
+                        loaded[root] = (candidate, cells)
+                        return cells
                     except (
                         OSError,
                         ValueError,
@@ -529,13 +533,44 @@ def _preflight(
                         AttributeError,
                         RevisionVerificationError,
                     ):
+                        retire = getattr(spec.provider, "_retire_corrupt_revision", None)
+                        if retire is not None:
+                            retired = retire(root) or retired
+                        return None
+
+                index = None
+                index_factory = getattr(spec.provider, "_cache_index", None)
+                if index_factory is None:
+                    roots = sorted(spec.cache_dir.iterdir())
+                else:
+                    index = index_factory(spec.cache_dir)
+                    roots = index.lookup(requested, load_candidate)
+                    counters["index_entries_read"] = index.entries_read
+                    if retired:
+                        retired = False
+                        loaded.clear()
+                        roots = index.lookup(requested, load_candidate)
+                        counters["index_entries_read"] += index.entries_read
+                        if retired:
+                            raise ValueError("cache changed repeatedly during retirement")
+                counters["index_candidates"] = len(roots)
+                for root in roots:
+                    if root.is_symlink() or not root.is_dir() or root.name.startswith("."):
                         continue
+                    if root not in loaded and load_candidate(root) is None:
+                        continue
+                    candidate, cells = loaded[root]
+                    eligible = frozenset(
+                        c for c in cells & requested if c.day is not None and c.day < boundary
+                    )
                     if eligible:
                         for _, previous, previous_cells in candidates:
                             overlap = eligible & previous_cells
                             if overlap:
                                 _check_cache_overlap(spec.provider, previous, candidate, overlap)
                         candidates.append((root, candidate, eligible))
+                if index is not None and index.fd >= 0 and not index.unchanged():
+                    raise ValueError("cache changed during selection; retry preflight")
                 for root, candidate, eligible in candidates:
                     selected = eligible & remaining
                     if selected:
@@ -636,6 +671,9 @@ def _preflight(
                     spec.schema_version,
                 ) or any(cell.capability_id != spec.capability_id for cell in value.cells):
                     raise ValueError("coverage identity mismatch")
+                register = getattr(spec.provider, "_register_cache_revision", None)
+                if spec.cache_dir is not None and register is not None and value.supported:
+                    register(root, record)
                 cells = value.cells & asked if value.supported else frozenset()
                 if spec.exclusive_scopes:
                     if value.supported and value.cells & (requested - asked):

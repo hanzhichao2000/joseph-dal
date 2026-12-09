@@ -16,8 +16,10 @@ from joseph_dal import (
     LiveTransportRefused,
     ProviderDiscoveryError,
     UnsupportedDemand,
+    cache_publication_hook,
     discover_batch_providers,
     host,
+    resolve_cache_root,
     select_preflight,
 )
 from joseph_dal.coverage import Coverage
@@ -41,6 +43,29 @@ def _publish(directory, source, cells):
     pin = revision(directory / f"{source}-{'-'.join(days)}", days, source=source)
     (pin.root / "receipt.json").write_text(pin.receipt)
     return pin.root
+
+
+def test_cache_root_default_and_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    assert resolve_cache_root() == tmp_path / "home" / ".cache" / "joseph-dal"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert resolve_cache_root() == tmp_path / "xdg" / "joseph-dal"
+    assert resolve_cache_root(tmp_path / "custom") == tmp_path / "custom"
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative")
+    assert resolve_cache_root() == tmp_path / "home" / ".cache" / "joseph-dal"
+
+
+def test_automatic_batch_uses_default_cache(tmp_path, monkeypatch, plugins):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    modules, calls = plugins
+    cache = resolve_cache_root()
+    _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    providers = discover_batch_providers(modules)
+    calls.clear()
+    _, result = select_preflight({CELL}, ["preferred"], providers, work_dir=tmp_path / "run")
+    assert result.manifest["status"] == "success"
+    assert not calls
 
 
 @pytest.fixture
@@ -444,6 +469,163 @@ def test_discovery_owns_candidate_memo_for_run(plugins, tmp_path):
     assert first["hash_bytes_admission"] > 0
     assert second["hash_bytes_admission"] == 0
     assert independent["hash_bytes_admission"] == first["hash_bytes_admission"]
+
+
+def test_batch_index_avoids_rescan_and_detects_external_publication(plugins, tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    modules, calls = plugins
+    cache = tmp_path / "cache"
+    namespace = _namespace(cache, "preferred")
+    _publish(namespace, "preferred", {CELL})
+    registrations = discover_batch_providers(modules)
+
+    def run(demand):
+        return select_preflight(
+            demand, ["preferred"], registrations, work_dir=tmp_path / "run", cache_dir=cache
+        )[1]
+
+    run({CELL})
+    original = Path.iterdir
+    scans = []
+
+    def counted(path):
+        if path == namespace:
+            scans.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", counted)
+    run({CELL})
+    assert not scans
+    staged = _publish(tmp_path / "external", "preferred", {OTHER})
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os,sys; os.rename(sys.argv[1],sys.argv[2])",
+            str(staged),
+            str(namespace / staged.name),
+        ],
+        check=True,
+    )
+    calls.clear()
+    result = run({OTHER})
+    assert result.manifest["status"] == "success"
+    assert calls == []
+    assert scans == [namespace]
+
+
+def test_batch_index_detects_in_place_receipt_change(plugins, tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    modules, _ = plugins
+    cache = tmp_path / "cache"
+    root = _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    registrations = discover_batch_providers(modules)
+    select_preflight({CELL}, ["preferred"], registrations, work_dir=tmp_path / "a", cache_dir=cache)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; Path(__import__('sys').argv[1]).write_text('invalid')",
+            str(root / "receipt.json"),
+        ],
+        check=True,
+    )
+
+    def reject(self, demand, *, target_dir):
+        raise GapError(demand)
+
+    monkeypatch.setattr(modules[0].DAL_PROVIDERS["preferred"], "acquire", reject)
+    with pytest.raises(GapError):
+        select_preflight(
+            {CELL}, ["preferred"], registrations, work_dir=tmp_path / "b", cache_dir=cache
+        )
+
+
+def test_publication_hook_registers_without_rescan(plugins, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    modules, calls = plugins
+    cache = tmp_path / "cache"
+    namespace = _namespace(cache, "preferred")
+    _publish(namespace, "preferred", {CELL})
+    registrations = discover_batch_providers(modules)
+    select_preflight({CELL}, ["preferred"], registrations, work_dir=tmp_path / "a", cache_dir=cache)
+    root = _publish(namespace, "preferred", {OTHER})
+    from joseph_dal.verify import admit_receipt_file
+
+    record = admit_receipt_file(root, "receipt.json").record
+    cache_publication_hook(registrations["preferred"], "daily", cache)(root, record)
+    original = Path.iterdir
+
+    def no_scan(path):
+        assert path != namespace
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", no_scan)
+    calls.clear()
+    select_preflight(
+        {OTHER}, ["preferred"], registrations, work_dir=tmp_path / "b", cache_dir=cache
+    )
+    assert not calls
+
+
+def test_publication_hook_preserves_unrelated_notifications(plugins, tmp_path):
+    modules, calls = plugins
+    cache = tmp_path / "cache"
+    namespace = _namespace(cache, "preferred")
+    _publish(namespace, "preferred", {CELL})
+    registrations = discover_batch_providers(modules)
+    select_preflight({CELL}, ["preferred"], registrations, work_dir=tmp_path / "a", cache_dir=cache)
+    _publish(namespace, "preferred", {OTHER})
+    extra = CoverageCell("daily", date(2024, 1, 4), "A")
+    root = _publish(namespace, "preferred", {extra})
+    from joseph_dal.verify import admit_receipt_file
+
+    record = admit_receipt_file(root, "receipt.json").record
+    cache_publication_hook(registrations["preferred"], "daily", cache)(root, record)
+    calls.clear()
+    _, result = select_preflight(
+        {OTHER}, ["preferred"], registrations, work_dir=tmp_path / "b", cache_dir=cache
+    )
+    assert not calls
+    assert result.manifest["host_counters"]["index_entries_read"] == 3
+
+
+def test_publication_hook_does_not_ignore_unknown_hidden_file(plugins, tmp_path):
+    modules, _ = plugins
+    cache = tmp_path / "cache"
+    namespace = _namespace(cache, "preferred")
+    _publish(namespace, "preferred", {CELL})
+    registrations = discover_batch_providers(modules)
+    select_preflight({CELL}, ["preferred"], registrations, work_dir=tmp_path / "a", cache_dir=cache)
+    (namespace / ".other").write_text("unrelated")
+    root = _publish(namespace, "preferred", {OTHER})
+    from joseph_dal.verify import admit_receipt_file
+
+    record = admit_receipt_file(root, "receipt.json").record
+    cache_publication_hook(registrations["preferred"], "daily", cache)(root, record)
+    _, result = select_preflight(
+        {OTHER}, ["preferred"], registrations, work_dir=tmp_path / "b", cache_dir=cache
+    )
+    assert result.manifest["host_counters"]["index_entries_read"] == 3
+
+
+def test_index_registration_invalidates_on_notification_overflow(plugins, tmp_path, monkeypatch):
+    modules, _ = plugins
+    cache = tmp_path / "cache"
+    namespace = _namespace(cache, "preferred")
+    root = _publish(namespace, "preferred", {CELL})
+    registrations = discover_batch_providers(modules)
+    select_preflight({CELL}, ["preferred"], registrations, work_dir=tmp_path / "a", cache_dir=cache)
+    index = next(iter(registrations["preferred"]._cache_indexes.values()))
+    monkeypatch.setattr(index, "_events", lambda: [(None, 0x4000, "")])
+    index.register(root, frozenset({CELL}), (root / "receipt.json").stat())
+    assert not index.ready
 
 
 def test_explicit_replay_does_not_reuse_candidate_memo(plugins, tmp_path):

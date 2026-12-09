@@ -1,6 +1,12 @@
 """joseph-dal: contract-only DAL host."""
 
-from joseph_dal.batch import BatchProviderRegistration, discover_batch_providers, select_preflight
+from joseph_dal.batch import (
+    BatchProviderRegistration,
+    cache_publication_hook,
+    discover_batch_providers,
+    resolve_cache_root,
+    select_preflight,
+)
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -72,12 +78,14 @@ __all__ = [
     "admit",
     "admit_revision",
     "build_bundle",
+    "cache_publication_hook",
     "discover_batch_providers",
     "discover_providers",
     "effective",
     "locate",
     "publish_revision",
     "resolve",
+    "resolve_cache_root",
     "select_preflight",
     "verify_revision",
 ]
