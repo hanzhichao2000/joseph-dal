@@ -115,12 +115,15 @@ def test_published_cache_cold_extend_rollover_overlap_and_replay(tmp_path):
     assert len(rollover.revisions) == 1
     provider.read_policy = "strict_local"
     replay = preflight([cell("2024-01-02")], SourceSpec(provider, manifest=first.manifest))
-    assert replay.manifest["host_counters"] == {
-        "constructor_attempts": 0,
-        "constructor_successes": 0,
-        "dispatch_attempts": 0,
-        "dispatch_successes": 0,
-    }
+    assert (
+        replay.manifest["host_counters"].items()
+        >= {
+            "constructor_attempts": 0,
+            "constructor_successes": 0,
+            "dispatch_attempts": 0,
+            "dispatch_successes": 0,
+        }.items()
+    )
     assert replay.manifest["strict_local_zero_host_live"] is True
     assert replay.manifest["strict_local_zero_live"] is None
     provider.read_policy = "local_first"

@@ -287,7 +287,14 @@ For exact offline replay, supply `revisions=(...)` or `manifest=...` with one pr
 and omit `cache_dir`. This path verifies only those supplied revisions and refuses to acquire
 missing data. The preflight host counters describe direct preflight operations. Provider
 construction, authentication, and source-call counts inside delegated acquisition need
-separate observation.
+separate observation. Each preflight reports full receipt verification attempts and bytes hashed
+during admission, compatibility, and coverage separately in `host_counters`. Automatic preparation
+reuses bounded admission evidence within the lifetime of the discovered provider registrations,
+keyed by resolved root and receipt digest. Each reuse checks the identity,
+type, size and timestamps of every listed file; a change triggers full verification again.
+Create new registrations for each independent run. Explicit replay and direct admissions verify
+files in full, and readers still verify files on every read. Other verification and overlap reads
+are outside these byte counters.
 
 Boundaries:
 
