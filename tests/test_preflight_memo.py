@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
@@ -152,6 +153,23 @@ def test_memo_is_bounded(tmp_path):
     receipt = root / "receipt.json"
     receipt.write_text(json.dumps(json.loads(receipt.read_text()), indent=2))
     _admit_receipt_file(root, "receipt.json", None, memo)
+    assert len(memo.entries) == 1
+
+
+def test_memo_separates_roots_and_reverifies_evicted_entries(tmp_path):
+    from joseph_dal import verify
+
+    (tmp_path / "first").mkdir()
+    root = revision_with_unused(tmp_path / "first")
+    other = tmp_path / "second" / "one"
+    other.parent.mkdir()
+    shutil.copytree(root, other)
+    memo = _AdmissionMemo(limit=1)
+    with patch.object(verify, "_read", wraps=verify._read) as read:
+        _admit_receipt_file(root, "receipt.json", None, memo)
+        _admit_receipt_file(other, "receipt.json", None, memo)
+        _admit_receipt_file(root, "receipt.json", None, memo)
+    assert read.call_count == 6
     assert len(memo.entries) == 1
 
 
