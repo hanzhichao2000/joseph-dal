@@ -7,7 +7,7 @@ import pytest
 from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal.exceptions import RevisionVerificationError
-from joseph_dal.republication import authority_lineage, republish_files, validate_authority
+from joseph_dal.republication import authority_lineage, publish_files, validate_authority
 from joseph_dal.verify import admit_receipt_file
 
 
@@ -30,14 +30,26 @@ def _revision(root: Path, capability: str, content: bytes, revision: str = "r1")
 
 
 def test_republish_verified_files_and_reject_changes(tmp_path: Path) -> None:
+    from datetime import date
+
+    from joseph_dal.protocols import Window
+
     source = _revision(tmp_path / "source", "bars", b"payload")
-    result = republish_files(source, tmp_path / "published", receipt_name="receipt")
+    window = Window(start=date(2024, 1, 1), end=date(2024, 1, 2))
+    options = {
+        "payload": {"data": "data"},
+        "metadata": {},
+        "source_name": "fixture",
+        "schema_version": "1",
+        "receipt_name": "receipt",
+    }
+    result = publish_files(source, "bars", window, tmp_path / "published", **options)
     published = admit_receipt_file(tmp_path / "published", "receipt", result)
     assert published.read_bytes("data") == b"payload"
     assert result.files == source.record.files
     (tmp_path / "source" / "data").write_bytes(b"changed")
     with pytest.raises(RevisionVerificationError):
-        republish_files(source, tmp_path / "other", receipt_name="receipt")
+        publish_files(source, "bars", window, tmp_path / "other", **options)
     assert not (tmp_path / "other").exists()
 
 
@@ -59,7 +71,6 @@ def test_window_publications_registration_and_retry(tmp_path: Path) -> None:
     from datetime import date
 
     from joseph_dal.protocols import Window
-    from joseph_dal.republication import publish_files
 
     source = _revision(tmp_path / "source", "acquired", b"original bytes")
     window = Window(start=date(2024, 1, 1), end=date(2024, 1, 31))
@@ -210,7 +221,6 @@ def test_partitioned_window_publication_preserves_files_and_evidence(tmp_path: P
     from joseph_dal.partitioned import PartitionedExport, read_partition_manifest
     from joseph_dal.protocols import Window
     from joseph_dal.publish import publish_revision
-    from joseph_dal.republication import publish_files
 
     day = date(2024, 1, 2)
     window = Window(start=date(2024, 1, 1), end=day)

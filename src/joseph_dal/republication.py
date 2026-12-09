@@ -82,30 +82,6 @@ def validate_authority(
         raise RevisionVerificationError(f"invalid authority lineage: {exc}") from exc
 
 
-class _VerifiedFiles:
-    def __init__(self, source: AdmittedRevision) -> None:
-        self.source = source
-
-    def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
-        for entry in self.source.record.files:
-            target = out_dir / entry.path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with self.source.open_verified(entry.path) as src, target.open("xb") as dst:
-                shutil.copyfileobj(src, dst)
-        return self.source.record
-
-
-def republish_files(
-    source: AdmittedRevision, destination: Path, *, receipt_name: str
-) -> RevisionRecord:
-    """Atomically republish one admitted immutable revision without changing its payload."""
-    record = source.record
-    window = Window(start=record.window.start, end=record.window.end) if record.window else None
-    return publish_revision(
-        _VerifiedFiles(source), record.capability_id, window, destination, receipt_name=receipt_name
-    )
-
-
 @dataclass(frozen=True)
 class LoadedAuthority:
     """Verified authority with a provenance-ready unpinned receipt."""
@@ -145,12 +121,13 @@ class _FileProjection:
         if not paths or len(paths) != len(set(paths)) or any(not _safe_path(p) for p in paths):
             raise RevisionVerificationError("unsafe or duplicate projected file path")
         files = []
+        source_files = {entry.path: entry for entry in self.source.record.files}
         for source_path, dest_path in self.payload.items():
             dest = out_dir / dest_path
             dest.parent.mkdir(parents=True, exist_ok=True)
             with self.source.open_verified(source_path) as inp, dest.open("xb") as out:
                 shutil.copyfileobj(inp, out)
-            entry = next(item for item in self.source.record.files if item.path == source_path)
+            entry = source_files[source_path]
             files.append(RevisionFile(path=dest_path, size=entry.size, digest=entry.digest))
         for path, data in self.metadata.items():
             dest = out_dir / path
