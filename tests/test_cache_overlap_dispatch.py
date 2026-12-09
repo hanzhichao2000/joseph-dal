@@ -273,3 +273,39 @@ def test_legacy_overlap_reads_each_revision_only_once(tmp_path):
     assert len(cached_preflight([cell(r["day"]) for r in rows], provider, retained).revisions) == 1
     assert opened == ["one", "two"]
     assert provider.calls == []
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize(
+    ("left", "right", "matches"),
+    [(None, None, True), (None, 10, False), (10, None, False), (10, 10, True), (10, 99, False)],
+)
+def test_overlap_empty_and_nonempty_sequences(tmp_path, scoped, left, right, matches):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    provider = FixtureProvider(retained)
+    day = "2024-01-02"
+    provider.publish("one", [row(day, 10)])
+    provider.publish("two", [row(day, 10)])
+    original = provider.iter_events
+    values = {"one": left, "two": right}
+
+    def events(reader, capability):
+        value = values[reader.record.revision_id]
+        if value is not None:
+            for key, stamp, event in original(reader, capability):
+                yield key, stamp, {**event, "close": value}
+
+    provider.iter_events = events
+    if scoped:
+
+        def scoped_events(reader, capability, *, cells):
+            yield from (event for event in events(reader, capability) if event[0] in cells)
+
+        provider.iter_events_scoped = scoped_events
+    if matches:
+        assert len(cached_preflight([cell(day)], provider, retained).revisions) == 1
+    else:
+        with pytest.raises(ValueError, match="cache overlap conflict.*one.*two"):
+            cached_preflight([cell(day)], provider, retained)
+    assert provider.calls == []
