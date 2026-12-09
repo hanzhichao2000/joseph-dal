@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -12,9 +13,11 @@ from re import fullmatch
 from types import MappingProxyType, ModuleType
 from typing import Any, cast
 
-from joseph_api import AuthDeclaration
+from joseph_api import AuthDeclaration, RevisionRecord
 from joseph_api.env import Declaration, Registry
 
+from joseph_dal._cache_index import CacheIndex
+from joseph_dal._cache_store import mark_managed, retire_corrupt
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -33,7 +36,7 @@ from joseph_dal.protocols import (
     Transport,
 )
 from joseph_dal.streaming import _decode_scoped
-from joseph_dal.verify import AdmittedRevision, _AdmissionMemo
+from joseph_dal.verify import AdmittedRevision, _AdmissionMemo, admit_receipt_file
 
 
 def _validate_provider_id(name: str) -> None:
@@ -44,6 +47,62 @@ def _validate_provider_id(name: str) -> None:
 def _check_cache_namespace(path: Path) -> None:
     if path.is_symlink() or (path.exists() and not path.is_dir()):
         raise DalHostError("provider cache namespace must be a real directory")
+
+
+def resolve_cache_root(cache_dir: Path | None = None) -> Path:
+    """Resolve the batch cache root without creating it."""
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser().resolve()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
+    return (base / "joseph-dal").resolve()
+
+
+def cache_publication_hook(
+    registration: BatchProviderRegistration,
+    capability: str,
+    cache_dir: Path | None = None,
+) -> Callable[[Path, RevisionRecord], None]:
+    """Bind a verified publisher to this registration's existing cache index."""
+    declaration = registration.capabilities[capability]
+    namespace = resolve_cache_root(cache_dir) / (
+        f"provider-{sha256(registration.provider_id.encode('ascii')).hexdigest()}"
+    )
+    _check_cache_namespace(namespace)
+    source = _BatchSource(registration, declaration, "local_first", namespace, namespace)
+    source._check_offline_methods(cached=True)
+
+    def published(root: Path, record: RevisionRecord) -> None:
+        _check_cache_namespace(namespace)
+        root = Path(root)
+        if root.is_symlink() or root.name.startswith(".") or root.parent.resolve() != namespace:
+            raise DalHostError("published revision is outside provider cache namespace")
+        root = namespace / root.name
+        receipt = root / source.receipt_name
+        before = receipt.stat()
+        revision = admit_receipt_file(root, source.receipt_name, record)
+        after = receipt.stat()
+        if (
+            before.st_dev,
+            before.st_ino,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+            before.st_size,
+        ) != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size):
+            raise DalHostError("published receipt changed during verification")
+        if (record.source, record.schema_version, record.capability_id) != (
+            declaration.source,
+            declaration.schema_version,
+            capability,
+        ) or not source.compatible(revision):
+            raise DalHostError("published revision is incompatible with the cache index")
+        coverage = source.coverage(revision)
+        if not coverage.supported:
+            raise DalHostError("published revision has unsupported coverage")
+        mark_managed(root, source.receipt_name, record, revision._root_identity)
+        source._cache_index(namespace).register(root, coverage.cells, after)
+
+    return published
 
 
 @dataclass(frozen=True)
@@ -61,6 +120,9 @@ class BatchProviderRegistration:
     offline_config: Mapping[str, str] = field(default_factory=dict, repr=False)
     _admission_memo: _AdmissionMemo = field(
         default_factory=_AdmissionMemo, repr=False, compare=False
+    )
+    _cache_indexes: dict[tuple[Path, str, str], CacheIndex] = field(
+        default_factory=dict, repr=False, compare=False
     )
 
     def activate(self, read_policy: ReadPolicy) -> object:
@@ -227,6 +289,24 @@ class _BatchSource:
     @property
     def _admission_memo(self) -> _AdmissionMemo:
         return self.registration._admission_memo
+
+    def _cache_index(self, root: Path) -> CacheIndex:
+        key = (root.resolve(), self.receipt_name, self.declaration.capability_id)
+        return self.registration._cache_indexes.setdefault(key, CacheIndex(key[0], key[1]))
+
+    def _register_cache_revision(self, root: Path, record: RevisionRecord) -> None:
+        cache_publication_hook(
+            self.registration, self.declaration.capability_id, self.target_dir.parent
+        )(root, record)
+
+    def _retire_corrupt_revision(self, root: Path) -> bool:
+        return retire_corrupt(
+            root,
+            self.receipt_name,
+            self.source,
+            self.schema_version,
+            self.declaration.capability_id,
+        )
 
     @property
     def source(self) -> str:
@@ -411,8 +491,10 @@ def select_preflight(
         if cache_dir is not None or len(provider_ids) != 1 or (revisions and manifest is not None):
             raise ValueError("explicit replay needs one provider and no automatic cache lookup")
         read_policy = "strict_local"
-    elif cache_dir is None or read_policy != "local_first":
-        raise ValueError("automatic preflight needs a cache directory and local_first policy")
+    elif read_policy != "local_first":
+        raise ValueError("automatic preflight needs local_first policy")
+    else:
+        cache_dir = resolve_cache_root(cache_dir)
 
     capability = next(iter(capabilities))
     last_gap = requested

@@ -242,6 +242,26 @@ Pass the returned registrations to
 `select_preflight(demand, provider_ids, registrations, work_dir=..., cache_dir=...)` and receive
 the selected provider ID and its preflight result.
 
+For automatic `local_first` selection, omit `cache_dir` to use
+`$XDG_CACHE_HOME/joseph-dal`, or `~/.cache/joseph-dal` when `XDG_CACHE_HOME` is
+unset or relative. An explicit `cache_dir` overrides this default. Call
+`resolve_cache_root(cache_dir)` before starting a batch to obtain the same absolute
+path, for example to check that Mini's output directory and the cache are disjoint.
+Explicit revision and manifest replay does not use this automatic cache.
+
+For a publisher that atomically places a revision in a provider namespace, bind
+`cache_publication_hook(registration, capability, cache_dir)` and call the returned
+`(destination, record)` callback after publication. It verifies the receipt, record,
+compatibility and coverage before updating an existing process-local index. Concurrent
+unrelated filesystem changes invalidate the snapshot and cause a rebuild on selection.
+The callback also marks a verified revision as DAL-managed. The mark grants permission
+to manage the directory; it does not establish data validity. A managed entry with an
+invalid or missing receipt, or a missing or digest-mismatched payload, is quarantined,
+checked again and retired. Unmarked entries and entries with incompatible capabilities
+or provider configuration are left in place. Inconclusive I/O failures do not establish
+corruption. If a directory is replaced during retirement, DAL preserves the quarantined
+directory and reports the race if it cannot restore it safely.
+
 A provider module exports a mapping such as `DAL_PROVIDERS = {"example": ExampleProvider}`.
 Each class declares the matching `provider_id`, as well as class-level `capabilities` and
 `transports`. Batch providers expose `compatible(revision)`,
