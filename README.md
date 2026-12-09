@@ -286,10 +286,12 @@ and omit `cache_dir`. This path verifies only those supplied revisions and refus
 missing data. The preflight host counters describe direct preflight operations. Provider
 construction, authentication, and source-call counts inside delegated acquisition need
 separate observation. Each preflight reports admission calls and bytes hashed during admission,
-compatibility, and coverage separately in `host_counters`. Admission evidence is reused in
-process by resolved root and receipt digest; readers still verify files on every read.
-`joseph_dal.verify.clear_admission_memo()` resets that evidence for a new measurement run.
-Other verification and overlap reads are outside these byte counters.
+compatibility, and coverage separately in `host_counters`. Automatic preparation reuses bounded admission evidence within the lifetime of the discovered
+provider registrations, keyed by resolved root and receipt digest. Each reuse checks the identity,
+type, size and timestamps of every listed file; a change triggers full verification again.
+Create new registrations for each independent run. Explicit replay and direct admissions verify
+files in full, and readers still verify files on every read. Other verification and overlap reads
+are outside these byte counters.
 
 Boundaries:
 

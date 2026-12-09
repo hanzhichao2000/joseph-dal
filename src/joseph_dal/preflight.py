@@ -324,7 +324,7 @@ def _preflight(
     from types import SimpleNamespace
 
     from joseph_dal.streaming import ScopedRevision
-    from joseph_dal.verify import admit_receipt_file, count_hash_bytes
+    from joseph_dal.verify import _admit_receipt_file, admit_receipt_file, count_hash_bytes
 
     requested = frozenset(demand)
     supplied = source if isinstance(source, SourceSpec) else SourceSpec(source)
@@ -370,8 +370,14 @@ def _preflight(
             finally:
                 counters[key] += count[0]
 
-    def admit(*args: Any) -> AdmittedRevision:
+    def admit(*args: Any, candidate: bool = False) -> AdmittedRevision:
         counters["admissions"] += 1
+        memo = getattr(provider, "_admission_memo", None) if candidate else None
+        if memo is not None:
+            return cast(
+                AdmittedRevision,
+                measured("hash_bytes_admission", _admit_receipt_file, *args, None, memo),
+            )
         return cast(AdmittedRevision, measured("hash_bytes_admission", admit_receipt_file, *args))
 
     manifest: dict[str, Any] = {
@@ -478,7 +484,7 @@ def _preflight(
                     if root.is_symlink() or not root.is_dir() or root.name.startswith("."):
                         continue
                     try:
-                        candidate = admit(root, spec.receipt_name)
+                        candidate = admit(root, spec.receipt_name, candidate=True)
                         if (
                             candidate.record.source,
                             candidate.record.schema_version,

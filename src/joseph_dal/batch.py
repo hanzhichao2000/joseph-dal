@@ -33,7 +33,7 @@ from joseph_dal.protocols import (
     Transport,
 )
 from joseph_dal.streaming import _decode_scoped
-from joseph_dal.verify import AdmittedRevision
+from joseph_dal.verify import AdmittedRevision, _AdmissionMemo
 
 
 def _validate_provider_id(name: str) -> None:
@@ -59,6 +59,9 @@ class BatchProviderRegistration:
     controlled: bool
     trusted_local: bool
     offline_config: Mapping[str, str] = field(default_factory=dict, repr=False)
+    _admission_memo: _AdmissionMemo = field(
+        default_factory=_AdmissionMemo, repr=False, compare=False
+    )
 
     def activate(self, read_policy: ReadPolicy) -> object:
         if read_policy == "strict_local" and (
@@ -220,6 +223,10 @@ class _BatchSource:
                 f"provider {self.registration.provider_id!r} requires an immutable offline session"
             )
         self.configured = True
+
+    @property
+    def _admission_memo(self) -> _AdmissionMemo:
+        return self.registration._admission_memo
 
     @property
     def source(self) -> str:

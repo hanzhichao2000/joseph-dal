@@ -24,8 +24,15 @@ if TYPE_CHECKING:
 
 # Counters are scoped to a call context, so concurrent preflights do not mix.
 _HASH_COUNTER: ContextVar[list[int] | None] = ContextVar("hash_counter", default=None)
-_ADMITTED: dict[tuple[Path, str], AdmittedRevision] = {}
-_ADMITTED_LOCK = Lock()
+
+
+class _AdmissionMemo:
+    """Bounded admission evidence owned by a provider registration for one run."""
+
+    def __init__(self, limit: int = 16384) -> None:
+        self.entries: OrderedDict[tuple[Path, str], AdmittedRevision] = OrderedDict()
+        self.lock = Lock()
+        self.limit = limit
 
 
 @contextmanager
@@ -36,12 +43,6 @@ def count_hash_bytes() -> Iterator[list[int]]:
         yield count
     finally:
         _HASH_COUNTER.reset(token)
-
-
-def clear_admission_memo() -> None:
-    """Clear process-local admission evidence; existing readers remain valid."""
-    with _ADMITTED_LOCK:
-        _ADMITTED.clear()
 
 
 def _safe_path(path: str) -> bool:
@@ -83,20 +84,58 @@ def _identity(fd: int) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
-@contextmanager
-def _verified_file(
-    root_fd: int, entry: RevisionFile, *, collect: bool = False
-) -> Iterator[tuple[BinaryIO, tuple[int, int], bytes]]:
-    fd = -1
-    yielded = False
+def _signature(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _open_entry(root_fd: int, path: str) -> int:
+    fd = os.dup(root_fd)
     try:
-        fd = os.dup(root_fd)
-        parts = entry.path.split("/")
+        parts = path.split("/")
         for part in parts[:-1]:
             next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = next_fd
-        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def _unchanged(root_fd: int, reader: AdmittedRevision) -> bool:
+    if _identity(root_fd) != reader._root_identity:
+        return False
+    try:
+        for path, expected in reader._signatures.items():
+            fd = _open_entry(root_fd, path)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or _signature(info) != expected:
+                    return False
+            finally:
+                os.close(fd)
+    except OSError:
+        return False
+    return True
+
+
+@contextmanager
+def _verified_file(
+    root_fd: int,
+    entry: RevisionFile,
+    *,
+    collect: bool = False,
+    signatures: dict[str, tuple[int, int, int, int, int, int]] | None = None,
+) -> Iterator[tuple[BinaryIO, tuple[int, int], bytes]]:
+    yielded = False
+    try:
+        file_fd = _open_entry(root_fd, entry.path)
         with os.fdopen(file_fd, "rb") as fh:
             info = os.fstat(fh.fileno())
             if not stat.S_ISREG(info.st_mode):
@@ -118,14 +157,15 @@ def _verified_file(
                     chunks.append(chunk)
             after = os.fstat(fh.fileno())
             if (
-                info.st_mtime_ns != after.st_mtime_ns
-                or info.st_ctime_ns != after.st_ctime_ns
+                _signature(info) != _signature(after)
                 or size != entry.size
                 or digest.hexdigest() != entry.digest
             ):
                 raise RevisionVerificationError(
                     f"revision file {entry.path!r} size or digest mismatch"
                 )
+            if signatures is not None:
+                signatures[entry.path] = _signature(after)
             fh.seek(0)
             yielded = True
             yield fh, (info.st_dev, info.st_ino), b"".join(chunks)
@@ -136,15 +176,20 @@ def _verified_file(
             f"cannot open revision file {entry.path!r}: {exc}",
             missing=entry.path if isinstance(exc, FileNotFoundError) else None,
         ) from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def _read(
-    root_fd: int, entry: RevisionFile, *, collect: bool = False
+    root_fd: int,
+    entry: RevisionFile,
+    *,
+    collect: bool = False,
+    signatures: dict[str, tuple[int, int, int, int, int, int]] | None = None,
 ) -> tuple[bytes, tuple[int, int]]:
-    with _verified_file(root_fd, entry, collect=collect) as (_, identity, data):
+    with _verified_file(root_fd, entry, collect=collect, signatures=signatures) as (
+        _,
+        identity,
+        data,
+    ):
         return data, identity
 
 
@@ -184,8 +229,11 @@ def _admit_revision(
         if getattr(record, field) != getattr(pin, field):
             raise RevisionVerificationError(f"revision pin mismatch: {field}")
     _validate_record(record)
-    identities = {entry.path: _read(root_fd, entry)[1] for entry in record.files}
-    return AdmittedRevision(root, record, identities, _identity(root_fd))
+    signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
+    identities = {
+        entry.path: _read(root_fd, entry, signatures=signatures)[1] for entry in record.files
+    }
+    return AdmittedRevision(root, record, identities, _identity(root_fd), signatures)
 
 
 def _bounded_regular_read(fd: int, limit: int) -> bytes:
@@ -206,6 +254,12 @@ def _bounded_regular_read(fd: int, limit: int) -> bytes:
 
 def admit_receipt_file(
     root: Path, name: str, pin: RevisionRecord | None = None
+) -> AdmittedRevision:
+    return _admit_receipt_file(root, name, pin, None)
+
+
+def _admit_receipt_file(
+    root: Path, name: str, pin: RevisionRecord | None, memo: _AdmissionMemo | None
 ) -> AdmittedRevision:
     if not _safe_path(name):
         raise RevisionVerificationError("unsafe revision receipt path")
@@ -230,18 +284,31 @@ def admit_receipt_file(
                 pin = RevisionRecord.model_validate_json(text, strict=True)
             except ValueError as exc:
                 raise RevisionVerificationError(f"invalid revision receipt: {exc}") from exc
+        if memo is None:
+            reader = _admit_revision(root, root_fd, text, pin)
+            if reader.record != pin:
+                raise RevisionVerificationError("revision receipt differs from expected record")
+            return reader
         key = (root.resolve(), hashlib.sha256(receipt).hexdigest())
-        with _ADMITTED_LOCK:
-            cached = _ADMITTED.get(key)
-            if cached is None or cached._root_identity != _identity(root_fd):
+        with memo.lock:
+            cached = memo.entries.get(key)
+            if cached is not None and not _unchanged(root_fd, cached):
+                del memo.entries[key]
+                cached = None
+            if cached is None:
                 cached = _admit_revision(root, root_fd, text, pin)
                 if cached.record != pin:
                     raise RevisionVerificationError("revision receipt differs from expected record")
-                _ADMITTED[key] = cached
+                memo.entries[key] = cached
+                if len(memo.entries) > memo.limit:
+                    memo.entries.popitem(last=False)
             if cached.record != pin:
                 raise RevisionVerificationError("revision receipt differs from expected record")
-            # Parsed provider data belongs to this admission, not to the memo.
-            return AdmittedRevision(root, cached.record, cached._identities, cached._root_identity)
+            memo.entries.move_to_end(key)
+            # Provider decode caches never cross admissions.
+            return AdmittedRevision(
+                root, cached.record, cached._identities, cached._root_identity, cached._signatures
+            )
     except (OSError, UnicodeError) as exc:
         raise RevisionVerificationError(f"cannot open revision receipt {name!r}: {exc}") from exc
     finally:
@@ -258,12 +325,14 @@ class AdmittedRevision:
         record: RevisionRecord,
         identities: dict[str, tuple[int, int]],
         root_identity: tuple[int, int],
+        signatures: dict[str, tuple[int, int, int, int, int, int]] | None = None,
     ) -> None:
         self._root = root
         self._root_identity = root_identity
         self.record = record
         self._files = {entry.path: entry for entry in record.files}
         self._identities = identities
+        self._signatures = signatures if signatures is not None else {}
         self._partition_manifest: tuple[RevisionRecord, PartitionManifest] | None = None
         self._partition_manifest_lock = Lock()
         self._partition_rows: OrderedDict[Any, Any] = OrderedDict()
