@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Mapping
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass
@@ -44,6 +44,8 @@ class PartitionManifest:
     coverage: Coverage
     partitions: tuple[Partition, ...]
     empty_cells: frozenset[CoverageCell] = frozenset()
+    first_observed: tuple[tuple[str, date, str, date | None], ...] | None = None
+    _first_observed_witnesses: tuple[tuple[str, str], ...] = ()
 
 
 def _partition_path(day: date) -> str:
@@ -111,8 +113,8 @@ def _parse_partition_manifest(data: bytes, record: RevisionRecord) -> PartitionM
     raw = json.loads(data, object_pairs_hook=_unique_object)
     if (
         not isinstance(raw, dict)
-        or raw.keys()
-        not in ({"format_version", "partitions"}, {"format_version", "partitions", "empty_cells"})
+        or not {"format_version", "partitions"} <= raw.keys()
+        or not raw.keys() <= {"format_version", "partitions", "empty_cells", "first_observed"}
         or type(raw["format_version"]) is not int
         or raw["format_version"] != _FORMAT_VERSION
         or not isinstance(raw["partitions"], list)
@@ -137,8 +139,44 @@ def _parse_partition_manifest(data: bytes, record: RevisionRecord) -> PartitionM
         if cell in empty or cell not in cells:
             raise ValueError("duplicate or uncovered empty cell")
         empty.add(cell)
+    observed = None
+    if "first_observed" in raw:
+        block = raw["first_observed"]
+        if (
+            record.window is None
+            or not isinstance(block, dict)
+            or block.keys() != {"start", "end", "records"}
+            or _date(block["start"]) != record.window.start
+            or _date(block["end"]) != record.window.end
+            or not isinstance(block["records"], list)
+        ):
+            raise ValueError("invalid first observed window")
+        observed_list: list[tuple[str, date, str, date | None]] = []
+        for entry in block["records"]:
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 4
+                or not isinstance(entry[0], str)
+                or not entry[0]
+                or not isinstance(entry[2], str)
+                or not entry[2]
+            ):
+                raise ValueError("invalid first observed record")
+            day = _date(entry[1])
+            within = _date(entry[3]) if entry[3] is not None else None
+            if within is not None and (
+                day >= record.window.start or not _in_window(within, record.window)
+            ):
+                raise ValueError("invalid window first observed day")
+            observed_list.append((entry[0], day, entry[2], within))
+        if [entry[0] for entry in observed_list] != sorted({entry[0] for entry in observed_list}):
+            raise ValueError("first observed products must be unique and sorted")
+        observed = tuple(observed_list)
     return PartitionManifest(
-        Coverage(record.source, record.schema_version, cells, True), parts, frozenset(empty)
+        Coverage(record.source, record.schema_version, cells, True),
+        parts,
+        frozenset(empty),
+        observed,
     )
 
 
@@ -158,7 +196,10 @@ def _read_partition_manifest(
                 revision.verify_file(_MANIFEST_PATH)
                 if verify_empty:
                     for part in cached[1].partitions:
-                        if part.cells & cached[1].empty_cells:
+                        if (
+                            cached[1].first_observed is not None
+                            or part.cells & cached[1].empty_cells
+                        ):
                             revision.verify_file(part.path)
                 return cached[1]
             manifest = _parse_partition_manifest(revision.read_bytes(_MANIFEST_PATH), record)
@@ -168,10 +209,66 @@ def _read_partition_manifest(
                     with closing(_iter_partition_rows(revision, part, empty, (), 4096)) as rows:
                         if next(rows, None) is not None:
                             raise ValueError("empty coverage cell has rows")
+            if manifest.first_observed is not None:
+                manifest = _verify_first_observed(revision, manifest)
             revision._partition_manifest = record, manifest
             return manifest
     except (RevisionVerificationError, ValueError, TypeError, RecursionError) as exc:
         raise RevisionVerificationError(f"invalid partition manifest: {exc}") from exc
+
+
+def _verify_first_observed(
+    revision: AdmittedRevision, manifest: PartitionManifest
+) -> PartitionManifest:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    try:
+        actual: dict[str, tuple[date, str]] = {}
+        for part in manifest.partitions:
+            with revision.open_verified(part.path) as stream:
+                table = pq.read_table(stream, columns=["symbol", "day"], use_threads=False)
+            grouped = table.group_by("symbol", use_threads=False).aggregate([("day", "min")])
+            for symbol, day in zip(
+                grouped.column("symbol").to_pylist(),
+                grouped.column("day_min").to_pylist(),
+                strict=True,
+            ):
+                if (
+                    symbol is not None
+                    and day is not None
+                    and (symbol not in actual or day < actual[symbol][0])
+                ):
+                    actual[symbol] = day, part.path
+        assert revision.record.window is not None
+        records = manifest.first_observed
+        assert records is not None
+        verified: dict[str, date] = {}
+        witnesses = []
+        for symbol, day, _clock, within in records:
+            expected = within if day < revision.record.window.start else day
+            found = actual.get(symbol)
+            if expected is not None and found is not None and found[0] == expected:
+                verified[symbol] = day
+                witnesses.append((symbol, found[1]))
+        cells = frozenset(
+            cell
+            for cell in manifest.coverage.cells
+            if cell.symbol in verified
+            and (
+                cell not in manifest.empty_cells
+                or (cell.day is not None and cell.day < verified[cell.symbol])
+            )
+        )
+        return PartitionManifest(
+            Coverage(manifest.coverage.source, manifest.coverage.schema_version, cells, True),
+            manifest.partitions,
+            manifest.empty_cells & cells,
+            records,
+            tuple(witnesses),
+        )
+    except (pa.ArrowException, OSError, KeyError, ValueError) as exc:
+        raise RevisionVerificationError(f"cannot verify first observed records: {exc}") from exc
 
 
 def _proved_overlap_cells(
@@ -255,6 +352,7 @@ def _write_partitions(
     schema: pa.Schema,
     batches: Iterable[pa.RecordBatch],
     covered_empty: Iterable[tuple[date, str | None]],
+    first_observed: Mapping[str, tuple[date, str, date | None]] | None,
 ) -> tuple[RevisionFile, ...]:
     (out_dir / "partitions").mkdir()
     writer: _MonthWriter | None = None
@@ -339,6 +437,35 @@ def _write_partitions(
                 empty, key=lambda item: (item[0], item[1] is not None, item[1] or "")
             )
         ]
+    if first_observed is not None:
+        if window is None:
+            raise ValueError("first observed records require a window")
+        entries = []
+        for product, (day, clock_mode, within) in sorted(first_observed.items()):
+            if (
+                not isinstance(product, str)
+                or not product
+                or type(day) is not date
+                or not isinstance(clock_mode, str)
+                or not clock_mode
+                or (
+                    within is not None
+                    and (
+                        type(within) is not date
+                        or day >= window.start
+                        or not _in_window(within, window)
+                    )
+                )
+            ):
+                raise ValueError("invalid first observed record")
+            entries.append(
+                [product, day.isoformat(), clock_mode, within.isoformat() if within else None]
+            )
+        manifest["first_observed"] = {
+            "start": window.start.isoformat(),
+            "end": window.end.isoformat(),
+            "records": entries,
+        }
     (out_dir / _MANIFEST_PATH).write_text(
         json.dumps(manifest, separators=(",", ":")),
         encoding="utf-8",
@@ -356,10 +483,13 @@ class PartitionedExport:
     schema: pa.Schema
     batches: Iterable[pa.RecordBatch]
     covered_empty: Iterable[tuple[date, str | None]] = ()
+    first_observed: Mapping[str, tuple[date, str, date | None]] | None = None
 
     def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
         _check_schema(self.schema)
-        files = _write_partitions(out_dir, window, self.schema, self.batches, self.covered_empty)
+        files = _write_partitions(
+            out_dir, window, self.schema, self.batches, self.covered_empty, self.first_observed
+        )
         digest = RevisionRecord.compute_content_digest(
             capability, self.schema_version, self.source, files
         )
@@ -514,7 +644,11 @@ def iter_partitioned_rows(
         raise ValueError("batch_size must be positive")
     if not cells:
         return
-    for part in _read_partition_manifest(revision, verify_empty=False).partitions:
-        matching = part.cells & cells
+    manifest = _read_partition_manifest(revision, verify_empty=False)
+    subjects = {cell.symbol for cell in cells & manifest.coverage.cells}
+    for path in {path for symbol, path in manifest._first_observed_witnesses if symbol in subjects}:
+        revision.verify_file(path)
+    for part in manifest.partitions:
+        matching = part.cells & cells & manifest.coverage.cells
         if matching:
             yield from _iter_partition_rows(revision, part, matching, columns, batch_size)
