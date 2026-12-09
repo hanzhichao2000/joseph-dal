@@ -78,6 +78,14 @@ class PublicCalendarProvider:
         return [item.root for item in self.adapter(gaps)]
 
 
+LIVE_COUNTERS = (
+    "constructor_attempts",
+    "constructor_successes",
+    "dispatch_attempts",
+    "dispatch_successes",
+)
+
+
 def test_public_live_publish_and_strict_local_manifest_replay(cne, tmp_path, lake_calls):
     from joseph_dal.preflight import SourceSpec
     from joseph_dal.preflight import preflight as public_preflight
@@ -108,7 +116,7 @@ def test_public_live_publish_and_strict_local_manifest_replay(cne, tmp_path, lak
     assert live.manifest["gaps"] == replay.manifest["gaps"] == []
     assert replay.manifest["strict_local_zero_host_live"] is True
     assert replay.manifest["strict_local_zero_live"] is None
-    assert all(value == 0 for value in replay.manifest["host_counters"].values())
+    assert all(replay.manifest["host_counters"][key] == 0 for key in LIVE_COUNTERS)
     assert replay.manifest["nested_live_transport"] is None
 
 
@@ -145,7 +153,7 @@ def test_public_pin_strict_local_fails_closed(cne, tmp_path, lake_calls, failure
     assert manifest["status"] == "failure"
     assert manifest["strict_local_zero_host_live"] is None
     assert manifest["strict_local_zero_live"] is None
-    assert all(value == 0 for value in manifest["host_counters"].values())
+    assert all(manifest["host_counters"][key] == 0 for key in LIVE_COUNTERS)
     assert not (local.work_dir / "journal.jsonl").exists()
 
 
@@ -213,7 +221,7 @@ def test_fake_cli_live_publish_and_same_pin_strict_local_replay(
     assert live_manifest["reused_pins"] == replay_manifest["new_pins"] == []
     assert replay_manifest["strict_local_zero_host_live"] is True
     assert replay_manifest.get("strict_local_zero_live") is None
-    assert all(value == 0 for value in replay_manifest["host_counters"].values())
+    assert all(replay_manifest["host_counters"][key] == 0 for key in LIVE_COUNTERS)
     assert replay_manifest["nested_live_transport"] is None
     assert [event["type"] for event in journal.events()] == ["asked", "received"]
 
@@ -254,7 +262,7 @@ def test_fake_cli_pin_strict_local_fails_closed(
     assert manifest["status"] == "failure"
     assert manifest["strict_local_zero_host_live"] is None
     assert manifest["strict_local_zero_live"] is None
-    assert all(value == 0 for value in manifest["host_counters"].values())
+    assert all(manifest["host_counters"][key] == 0 for key in LIVE_COUNTERS)
     assert manifest["reused_pins"] == [json.loads(pins[0].pin.to_json())]
     assert manifest["new_pins"] == []
     assert [event["type"] for event in journal.events()] == ["asked", "received"]

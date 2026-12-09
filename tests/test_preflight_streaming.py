@@ -22,12 +22,15 @@ def test_preflight_verifies_files_without_materializing_bytes(tmp_path, monkeypa
     provider.read_policy = "strict_local"
     result = preflight({cell}, SourceSpec(provider, revisions=(pin.root,)))
     assert result.revisions[0].revision.record == pin.pin
-    assert result.manifest["host_counters"] == {
-        "constructor_attempts": 0,
-        "constructor_successes": 0,
-        "dispatch_attempts": 0,
-        "dispatch_successes": 0,
-    }
+    assert (
+        result.manifest["host_counters"].items()
+        >= {
+            "constructor_attempts": 0,
+            "constructor_successes": 0,
+            "dispatch_attempts": 0,
+            "dispatch_successes": 0,
+        }.items()
+    )
     assert result.manifest["strict_local_zero_host_live"] is True
     assert result.manifest["strict_local_zero_live"] is None
 

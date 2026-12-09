@@ -523,12 +523,15 @@ def test_strict_local_counts_only_host_construction_and_dispatch(tmp_path):
         SourceSpec(configured(Provider(), read_policy="strict_local"), revisions=(item.root,)),
     )
     assert result.manifest["status"] == "success"
-    assert result.manifest["host_counters"] == {
-        "constructor_attempts": 0,
-        "constructor_successes": 0,
-        "dispatch_attempts": 0,
-        "dispatch_successes": 0,
-    }
+    assert (
+        result.manifest["host_counters"].items()
+        >= {
+            "constructor_attempts": 0,
+            "constructor_successes": 0,
+            "dispatch_attempts": 0,
+            "dispatch_successes": 0,
+        }.items()
+    )
     assert result.manifest["nested_live_transport"] is None
     assert result.manifest["strict_local_zero_live"] is None
 

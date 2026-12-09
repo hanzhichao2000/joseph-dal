@@ -425,3 +425,40 @@ def test_universe_demand_runs_real_select_preflight(plugins, tmp_path):
     )
     assert results["daily"][0] == "preferred"
     assert results["daily"][1].revisions
+
+
+def test_discovery_owns_candidate_memo_for_run(plugins, tmp_path):
+    modules, _ = plugins
+    cache = tmp_path / "cache"
+    _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    registrations = discover_batch_providers(modules)
+
+    def run(providers, name):
+        return select_preflight(
+            {CELL}, ["preferred"], providers, work_dir=tmp_path / name, cache_dir=cache
+        )[1].manifest["host_counters"]
+
+    first = run(registrations, "first")
+    second = run(registrations, "second")
+    independent = run(discover_batch_providers(modules), "independent")
+    assert first["hash_bytes_admission"] > 0
+    assert second["hash_bytes_admission"] == 0
+    assert independent["hash_bytes_admission"] == first["hash_bytes_admission"]
+
+
+def test_explicit_replay_does_not_reuse_candidate_memo(plugins, tmp_path):
+    modules, _ = plugins
+    cache = tmp_path / "cache"
+    root = _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    registrations = discover_batch_providers(modules)
+    _, automatic = select_preflight(
+        {CELL}, ["preferred"], registrations, work_dir=tmp_path / "auto", cache_dir=cache
+    )
+    _, replay = select_preflight(
+        {CELL}, ["preferred"], registrations, work_dir=tmp_path / "replay", revisions=(root,)
+    )
+    assert automatic.manifest["host_counters"]["hash_bytes_admission"] > 0
+    assert (
+        replay.manifest["host_counters"]["hash_bytes_admission"]
+        == automatic.manifest["host_counters"]["hash_bytes_admission"]
+    )

@@ -324,7 +324,12 @@ def _preflight(
     from types import SimpleNamespace
 
     from joseph_dal.streaming import ScopedRevision
-    from joseph_dal.verify import admit_receipt_file
+    from joseph_dal.verify import (
+        _admit_receipt_file,
+        admit_receipt_file,
+        count_admissions,
+        count_hash_bytes,
+    )
 
     requested = frozenset(demand)
     supplied = source if isinstance(source, SourceSpec) else SourceSpec(source)
@@ -354,6 +359,37 @@ def _preflight(
         "dispatch_attempts": 0,
         "dispatch_successes": 0,
     }
+    counters.update(
+        {
+            "admissions": 0,
+            "hash_bytes_admission": 0,
+            "hash_bytes_compatible": 0,
+            "hash_bytes_coverage": 0,
+        }
+    )
+
+    def measured(key: str, function: Callable[..., Any], *args: Any) -> Any:
+        with count_hash_bytes() as count:
+            try:
+                return function(*args)
+            finally:
+                counters[key] += count[0]
+
+    def admit(*args: Any, candidate: bool = False) -> AdmittedRevision:
+        memo = getattr(provider, "_admission_memo", None) if candidate else None
+        with count_admissions() as count:
+            try:
+                if memo is not None:
+                    return cast(
+                        AdmittedRevision,
+                        measured("hash_bytes_admission", _admit_receipt_file, *args, None, memo),
+                    )
+                return cast(
+                    AdmittedRevision, measured("hash_bytes_admission", admit_receipt_file, *args)
+                )
+            finally:
+                counters["admissions"] += count[0]
+
     manifest: dict[str, Any] = {
         "status": "failure",
         "revisions": [],
@@ -458,16 +494,21 @@ def _preflight(
                     if root.is_symlink() or not root.is_dir() or root.name.startswith("."):
                         continue
                     try:
-                        candidate = admit_receipt_file(root, spec.receipt_name)
+                        candidate = admit(root, spec.receipt_name, candidate=True)
                         if (
                             candidate.record.source,
                             candidate.record.schema_version,
                             candidate.record.capability_id,
                         ) != (spec.source, spec.schema_version, spec.capability_id):
                             continue
-                        if spec.provider.compatible(candidate) is not True:
+                        if (
+                            measured("hash_bytes_compatible", spec.provider.compatible, candidate)
+                            is not True
+                        ):
                             continue
-                        candidate_coverage = spec.provider.coverage(candidate)
+                        candidate_coverage = measured(
+                            "hash_bytes_coverage", spec.provider.coverage, candidate
+                        )
                         if (candidate_coverage.source, candidate_coverage.schema_version) != (
                             spec.source,
                             spec.schema_version,
@@ -516,7 +557,7 @@ def _preflight(
             expected = (
                 RevisionRecord.model_validate(row["record"]) if replay_rows is not None else None
             )
-            reader = admit_receipt_file(root, spec.receipt_name, expected)
+            reader = admit(root, spec.receipt_name, expected)
             record = reader.record
             if (record.source, record.schema_version, record.capability_id) != (
                 spec.source,
@@ -525,9 +566,12 @@ def _preflight(
             ):
                 raise ValueError("revision identity mismatch")
             compatible = getattr(spec.provider, "compatible", None)
-            if compatible is not None and compatible(reader) is not True:
+            if (
+                compatible is not None
+                and measured("hash_bytes_compatible", compatible, reader) is not True
+            ):
                 raise ValueError("incompatible revision")
-            value = spec.provider.coverage(reader)
+            value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
             if (value.source, value.schema_version) != (spec.source, spec.schema_version) or any(
                 cell.capability_id != spec.capability_id for cell in value.cells
             ):
@@ -572,7 +616,7 @@ def _preflight(
             counters["dispatch_attempts"] = 1
             acquired = spec.provider.acquire(asked)
             for root in acquired:
-                reader = admit_receipt_file(root, spec.receipt_name)
+                reader = admit(root, spec.receipt_name)
                 record = reader.record
                 if (record.source, record.schema_version, record.capability_id) != (
                     spec.source,
@@ -581,9 +625,12 @@ def _preflight(
                 ):
                     raise ValueError("revision identity mismatch")
                 compatible = getattr(spec.provider, "compatible", None)
-                if compatible is not None and compatible(reader) is not True:
+                if (
+                    compatible is not None
+                    and measured("hash_bytes_compatible", compatible, reader) is not True
+                ):
                     raise ValueError("incompatible revision")
-                value = spec.provider.coverage(reader)
+                value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
                 if (value.source, value.schema_version) != (
                     spec.source,
                     spec.schema_version,
