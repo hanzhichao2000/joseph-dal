@@ -244,6 +244,7 @@ contain periods, underscores, and hyphens.
 
 Each priority is checked for compatible closed-week coverage before verified gaps are requested.
 Overlapping cache candidates must agree on each requested overlapping cell's event sequence.
+Two empty sequences agree; an empty sequence and a nonempty sequence conflict.
 A batch provider explicitly trusted by the caller through `trusted_local_providers` can set
 `partition_digest_equivalence = True` on its own class to skip decoding matching whole v2
 partitions. Only opt in with a callable offline scoped decoder and when compatible revisions'

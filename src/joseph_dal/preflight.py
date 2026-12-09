@@ -266,13 +266,18 @@ def _check_cache_overlap(
         with ExitStack() as stack:
             for cell, event in events(stack, left, overlap):
                 pending[cell].append(event)
-        if any(not rows for rows in pending.values()):
-            raise ValueError("missing overlap data")
+        left_nonempty = {cell for cell, rows in pending.items() if rows}
+        right_nonempty: set[CoverageCell] = set()
         with ExitStack() as stack:
             for cell, event in events(stack, right, overlap):
+                right_nonempty.add(cell)
                 rows = pending[cell]
+                if cell not in left_nonempty:
+                    raise ValueError("missing overlap data")
                 if not rows or not rows.popleft() == event:
                     raise ValueError("overlap differs")
+        if left_nonempty != right_nonempty:
+            raise ValueError("missing overlap data")
         if any(pending.values()):
             raise ValueError("overlap differs")
 
@@ -292,6 +297,8 @@ def _check_cache_overlap(
                 lhs = events(stack, left, cells)
                 rhs = events(stack, right, cells)
                 a, b = next(lhs, end), next(rhs, end)
+                if a is end and b is end:
+                    continue
                 if a is end or b is end:
                     raise ValueError("missing overlap data")
                 while a is not end and b is not end:
