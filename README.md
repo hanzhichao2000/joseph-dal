@@ -380,3 +380,61 @@ the bundle before publication.
 Replay with the trusted `RevisionRecord` and `admit_receipt_file`; it verifies
 the bundle locally without a source interpreter or lake. Receipt validation
 and factor coverage do not certify historical availability at a signal cutoff.
+
+### Republishing verified files
+
+`joseph_dal.republication.publish_files` publishes one capability and window at a time.
+The input is an `AdmittedRevision`: `payload` maps its verified file paths to destination
+paths and copies their original bytes unchanged. `metadata` maps distinct destination paths
+to caller-provided bytes, for example a DAL partition manifest or authority lineage. This
+is a file projection, not a decoder or an SDK adapter: a provider must supply payload files
+that actually match the declared DAL schema and its metadata, or project the original data
+before publication. The original source revision remains separate. Independent fragments
+are separate calls with separate destinations and windows; selection still applies the
+existing overlap rules. First-observation records must come from independent acquisition or
+availability evidence, never inferred from the files being verified. A `partitions.json`
+manifest is checked by the existing partition admission; its paths and digests must describe
+exactly the published partitions.
+
+The optional `on_published(destination, record)` callback runs synchronously after the
+atomic publication and verification. An exception reaches the caller; the published entry
+remains available for an idempotent retry, which calls the callback again. Register the entry
+with the cache owner in that callback; this API does not itself maintain an index.
+
+Publish authority lineage as a separate `contract-authority` revision with a metadata file
+made by `authority_lineage(records)`. `load_authority(root, receipt_name, sources,
+lineage_path=...)` admits the authority and checks every source before the caller makes a
+decision. Its `provenance()` returns a receipt and `pinned: false`. Lineage identities contain
+both the content digest and a SHA-256 of the complete canonical `RevisionRecord` serialization,
+including window; whitespace in the raw receipt is not identity. The caller selects and
+admits sources, performs overlap checks, and invokes authority validation before consumption.
+Downstream integrations must record the provenance and enforce this call at the decision boundary.
+
+A minimal file provider can declare its capabilities and be constructed by host discovery:
+
+```python
+import hashlib
+from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
+from joseph_dal.protocols import CapabilityDeclaration
+
+class FileProvider:
+    provider_id = "example"
+    capabilities = (CapabilityDeclaration(capability_id="bars", schema_version="1",
+                                           source="example", history_mode="by_date"),)
+    replay_policy = "idempotent_refetch"
+    transports = ("file",)
+
+    def export(self, capability, window, out_dir):
+        data = b"example"
+        (out_dir / "data").write_bytes(data)
+        files = (RevisionFile(path="data", size=len(data), digest=hashlib.sha256(data).hexdigest()),)
+        return RevisionRecord(capability_id=capability, schema_version="1", source="example",
+            revision_id="example-v1", window=RevisionWindow(start=window.start, end=window.end) if window else None,
+            files=files, content_digest=RevisionRecord.compute_content_digest(capability, "1", "example", files))
+
+    def locate(self, record, root):
+        return root / record.files[0].path
+```
+
+Expose the class through the `joseph_dal.providers` entry-point group. The host constructs it
+without storage arguments; strict-local discovery also requires a trusted file-only registration.
