@@ -105,7 +105,9 @@ returns a `CostRecord` for the exact symbol and trading date with the latest `kn
 the timezone-aware query time. Missing or unavailable cells and conflicting latest records fail
 closed. `fee(symbol, trading_day, at)` remains a compatibility alias, and
 `multiplier(symbol, trading_day, at)` returns the same record's multiplier. `receipt` exposes
-the admitted `RevisionRecord` as the input identity. Each query rechecks the admitted file. Invalid
+the admitted `RevisionRecord` as the input identity. Construction verifies and snapshots the
+admitted revision; later queries serve that snapshot and do not detect disk changes, so published
+revisions must remain immutable (see `docs/provider-contracts/universe-cost-inputs.md`). Invalid
 records fail closed; consumers must not replace errors with zero costs. This `CostRecord` is not the
 older `joseph_api.Fee` interface and consumers must explicitly support its fields.
 
