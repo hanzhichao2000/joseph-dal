@@ -86,5 +86,8 @@ def publish_revision(
         try:
             _publish_no_replace(staging, destination)
         except FileExistsError:
-            return admit_receipt_file(destination, receipt_name, record).record
-        return admit_receipt_file(destination, receipt_name, record).record
+            pass
+        reader = admit_receipt_file(destination, receipt_name, record)
+        for entry in reader.record.files:
+            reader.verify_file(entry.path)
+        return reader.record

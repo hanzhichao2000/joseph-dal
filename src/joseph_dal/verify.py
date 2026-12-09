@@ -9,6 +9,7 @@ import stat
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -19,6 +20,28 @@ from joseph_dal.exceptions import RevisionVerificationError
 
 if TYPE_CHECKING:
     from joseph_dal.partitioned import PartitionManifest
+
+
+# Counters are scoped to a call context, so concurrent preflights do not mix.
+_HASH_COUNTER: ContextVar[list[int] | None] = ContextVar("hash_counter", default=None)
+_ADMITTED: dict[tuple[Path, str], AdmittedRevision] = {}
+_ADMITTED_LOCK = Lock()
+
+
+@contextmanager
+def count_hash_bytes() -> Iterator[list[int]]:
+    count = [0]
+    token = _HASH_COUNTER.set(count)
+    try:
+        yield count
+    finally:
+        _HASH_COUNTER.reset(token)
+
+
+def clear_admission_memo() -> None:
+    """Clear process-local admission evidence; existing readers remain valid."""
+    with _ADMITTED_LOCK:
+        _ADMITTED.clear()
 
 
 def _safe_path(path: str) -> bool:
@@ -88,6 +111,9 @@ def _verified_file(
                         f"revision file {entry.path!r} size or digest mismatch"
                     )
                 digest.update(chunk)
+                counter = _HASH_COUNTER.get()
+                if counter is not None:
+                    counter[0] += len(chunk)
                 if collect:
                     chunks.append(chunk)
             after = os.fstat(fh.fileno())
@@ -204,10 +230,18 @@ def admit_receipt_file(
                 pin = RevisionRecord.model_validate_json(text, strict=True)
             except ValueError as exc:
                 raise RevisionVerificationError(f"invalid revision receipt: {exc}") from exc
-        reader = _admit_revision(root, root_fd, text, pin)
-        if reader.record != pin:
-            raise RevisionVerificationError("revision receipt differs from expected record")
-        return reader
+        key = (root.resolve(), hashlib.sha256(receipt).hexdigest())
+        with _ADMITTED_LOCK:
+            cached = _ADMITTED.get(key)
+            if cached is None or cached._root_identity != _identity(root_fd):
+                cached = _admit_revision(root, root_fd, text, pin)
+                if cached.record != pin:
+                    raise RevisionVerificationError("revision receipt differs from expected record")
+                _ADMITTED[key] = cached
+            if cached.record != pin:
+                raise RevisionVerificationError("revision receipt differs from expected record")
+            # Parsed provider data belongs to this admission, not to the memo.
+            return AdmittedRevision(root, cached.record, cached._identities, cached._root_identity)
     except (OSError, UnicodeError) as exc:
         raise RevisionVerificationError(f"cannot open revision receipt {name!r}: {exc}") from exc
     finally:
