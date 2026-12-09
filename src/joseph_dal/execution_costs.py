@@ -84,7 +84,9 @@ class ExecutionCostInputs:
         ):
             raise ValueError("expected execution-costs revision schema 1")
         self._revision = revision
-        self._read()
+        self._index: dict[tuple[str, date], list[CostRecord]] = {}
+        for row in self._read():
+            self._index.setdefault((row.symbol, row.trading_date), []).append(row)
 
     @property
     def receipt(self) -> RevisionRecord:
@@ -104,11 +106,7 @@ class ExecutionCostInputs:
     def fee(self, symbol: str, trading_day: date, at: datetime) -> CostRecord:
         if at.utcoffset() is None:
             raise ValueError("query time must be timezone-aware")
-        rows = [
-            row
-            for row in self._read()
-            if row.symbol == symbol and row.trading_date == trading_day and row.known_at <= at
-        ]
+        rows = [row for row in self._index.get((symbol, trading_day), ()) if row.known_at <= at]
         if not rows:
             raise ValueError("missing or unavailable execution costs")
         latest = max(row.known_at for row in rows)
