@@ -284,6 +284,27 @@ class _BatchSource:
             )
         return value
 
+    def covered_empty(self, revision: AdmittedRevision) -> frozenset[CoverageCell]:
+        """Return only empty cells attested by this admitted partition manifest."""
+        method = getattr(self.offline, "covered_empty", None)
+        if method is None:
+            return frozenset()
+        try:
+            from joseph_dal.partitioned import read_partition_manifest
+
+            value = method(revision)
+            manifest = read_partition_manifest(revision)
+            coverage = self.coverage(revision)
+            if (
+                not isinstance(value, frozenset)
+                or not value <= manifest.empty_cells
+                or not value <= coverage.cells
+            ):
+                raise ValueError("invalid empty coverage proof")
+            return value
+        except Exception as exc:  # noqa: BLE001
+            raise self._failed("empty coverage proof", exc) from None
+
     def iter_events(
         self, revision: AdmittedRevision, capability: str
     ) -> Iterator[tuple[CoverageCell, datetime, Any]]:

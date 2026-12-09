@@ -55,6 +55,202 @@ def _publish(tmp_path, *batches, name="revision"):
     return destination, record
 
 
+def test_explicit_empty_coverage_round_trip_and_overlap(tmp_path):
+    empty = {(JAN_31, "A"), (FEB_1, "B")}
+
+    def publish(name):
+        root = tmp_path / name
+        record = publish_revision(
+            partitioned.PartitionedExport(
+                "fixture", "1", SCHEMA, [_batch((FEB_1, "A", STAMP, 2))], covered_empty=empty
+            ),
+            "bars",
+            Window(start=JAN_31, end=FEB_1),
+            root,
+            receipt_name="receipt.json",
+        )
+        return admit_receipt_file(root, "receipt.json", record)
+
+    first, second = publish("first"), publish("second")
+    manifest = partitioned.read_partition_manifest(first)
+    expected = frozenset(CoverageCell("bars", day, symbol) for day, symbol in empty)
+    assert manifest.empty_cells == expected
+    assert expected <= manifest.coverage.cells
+    assert (
+        list(partitioned.iter_partitioned_rows(first, cells=expected, columns=("quantity",))) == []
+    )
+    assert (
+        partitioned._proved_overlap_cells(first, second, manifest.coverage.cells)
+        == manifest.coverage.cells
+    )
+
+
+@pytest.mark.parametrize(
+    "empty",
+    [
+        [(JAN_31, "A"), (JAN_31, "A")],
+        [(JAN_31 - timedelta(days=1), "A")],
+        [(JAN_31, 1)],
+    ],
+)
+def test_explicit_empty_rejects_invalid_cells(tmp_path, empty):
+    with pytest.raises(ValueError):
+        publish_revision(
+            partitioned.PartitionedExport("fixture", "1", SCHEMA, [], covered_empty=empty),
+            "bars",
+            Window(start=JAN_31, end=FEB_1),
+            tmp_path / "revision",
+            receipt_name="receipt.json",
+        )
+
+
+def test_explicit_empty_rejects_populated_cell(tmp_path):
+    with pytest.raises(ValueError, match="has rows"):
+        publish_revision(
+            partitioned.PartitionedExport(
+                "fixture",
+                "1",
+                SCHEMA,
+                [_batch((JAN_31, "A", STAMP, 2))],
+                covered_empty=[(JAN_31, "A")],
+            ),
+            "bars",
+            Window(start=JAN_31, end=FEB_1),
+            tmp_path / "revision",
+            receipt_name="receipt.json",
+        )
+
+
+def test_batch_source_verifies_empty_proof_against_admitted_manifest(tmp_path):
+    from joseph_dal.batch import _BatchSource
+    from joseph_dal.exceptions import DalHostError
+
+    cell = CoverageCell("bars", JAN_31, "A")
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport("fixture", "1", SCHEMA, [], covered_empty=[(JAN_31, "A")]),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+
+    class Provider:
+        provider_id = "fixture"
+        transports = ("file",)
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="bars", source="fixture", schema_version="1", history_mode="by_date"
+            ),
+        )
+        proof = frozenset({cell})
+
+        @staticmethod
+        def covered_empty(revision):
+            return Provider.proof
+
+        @staticmethod
+        def coverage(revision):
+            return partitioned.read_partition_manifest(revision).coverage
+
+    module = ModuleType("plugin")
+    module.DAL_PROVIDERS = {"fixture": Provider}
+    registration = discover_batch_providers([module])["fixture"]
+    source = _BatchSource(
+        registration, Provider.capabilities[0], "strict_local", tmp_path, tmp_path
+    )
+    assert source.covered_empty(revision) == frozenset({cell})
+    Provider.proof = frozenset({CoverageCell("bars", FEB_1, "A")})
+    with pytest.raises(DalHostError, match="empty coverage proof"):
+        source.covered_empty(revision)
+    Provider.proof = frozenset({cell})
+    (root / "partitions.json").write_text("{}")
+    with pytest.raises(DalHostError, match="empty coverage proof"):
+        source.covered_empty(revision)
+
+
+def test_receipt_bound_empty_claim_with_rows_is_rejected(tmp_path):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    manifest = json.loads((root / "partitions.json").read_text())
+    manifest["empty_cells"] = [[JAN_31.isoformat(), "A"]]
+    pin = _rewrite_pinned_manifest(root, record, json.dumps(manifest).encode())
+    revision = admit_receipt_file(root, "receipt.json", pin)
+    for _ in range(2):
+        with pytest.raises(RevisionVerificationError, match="empty coverage cell has rows"):
+            partitioned.read_partition_manifest(revision)
+
+    # A first scoped read cannot bypass a false claim in another partition.
+    second_root, second_record = _publish(
+        tmp_path, _batch((JAN_31, "A", STAMP, 1), (FEB_1, "B", STAMP, 2)), name="second"
+    )
+    other_manifest = json.loads((second_root / "partitions.json").read_text())
+    other_manifest["empty_cells"] = [[FEB_1.isoformat(), "B"]]
+    second_pin = _rewrite_pinned_manifest(
+        second_root, second_record, json.dumps(other_manifest).encode()
+    )
+    second = admit_receipt_file(second_root, "receipt.json", second_pin)
+    with pytest.raises(RevisionVerificationError, match="empty coverage cell has rows"):
+        list(
+            partitioned.iter_partitioned_rows(
+                second, cells=frozenset({CoverageCell("bars", JAN_31, "A")}), columns=()
+            )
+        )
+
+
+def test_scoped_reads_verify_selected_empty_partition_and_global_proof_rechecks_all(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((FEB_1, "A", STAMP, 2))],
+            covered_empty=[(JAN_31, "A"), (FEB_1, "B")],
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    partitioned.read_partition_manifest(revision)  # First admission checks all empty proofs.
+    opened = []
+    original_verify = revision.verify_file
+    original_open = revision.open_verified
+
+    def track_verify(path):
+        opened.append(path)
+        return original_verify(path)
+
+    def track_open(path):
+        opened.append(path)
+        return original_open(path)
+
+    monkeypatch.setattr(revision, "verify_file", track_verify)
+    monkeypatch.setattr(revision, "open_verified", track_open)
+    selected = frozenset({CoverageCell("bars", JAN_31, "A")})
+    assert list(partitioned.iter_partitioned_rows(revision, cells=selected, columns=())) == []
+    assert "partitions/2025-01.parquet" in opened
+    assert "partitions/2025-02.parquet" not in opened
+
+    # Public manifest proof verifies all empty partitions, including unselected ones.
+    part = root / "partitions/2025-02.parquet"
+    with part.open("r+b") as stream:
+        stream.write(b"BROK")
+    with pytest.raises(RevisionVerificationError):
+        partitioned.read_partition_manifest(revision)
+
+    # A selected partition must likewise remain receipt-verified on every scoped read.
+    part = root / "partitions/2025-01.parquet"
+    with part.open("r+b") as stream:
+        stream.write(b"BROK")
+    with pytest.raises(RevisionVerificationError):
+        list(partitioned.iter_partitioned_rows(revision, cells=selected, columns=()))
+
+
 def test_partitioned_manifest_reports_exact_coverage_without_opening_data(tmp_path, monkeypatch):
     root, record = _publish(
         tmp_path,

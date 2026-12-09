@@ -211,6 +211,14 @@ Supply Arrow record batches in nondecreasing calendar-month order. After admissi
 `iter_partitioned_rows(revision, cells=..., columns=...)` reads only the requested cells and
 projects the requested columns. The layout version is separate from the provider's schema version.
 
+An exporter can pass `covered_empty` as `(day, symbol)` pairs for cells known to have no rows.
+They appear in coverage, including in otherwise empty months, and are recorded separately in the
+receipt-hashed manifest as `read_partition_manifest(revision).empty_cells`. A row in an explicitly
+empty cell is an error. Readers predating this optional manifest field cannot read such revisions;
+the current reader continues to read existing revisions. An offline provider can expose
+`covered_empty(revision)` returning a frozenset of those cells; batch forwarding verifies it against
+the admitted manifest and provider coverage. Consumers must intersect proof with their own scope.
+
 ### Scoped batch preflight
 
 `discover_providers()` uses installed entry points for eager discovery. For Batch,

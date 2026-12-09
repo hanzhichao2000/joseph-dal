@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from collections.abc import Generator, Iterable
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -42,6 +43,7 @@ class Partition:
 class PartitionManifest:
     coverage: Coverage
     partitions: tuple[Partition, ...]
+    empty_cells: frozenset[CoverageCell] = frozenset()
 
 
 def _partition_path(day: date) -> str:
@@ -109,7 +111,8 @@ def _parse_partition_manifest(data: bytes, record: RevisionRecord) -> PartitionM
     raw = json.loads(data, object_pairs_hook=_unique_object)
     if (
         not isinstance(raw, dict)
-        or raw.keys() != {"format_version", "partitions"}
+        or raw.keys()
+        not in ({"format_version", "partitions"}, {"format_version", "partitions", "empty_cells"})
         or type(raw["format_version"]) is not int
         or raw["format_version"] != _FORMAT_VERSION
         or not isinstance(raw["partitions"], list)
@@ -120,19 +123,51 @@ def _parse_partition_manifest(data: bytes, record: RevisionRecord) -> PartitionM
     if files or any(left.end >= right.start for left, right in pairwise(parts)):
         raise ValueError("partition list does not match receipt or is out of order")
     cells = frozenset(cell for part in parts for cell in part.cells)
-    return PartitionManifest(Coverage(record.source, record.schema_version, cells, True), parts)
+    empty: set[CoverageCell] = set()
+    entries = raw.get("empty_cells", [])
+    if not isinstance(entries, list):
+        raise TypeError("invalid empty coverage")
+    for pair in entries:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("invalid empty cell")
+        day, symbol = _date(pair[0]), pair[1]
+        if symbol is not None and not isinstance(symbol, str):
+            raise ValueError("invalid empty cell symbol")
+        cell = CoverageCell(record.capability_id, day, symbol)
+        if cell in empty or cell not in cells:
+            raise ValueError("duplicate or uncovered empty cell")
+        empty.add(cell)
+    return PartitionManifest(
+        Coverage(record.source, record.schema_version, cells, True), parts, frozenset(empty)
+    )
 
 
 def read_partition_manifest(revision: AdmittedRevision) -> PartitionManifest:
-    """Reverify the pinned manifest and reuse parsing only within this admission."""
+    """Return the manifest with all empty proofs reverified against the pinned files."""
+    return _read_partition_manifest(revision, verify_empty=True)
+
+
+def _read_partition_manifest(
+    revision: AdmittedRevision, *, verify_empty: bool
+) -> PartitionManifest:
     try:
         with revision._partition_manifest_lock:
             record = revision.record
             cached = revision._partition_manifest
             if cached is not None and cached[0] is record:
                 revision.verify_file(_MANIFEST_PATH)
+                if verify_empty:
+                    for part in cached[1].partitions:
+                        if part.cells & cached[1].empty_cells:
+                            revision.verify_file(part.path)
                 return cached[1]
             manifest = _parse_partition_manifest(revision.read_bytes(_MANIFEST_PATH), record)
+            for part in manifest.partitions:
+                empty = part.cells & manifest.empty_cells
+                if empty:
+                    with closing(_iter_partition_rows(revision, part, empty, (), 4096)) as rows:
+                        if next(rows, None) is not None:
+                            raise ValueError("empty coverage cell has rows")
             revision._partition_manifest = record, manifest
             return manifest
     except (RevisionVerificationError, ValueError, TypeError, RecursionError) as exc:
@@ -215,13 +250,31 @@ class _MonthWriter:
 
 
 def _write_partitions(
-    out_dir: Path, window: Window | None, schema: pa.Schema, batches: Iterable[pa.RecordBatch]
+    out_dir: Path,
+    window: Window | None,
+    schema: pa.Schema,
+    batches: Iterable[pa.RecordBatch],
+    covered_empty: Iterable[tuple[date, str | None]],
 ) -> tuple[RevisionFile, ...]:
     (out_dir / "partitions").mkdir()
     writer: _MonthWriter | None = None
     last_stamp: datetime | None = None
     files: list[RevisionFile] = []
     parts: list[dict[str, object]] = []
+    empty: set[tuple[date, str | None]] = set()
+    for day, symbol in covered_empty:
+        if (
+            type(day) is not date
+            or not _in_window(day, window)
+            or (symbol is not None and not isinstance(symbol, str))
+        ):
+            raise ValueError("invalid empty coverage cell")
+        if (day, symbol) in empty:
+            raise ValueError("duplicate empty coverage cell")
+        empty.add((day, symbol))
+    by_path: dict[str, list[tuple[date, str | None]]] = {}
+    for day, symbol in empty:
+        by_path.setdefault(_partition_path(day), []).append((day, symbol))
 
     def finish_month(month: _MonthWriter) -> None:
         month.writer.close()
@@ -245,6 +298,8 @@ def _write_partitions(
                 day, symbol, stamp = day.as_py(), symbol.as_py(), stamp.as_py()
                 if day is None or not _in_window(day, window) or stamp is None:
                     raise ValueError("missing key or trading day outside the requested window")
+                if (day, symbol) in empty:
+                    raise ValueError("empty coverage cell has rows")
                 path = _partition_path(day)
                 if writer is None or writer.path != path:
                     if writer is not None:
@@ -255,6 +310,8 @@ def _write_partitions(
                         previous, writer = writer, None
                         finish_month(previous)
                     writer = _MonthWriter(out_dir, day, schema)
+                    for empty_day, empty_symbol in by_path.pop(path, []):
+                        writer.include(empty_day, empty_symbol)
                     start = i
                 if last_stamp is not None and stamp < last_stamp:
                     raise ValueError("partitioned event timestamps must be nondecreasing")
@@ -265,11 +322,25 @@ def _write_partitions(
         if writer is not None:
             previous, writer = writer, None
             finish_month(previous)
+        for remaining in by_path.values():
+            month = _MonthWriter(out_dir, remaining[0][0], schema)
+            for day, symbol in remaining:
+                month.include(day, symbol)
+            finish_month(month)
     finally:
         if writer is not None:
             writer.writer.close()
+    parts.sort(key=lambda part: str(part["path"]))
+    manifest: dict[str, Any] = {"format_version": _FORMAT_VERSION, "partitions": parts}
+    if empty:
+        manifest["empty_cells"] = [
+            [day.isoformat(), symbol]
+            for day, symbol in sorted(
+                empty, key=lambda item: (item[0], item[1] is not None, item[1] or "")
+            )
+        ]
     (out_dir / _MANIFEST_PATH).write_text(
-        json.dumps({"format_version": _FORMAT_VERSION, "partitions": parts}, separators=(",", ":")),
+        json.dumps(manifest, separators=(",", ":")),
         encoding="utf-8",
     )
     files.append(_file_entry(out_dir, _MANIFEST_PATH))
@@ -284,10 +355,11 @@ class PartitionedExport:
     schema_version: str
     schema: pa.Schema
     batches: Iterable[pa.RecordBatch]
+    covered_empty: Iterable[tuple[date, str | None]] = ()
 
     def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
         _check_schema(self.schema)
-        files = _write_partitions(out_dir, window, self.schema, self.batches)
+        files = _write_partitions(out_dir, window, self.schema, self.batches, self.covered_empty)
         digest = RevisionRecord.compute_content_digest(
             capability, self.schema_version, self.source, files
         )
@@ -442,7 +514,7 @@ def iter_partitioned_rows(
         raise ValueError("batch_size must be positive")
     if not cells:
         return
-    for part in read_partition_manifest(revision).partitions:
+    for part in _read_partition_manifest(revision, verify_empty=False).partitions:
         matching = part.cells & cells
         if matching:
             yield from _iter_partition_rows(revision, part, matching, columns, batch_size)
