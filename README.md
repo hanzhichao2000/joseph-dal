@@ -221,6 +221,17 @@ the current reader continues to read existing revisions. An offline provider can
 `covered_empty(revision)` returning a frozenset of those cells; batch forwarding verifies it against
 the admitted manifest and provider coverage. Consumers must intersect proof with their own scope.
 
+An exporter may supply `first_observed` as a mapping from coverage subject to
+`(source_day, clock_mode, window_day)`, using acquisition or availability records rather than
+exported rows. `source_day` is the first source observation; `window_day` is the independent first
+observation inside the revision window and is required when `source_day` precedes that window,
+otherwise it is `None`. The manifest binds the records and window to the receipt digest. Admission
+compares each recorded day with the first event day in the verified partitions. Manifest coverage
+and empty proofs exclude subjects with missing or disagreeing evidence, and exclude empty cells on
+or after the source day, even if the first event inside the window is later. Legacy manifests retain their existing behavior; readers predating the
+field cannot read revisions containing it. Providers must use the manifest coverage and empty proof
+for this validation to govern their own coverage declarations.
+
 ### Scoped batch preflight
 
 `discover_providers()` uses installed entry points for eager discovery. For Batch,

@@ -1207,3 +1207,244 @@ def test_replaced_file_fails_verification_with_reuse(tmp_path):
     with pytest.raises(RevisionVerificationError, match="replaced"):
         cursor.peek()
     cursor.close()
+
+
+def test_first_observed_records_are_receipt_bound_and_independent_of_partitions(tmp_path):
+    def publish(name, day, clock):
+        root = tmp_path / name
+        record = publish_revision(
+            partitioned.PartitionedExport(
+                "fixture",
+                "1",
+                SCHEMA,
+                [_batch((FEB_1, "A", STAMP, 2))],
+                first_observed={"A": (day, clock, None)},
+            ),
+            "bars",
+            Window(start=JAN_31, end=FEB_1),
+            root,
+            receipt_name="receipt.json",
+        )
+        manifest = partitioned.read_partition_manifest(
+            admit_receipt_file(root, "receipt.json", record)
+        )
+        return root, record, manifest
+
+    first, first_record, first_manifest = publish("first", JAN_31, "historical")
+    second, second_record, second_manifest = publish("second", FEB_1, "historical")
+    third, third_record, _ = publish("third", JAN_31, "snapshot")
+    assert first_manifest.first_observed == (("A", JAN_31, "historical", None),)
+    assert second_manifest.first_observed == (("A", FEB_1, "historical", None),)
+    assert (
+        len(
+            {first_record.content_digest, second_record.content_digest, third_record.content_digest}
+        )
+        == 3
+    )
+    assert (
+        (first / "partitions/2025-02.parquet").read_bytes()
+        == (second / "partitions/2025-02.parquet").read_bytes()
+        == (third / "partitions/2025-02.parquet").read_bytes()
+    )
+
+
+def test_legacy_manifest_has_no_first_observed_record(tmp_path):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    manifest = partitioned.read_partition_manifest(admit_receipt_file(root, "receipt.json", record))
+    assert manifest.first_observed is None
+
+
+@pytest.mark.parametrize(
+    ("record", "event_day", "expected"),
+    [
+        ((FEB_1, "clock", None), FEB_1, True),
+        ((JAN_31 - timedelta(days=1), "clock", FEB_1), FEB_1, True),
+        ((JAN_31 - timedelta(days=1), "clock", JAN_31), FEB_1, False),
+        ((JAN_31 - timedelta(days=1), "clock", None), FEB_1, False),
+        ((JAN_31, "clock", None), FEB_1, False),
+        (None, FEB_1, False),
+    ],
+)
+def test_first_observation_filters_coverage_on_admission(tmp_path, record, event_day, expected):
+    evidence = {"A": record} if record else {}
+    root = tmp_path / "revision"
+    pin = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((event_day, "A", STAMP, 2))],
+            covered_empty=[(JAN_31, "A")],
+            first_observed=evidence,
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", pin)
+    manifest = partitioned.read_partition_manifest(revision)
+    cell = CoverageCell("bars", JAN_31, "A")
+    empty_expected = expected and record is not None and record[0] > JAN_31
+    assert (cell in manifest.coverage.cells) is empty_expected
+    assert (cell in manifest.empty_cells) is empty_expected
+    assert (CoverageCell("bars", FEB_1, "A") in manifest.coverage.cells) is expected
+
+
+def test_first_observation_window_bound_to_receipt(tmp_path):
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((FEB_1, "A", STAMP, 2))],
+            first_observed={"A": (FEB_1, "clock", None)},
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    changed = record.model_copy(update={"window": RevisionWindow(start=FEB_1, end=FEB_1)})
+    (root / "receipt.json").write_text(changed.to_json())
+    with pytest.raises(RevisionVerificationError, match="first observed window"):
+        admit_receipt_file(root, "receipt.json", changed)
+
+
+def test_first_observation_restricts_each_subject_independently(tmp_path):
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((FEB_1, "A", STAMP, 1), (FEB_1, "B", STAMP, 2))],
+            covered_empty=[(JAN_31, "A"), (JAN_31, "B")],
+            first_observed={"A": (FEB_1, "clock", None)},
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    manifest = partitioned.read_partition_manifest(admit_receipt_file(root, "receipt.json", record))
+    assert manifest.coverage.cells == frozenset(
+        {CoverageCell("bars", JAN_31, "A"), CoverageCell("bars", FEB_1, "A")}
+    )
+    assert manifest.empty_cells == frozenset({CoverageCell("bars", JAN_31, "A")})
+
+
+def test_first_observation_rejects_partition_truncated_after_publication(tmp_path):
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((FEB_1, "A", STAMP, 1))],
+            first_observed={"A": (FEB_1, "clock", None)},
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    path = root / "partitions/2025-02.parquet"
+    path.write_bytes(path.read_bytes()[:-10])
+    with pytest.raises(RevisionVerificationError, match="size or digest mismatch"):
+        admit_receipt_file(root, "receipt.json", record)
+
+
+def test_first_observation_cached_read_rechecks_its_witness(tmp_path):
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((FEB_1, "A", STAMP, 1))],
+            covered_empty=[(JAN_31, "A")],
+            first_observed={"A": (FEB_1, "clock", None)},
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    path = root / "partitions/2025-02.parquet"
+    replacement = tmp_path / "witness-replacement"
+    replacement.write_bytes(path.read_bytes())
+    os.replace(replacement, path)
+    with pytest.raises(RevisionVerificationError):
+        list(
+            partitioned.iter_partitioned_rows(
+                revision, cells=frozenset({CoverageCell("bars", JAN_31, "A")}), columns=()
+            )
+        )
+
+
+def test_first_observation_scoped_read_skips_unrelated_month(tmp_path, monkeypatch):
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((JAN_31, "A", STAMP, 1), (FEB_1, "A", STAMP, 2))],
+            first_observed={"A": (JAN_31, "clock", None)},
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    seen = []
+    verify, open_verified = revision.verify_file, revision.open_verified
+
+    def track_verify(path):
+        seen.append(path)
+        return verify(path)
+
+    def track_open(path):
+        seen.append(path)
+        return open_verified(path)
+
+    monkeypatch.setattr(revision, "verify_file", track_verify)
+    monkeypatch.setattr(revision, "open_verified", track_open)
+    cells = frozenset({CoverageCell("bars", JAN_31, "A")})
+    for _ in range(2):
+        assert len(list(partitioned.iter_partitioned_rows(revision, cells=cells, columns=()))) == 1
+    assert "partitions/2025-01.parquet" in seen
+    assert "partitions/2025-02.parquet" not in seen
+    assert seen.count("partitions.json") == 2
+    path = root / "partitions/2025-01.parquet"
+    replacement = tmp_path / "selected-replacement"
+    replacement.write_bytes(path.read_bytes())
+    os.replace(replacement, path)
+    with pytest.raises(RevisionVerificationError):
+        list(partitioned.iter_partitioned_rows(revision, cells=cells, columns=()))
+
+
+def test_first_observation_full_read_still_checks_unrelated_month(tmp_path):
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((JAN_31, "A", STAMP, 1), (FEB_1, "A", STAMP, 2))],
+            first_observed={"A": (JAN_31, "clock", None)},
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    path = root / "partitions/2025-02.parquet"
+    path.write_bytes(path.read_bytes()[:-10])
+    with pytest.raises(RevisionVerificationError, match="size or digest mismatch"):
+        partitioned.read_partition_manifest(revision)

@@ -159,7 +159,17 @@ def _admit_revision(
             raise RevisionVerificationError(f"revision pin mismatch: {field}")
     _validate_record(record)
     identities = {entry.path: _read(root_fd, entry)[1] for entry in record.files}
-    return AdmittedRevision(root, record, identities, _identity(root_fd))
+    revision = AdmittedRevision(root, record, identities, _identity(root_fd))
+    if any(entry.path == "partitions.json" for entry in record.files):
+        try:
+            manifest = json.loads(revision.read_bytes("partitions.json"))
+        except (ValueError, UnicodeDecodeError):
+            manifest = None  # Legacy manifests retain their existing admission behavior.
+        if isinstance(manifest, dict) and "first_observed" in manifest:
+            from joseph_dal.partitioned import read_partition_manifest
+
+            read_partition_manifest(revision)
+    return revision
 
 
 def _bounded_regular_read(fd: int, limit: int) -> bytes:
