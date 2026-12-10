@@ -644,3 +644,184 @@ def test_explicit_replay_does_not_reuse_candidate_memo(plugins, tmp_path):
         replay.manifest["host_counters"]["hash_bytes_admission"]
         == automatic.manifest["host_counters"]["hash_bytes_admission"]
     )
+
+
+def test_published_only_selects_verified_fragments_and_never_acquires(tmp_path, plugins):
+    modules, calls = plugins
+    base = modules[0].DAL_PROVIDERS["preferred"]
+    seen = []
+
+    class Published(base):
+        transports = ("file",)
+        published_only = True
+
+        @staticmethod
+        def closed_week_before_for_revision(revision):
+            seen.append(revision.record.revision_id)
+            return date(2024, 1, 8)
+
+        def acquire(self, demand, *, target_dir):
+            pytest.fail("published-only provider acquired")
+
+    module = _module("published", {"preferred": Published})
+    cache = tmp_path / "cache"
+    _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    _publish(_namespace(cache, "preferred"), "preferred", {OTHER})
+    regs = discover_batch_providers([module])
+    _, result = select_preflight(
+        {CELL, OTHER}, ["preferred"], regs, work_dir=tmp_path / "run", cache_dir=cache
+    )
+    assert len(result.revisions) == 2
+    assert len(seen) == 2
+    assert not calls
+    with pytest.raises(GapError):
+        select_preflight(
+            {CoverageCell("daily", date(2024, 1, 4), "A")},
+            ["preferred"],
+            regs,
+            work_dir=tmp_path / "missing",
+            cache_dir=cache,
+        )
+    assert not calls
+
+
+@pytest.mark.parametrize("boundary", [None, "2024-01-08", datetime(2024, 1, 8)])
+def test_published_only_invalid_boundary_fails_closed(tmp_path, plugins, boundary):
+    base = plugins[0][0].DAL_PROVIDERS["preferred"]
+
+    class Published(base):
+        transports = ("file",)
+        published_only = True
+
+        @staticmethod
+        def closed_week_before_for_revision(revision):
+            return boundary
+
+    cache = tmp_path / "cache"
+    _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    regs = discover_batch_providers([_module("published", {"preferred": Published})])
+    with pytest.raises(ValueError, match="reliable closed week"):
+        select_preflight({CELL}, ["preferred"], regs, work_dir=tmp_path / "run", cache_dir=cache)
+
+
+def test_rejected_environment_names_before_activation(tmp_path, plugins, monkeypatch):
+    base = plugins[0][0].DAL_PROVIDERS["preferred"]
+
+    class Rejected(base):
+        rejected_environment_names = ("OLD_SETTING",)
+
+    module = _module("rejected", {"preferred": Rejected})
+    monkeypatch.setenv("OLD_SETTING", "secret-canary")
+    with pytest.raises(ProviderDiscoveryError, match="OLD_SETTING") as exc:
+        discover_batch_providers([module])
+    assert "secret-canary" not in str(exc.value)
+    monkeypatch.delenv("OLD_SETTING")
+    with pytest.raises(ProviderDiscoveryError, match="OLD_SETTING") as exc:
+        discover_batch_providers([module], offline_config={"OLD_SETTING": "secret-canary"})
+    assert "secret-canary" not in str(exc.value)
+    assert not plugins[1]
+
+
+def test_partial_preflight_is_verified_and_never_dispatches(tmp_path, plugins):
+    base = plugins[0][0].DAL_PROVIDERS["preferred"]
+
+    class FileProvider(base):
+        transports = ("file",)
+
+        def acquire(self, demand, *, target_dir):
+            raise GapError(demand)
+
+    module = _module("file", {"preferred": FileProvider})
+    regs = discover_batch_providers([module])
+    cache = tmp_path / "cache"
+    _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    _, result = select_preflight(
+        {CELL, OTHER},
+        ["preferred"],
+        regs,
+        work_dir=tmp_path / "partial",
+        cache_dir=cache,
+        allow_partial=True,
+    )
+    assert result.gaps == {OTHER}
+    assert result.manifest["status"] == "partial"
+    assert result.revisions[0].scope == {CELL}
+    assert not (tmp_path / "partial" / "manifest.json").exists()
+    _, empty = select_preflight(
+        {OTHER},
+        ["preferred"],
+        regs,
+        work_dir=tmp_path / "empty",
+        cache_dir=cache,
+        allow_partial=True,
+    )
+    assert empty.gaps == {OTHER}
+    assert not empty.revisions
+    with pytest.raises(GapError):
+        select_preflight(
+            {CELL, OTHER}, ["preferred"], regs, work_dir=tmp_path / "default", cache_dir=cache
+        )
+
+
+def test_partial_preflight_rejects_invalid_modes(tmp_path, plugins):
+    modules, _ = plugins
+    regs = discover_batch_providers(modules)
+    with pytest.raises(ValueError, match="partial preflight"):
+        select_preflight({CELL}, ["preferred"], regs, work_dir=tmp_path, allow_partial=True)
+    with pytest.raises(ValueError, match="partial preflight"):
+        select_preflight(
+            {CELL}, ["preferred", "secondary"], regs, work_dir=tmp_path, allow_partial=True
+        )
+
+    class FileProvider(modules[0].DAL_PROVIDERS["preferred"]):
+        transports = ("file",)
+
+    regs = discover_batch_providers([_module("file", {"preferred": FileProvider})])
+    with pytest.raises(ValueError, match="partial preflight"):
+        select_preflight(
+            {CELL},
+            ["preferred"],
+            regs,
+            work_dir=tmp_path,
+            revisions=(tmp_path,),
+            allow_partial=True,
+        )
+
+
+def test_published_only_requires_revision_boundary_method(tmp_path, plugins):
+    class Published(plugins[0][0].DAL_PROVIDERS["preferred"]):
+        transports = ("file",)
+        published_only = True
+
+    regs = discover_batch_providers([_module("published", {"preferred": Published})])
+    with pytest.raises(ProviderDiscoveryError, match="closed_week_before_for_revision"):
+        select_preflight({CELL}, ["preferred"], regs, work_dir=tmp_path, cache_dir=tmp_path / "c")
+
+
+def test_partial_checks_overlapping_candidates(tmp_path, plugins):
+    class FileProvider(plugins[0][0].DAL_PROVIDERS["preferred"]):
+        transports = ("file",)
+
+    cache = tmp_path / "cache"
+    root = _namespace(cache, "preferred")
+    _publish(root, "preferred", {CELL})
+    pin = revision(root / "conflict", [CELL.day.isoformat()], source="preferred")
+    (pin.root / "receipt.json").write_text(pin.receipt)
+
+    # A different verified event for the same covered cell.
+    class Conflict(FileProvider):
+        @staticmethod
+        def iter_events(revision, capability):
+            for cell, timestamp, value in FileProvider.iter_events(revision, capability):
+                yield cell, timestamp, (revision.record.revision_id, value)
+
+    regs = discover_batch_providers([_module("file", {"preferred": Conflict})])
+    with pytest.raises(ValueError, match="overlap conflict"):
+        select_preflight(
+            {CELL, OTHER},
+            ["preferred"],
+            regs,
+            work_dir=tmp_path / "run",
+            cache_dir=cache,
+            allow_partial=True,
+        )

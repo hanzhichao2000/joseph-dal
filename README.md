@@ -278,6 +278,24 @@ static or class method. `open_stream` prefers it and passes the exact admitted c
 `iter_events`. DAL filters both decoders' output to the admitted cells and does not retry the
 legacy decoder if a scoped decoder fails.
 
+A file-only batch provider may opt in to `published_only = True`. Automatic
+`local_first` selection then reads only published cache revisions and reports gaps
+without acquisition. Instead of `closed_week_before()`, it supplies
+`closed_week_before_for_revision(revision) -> date` as an offline method. The
+host calls it for each individually verified, compatible candidate and admits only
+covered dates strictly before that candidate's cutoff. A missing or invalid cutoff
+fails closed. Explicit replay and strict-local rules are unchanged.
+
+For one file-only provider, automatic selection also accepts `allow_partial=True`.
+It returns verified available scopes and `PreflightResult.gaps` without acquiring
+missing cells. A result with gaps has manifest status `partial` and is not saved
+as a replay manifest. The default retains whole-demand selection and fallback.
+
+A provider may declare `rejected_environment_names` as a tuple of uppercase
+environment field names. Discovery rejects a declared name present in the process
+environment or explicit `offline_config`, without reading or displaying its value.
+This check runs before provider activation or credential resolution.
+
 Batch cache directories are scoped to provider IDs even when providers declare the same
 source, schema, and capability. Each namespace is `<cache_dir>/provider-<SHA-256-of-provider-id>`
 and cannot be a symlink. Provider IDs start with an ASCII letter or digit and may also

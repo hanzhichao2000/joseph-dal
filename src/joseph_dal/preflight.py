@@ -222,6 +222,7 @@ class PreflightResult:
     revisions: tuple[Any, ...]
     journal: list[dict[str, Any]]
     manifest: dict[str, Any]
+    gaps: frozenset[CoverageCell] = frozenset()
 
 
 def _check_cache_overlap(
@@ -319,7 +320,11 @@ def preflight(demand: Iterable[CoverageCell], source: SourceSpec | Any) -> Prefl
 
 
 def _preflight(
-    demand: Iterable[CoverageCell], source: SourceSpec | Any, cache_dir: Path | None = None
+    demand: Iterable[CoverageCell],
+    source: SourceSpec | Any,
+    cache_dir: Path | None = None,
+    *,
+    allow_partial: bool = False,
 ) -> PreflightResult:
     from types import SimpleNamespace
 
@@ -484,10 +489,12 @@ def _preflight(
         ):
             from datetime import date
 
-            authority = getattr(spec.provider, "closed_week_before", None)
-            boundary = authority() if authority is not None else None
-            if type(boundary) is not date:
-                raise ValueError("reliable closed week boundary required")
+            published_only = getattr(spec.provider, "published_only", False) is True
+            if not published_only:
+                authority = getattr(spec.provider, "closed_week_before", None)
+                boundary = authority() if authority is not None else None
+                if type(boundary) is not date:
+                    raise ValueError("reliable closed week boundary required")
             if any(cell.day is None for cell in requested):
                 raise ValueError("cache requires dated demand")
             candidates: list[tuple[Path, AdmittedRevision, frozenset[CoverageCell]]] = []
@@ -560,6 +567,12 @@ def _preflight(
                     if root not in loaded and load_candidate(root) is None:
                         continue
                     candidate, cells = loaded[root]
+                    if published_only:
+                        authority = getattr(spec.provider, "closed_week_before_for_revision", None)
+                        boundary = authority(candidate) if callable(authority) else None
+                        if type(boundary) is not date:
+                            raise ValueError("reliable closed week boundary required")
+                    assert boundary is not None
                     eligible = frozenset(
                         c for c in cells & requested if c.day is not None and c.day < boundary
                     )
@@ -633,7 +646,12 @@ def _preflight(
                 )
         if remaining and replay_rows is not None:
             raise GapError(remaining)
-        if remaining and spec.read_policy != "strict_local" and spec.on_gap == "dispatch":
+        if (
+            remaining
+            and not allow_partial
+            and spec.read_policy != "strict_local"
+            and spec.on_gap == "dispatch"
+        ):
             if spec.work_dir is None:
                 raise ValueError("work_dir required for acquisition")
             spec.work_dir.mkdir(parents=True, exist_ok=True)
@@ -698,22 +716,22 @@ def _preflight(
             pending_request = None
             durable.outcome(run_id, "request", cast(Iterable[Cell], asked - remaining))
             journal = durable.events()
-        if remaining:
+        if remaining and not allow_partial:
             raise GapError(remaining)
         if spec.read_policy == "strict_local":
             if not _strict_local_counts_valid(counters):
                 raise ValueError("strict-local host counts unavailable or nonzero")
             manifest["strict_local_zero_host_live"] = True
-        manifest["status"] = "success"
+        manifest["status"] = "partial" if remaining else "success"
         manifest["gaps"] = _cells(remaining)
-        if spec.work_dir is not None:
+        if spec.work_dir is not None and not remaining:
             spec.work_dir.mkdir(parents=True, exist_ok=True)
             _persist(spec.work_dir / "manifest.json", manifest)
         print(
             f"preflight verified={len(requested - remaining)} remaining={len(remaining)}",
             file=sys.stderr,
         )
-        return PreflightResult(tuple(scoped), journal, manifest)
+        return PreflightResult(tuple(scoped), journal, manifest, frozenset(remaining))
     except BaseException as exc:
         verified: set[CoverageCell] = set()
         verified_rows = []
