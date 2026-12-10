@@ -7,10 +7,11 @@ import json
 import os
 import stat
 from collections import OrderedDict
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime
+from itertools import groupby
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -27,6 +28,9 @@ if TYPE_CHECKING:
 # modification time, change time, inode and device.
 FileIdentity = tuple[int, int, int, int, int]
 _FULL_VERIFICATION = "JOSEPH_DAL_FULL_VERIFICATION"
+_REPLAY_VERIFICATION: ContextVar[_ReplayVerification | None] = ContextVar(
+    "replay_verification", default=None
+)
 
 # Counters are scoped to a call context, so concurrent preflights do not mix.
 _HASH_COUNTER: ContextVar[list[int] | None] = ContextVar("hash_counter", default=None)
@@ -146,17 +150,39 @@ def _recorded_identity(signature: tuple[int, int, int, int, int, int]) -> FileId
     return (size, mtime_ns, ctime_ns, inode, device)
 
 
+@contextmanager
+def _relative_directory(root_fd: int, directory: str) -> Iterator[int]:
+    fd = root_fd
+    try:
+        if directory:
+            for part in directory.split("/"):
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                if fd != root_fd:
+                    os.close(fd)
+                fd = next_fd
+        yield fd
+    finally:
+        if fd != root_fd:
+            os.close(fd)
+
+
+def _open_leaf(directory_fd: int, name: str) -> int:
+    return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+
+
 def _open_entry(root_fd: int, path: str) -> int:
-    fd = os.dup(root_fd)
+    fd = root_fd
     try:
         parts = path.split("/")
         for part in parts[:-1]:
             next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
+            if fd != root_fd:
+                os.close(fd)
             fd = next_fd
-        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        return _open_leaf(fd, parts[-1])
     finally:
-        os.close(fd)
+        if fd != root_fd:
+            os.close(fd)
 
 
 def _unchanged(root_fd: int, reader: AdmittedRevision) -> bool:
@@ -494,11 +520,14 @@ class AdmittedRevision:
         self._partition_rows: OrderedDict[Any, Any] = OrderedDict()
         self._partition_rows_lock = Lock()
 
-    def _open_unchanged(self, root_fd: int, path: str) -> BinaryIO | None:
+    def _open_unchanged_fd(
+        self, root_fd: int, path: str, directory_fd: int | None = None
+    ) -> int | None:
         """Open a file whose identity still matches today's verification, else None.
 
         None means the caller must fall back to full verification; a file that
         cannot be opened is left to that path so it reports the designed error.
+        The caller owns a returned descriptor.
         """
         if self._verified_on is None or _full_verification() or self._verified_on != _local_date():
             return None
@@ -506,15 +535,25 @@ class AdmittedRevision:
         if expected is None:
             return None
         try:
-            file_fd = _open_entry(root_fd, path)
+            file_fd = (
+                _open_entry(root_fd, path)
+                if directory_fd is None
+                else _open_leaf(directory_fd, path.rpartition("/")[2])
+            )
         except OSError:
             return None
-        fh = os.fdopen(file_fd, "rb")
-        info = os.fstat(fh.fileno())
-        if stat.S_ISREG(info.st_mode) and _signature(info) == expected:
-            return fh
-        fh.close()
-        return None
+        matched = False
+        try:
+            info = os.fstat(file_fd)
+            matched = stat.S_ISREG(info.st_mode) and _signature(info) == expected
+            return file_fd if matched else None
+        finally:
+            if not matched:
+                os.close(file_fd)
+
+    def _open_unchanged(self, root_fd: int, path: str) -> BinaryIO | None:
+        fd = self._open_unchanged_fd(root_fd, path)
+        return os.fdopen(fd, "rb") if fd is not None else None
 
     @contextmanager
     def open_verified(self, path: str) -> Iterator[BinaryIO]:
@@ -542,6 +581,17 @@ class AdmittedRevision:
                     raise RevisionVerificationError(f"revision file {path!r} replaced")
                 yield fh
 
+    def _verify_entry(
+        self, root_fd: int, entry: RevisionFile, directory_fd: int | None = None
+    ) -> None:
+        unchanged = self._open_unchanged_fd(root_fd, entry.path, directory_fd)
+        if unchanged is not None:
+            os.close(unchanged)
+            return
+        _, identity = _read(root_fd, entry)
+        if identity != self._identities[entry.path]:
+            raise RevisionVerificationError(f"revision file {entry.path!r} replaced")
+
     def verify_file(self, path: str) -> None:
         entry = self._files.get(path)
         if entry is None:
@@ -549,13 +599,57 @@ class AdmittedRevision:
         with _root_fd(self._root) as fd:
             if _identity(fd) != self._root_identity:
                 raise RevisionVerificationError("revision root replaced")
-            unchanged = self._open_unchanged(fd, path)
-            if unchanged is not None:
-                unchanged.close()
-                return
-            _, identity = _read(fd, entry)
-        if identity != self._identities[path]:
-            raise RevisionVerificationError(f"revision file {path!r} replaced")
+            self._verify_entry(fd, entry)
+
+    def _verify_files(self) -> None:
+        batch = _REPLAY_VERIFICATION.get()
+        if (
+            batch is not None
+            and batch.active
+            and self in batch.revisions
+            and batch.checked_on == _local_date()
+            and not _full_verification()
+        ):
+            return
+        self._verify_receipt()
+
+    def _verify_receipt(self) -> None:
+        """Verify every receipt file using one admitted root descriptor."""
+        with _root_fd(self._root) as fd:
+            if _identity(fd) != self._root_identity:
+                raise RevisionVerificationError("revision root replaced")
+            for directory, entries in groupby(
+                self._files.values(), key=lambda entry: entry.path.rpartition("/")[0]
+            ):
+                if directory:
+                    self._verify_directory(fd, directory, entries)
+                else:
+                    for entry in entries:
+                        self._verify_entry(fd, entry)
+            # Resolve the path again, since the open descriptor follows the old
+            # directory if the named root is replaced during the traversal.
+            with _root_fd(self._root) as current_fd:
+                if _identity(current_fd) != self._root_identity:
+                    raise RevisionVerificationError("revision root replaced")
+
+    def _verify_directory(
+        self, root_fd: int, directory: str, entries: Iterator[RevisionFile]
+    ) -> None:
+        with ExitStack() as stack:
+            try:
+                directory_fd = stack.enter_context(_relative_directory(root_fd, directory))
+            except OSError:
+                # Let the individual check report the failing receipt path.
+                directory_fd = None
+            for entry in entries:
+                self._verify_entry(root_fd, entry, directory_fd)
+            if directory_fd is not None:
+                try:
+                    with _relative_directory(root_fd, directory) as current_fd:
+                        if _identity(current_fd) != _identity(directory_fd):
+                            raise RevisionVerificationError("revision directory replaced")
+                except OSError as exc:
+                    raise RevisionVerificationError("cannot reopen revision directory") from exc
 
     def read_bytes(self, path: str) -> bytes:
         entry = self._files.get(path)
@@ -577,3 +671,76 @@ class AdmittedRevision:
         if identity != self._identities[path]:
             raise RevisionVerificationError(f"revision file {path!r} replaced")
         return data
+
+
+class _ReplayVerification:
+    def __init__(self, checked_on: date, revisions: Iterable[AdmittedRevision]) -> None:
+        self.checked_on = checked_on
+        self.revisions = frozenset(revisions)
+        self.active = True
+
+
+def _replay_signatures(
+    revision: AdmittedRevision,
+) -> dict[str, tuple[int, int, int, int, int, int]] | None:
+    # Use the signatures bound to admission, including ctime. Rehashing equal
+    # bytes could miss a file that was changed and restored during the replay.
+    directories = {path.rpartition("/")[0] for path in revision._files}
+    directories.add("")
+    if revision._signatures.keys() != revision._files.keys():
+        return None
+    with _root_fd(revision._root) as fd:
+        if not _unchanged(fd, revision):
+            return None
+        signatures = {}
+        for directory in directories:
+            with _relative_directory(fd, directory) as dir_fd:
+                signatures[directory] = _signature(os.fstat(dir_fd))
+        return signatures
+
+
+def replay_verification_covers(revisions: Iterable[AdmittedRevision]) -> bool:
+    batch = _REPLAY_VERIFICATION.get()
+    return (
+        batch is not None
+        and batch.active
+        and batch.checked_on == _local_date()
+        and not _full_verification()
+        and all(item in batch.revisions for item in revisions)
+    )
+
+
+@contextmanager
+def replay_verification(revisions: Iterable[AdmittedRevision]) -> Iterator[None]:
+    """Check exact pins at replay boundaries before the caller can publish results.
+
+    Providers must keep using verified reads and the caller must keep the revisions
+    immutable. A failed replay leaves the previous context in place.
+    """
+    if _full_verification():
+        yield
+        return
+    checked_on = _local_date()
+    admitted = {}
+    for revision in dict.fromkeys(revisions):
+        if revision._verified_on == checked_on:
+            try:
+                signatures = _replay_signatures(revision)
+            except OSError:
+                signatures = None
+            if signatures is not None:
+                admitted[revision] = signatures
+    batch = _ReplayVerification(checked_on, admitted)
+    token = _REPLAY_VERIFICATION.set(batch)
+    try:
+        yield
+    finally:
+        batch.active = False
+        _REPLAY_VERIFICATION.reset(token)
+    for revision, signatures in admitted.items():
+        try:
+            unchanged = _replay_signatures(revision) == signatures
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            raise RevisionVerificationError("pinned revision changed during replay")

@@ -109,8 +109,7 @@ class Stream(Generic[Revision, Event]):
                     if scoped.revision.record.capability_id != self._capability:
                         raise ValueError("revision capability mismatch")
                     self._scope = scoped.scope
-                    for entry in scoped.revision.record.files:
-                        scoped.revision.verify_file(entry.path)
+                    scoped.revision._verify_files()
                     if not self._scope:
                         continue
                     provider = self._provider if self._provider is not None else scoped.provider

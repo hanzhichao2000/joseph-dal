@@ -108,8 +108,6 @@ def admitted_catalog(result: Any, cell: Any, cutoff: datetime) -> tuple[list[Any
         record = revision.record
         if record.capability_id != "contract-catalog" or cell not in scoped.scope:
             continue
-        for entry in record.files:
-            revision.verify_file(entry.path)
         coverage = cast(Any, scoped.provider).coverage(revision)
         if (
             not isinstance(coverage, Coverage)
@@ -182,8 +180,6 @@ def admitted_observations(result: Any, cells: frozenset[Any]) -> tuple[list[Any]
         record = scoped.revision.record
         if record.capability_id != "contract-observation":
             raise ValueError("observation capability mismatch")
-        for entry in record.files:
-            scoped.revision.verify_file(entry.path)
         coverage = cast(Any, scoped.provider).coverage(scoped.revision)
         if (
             not isinstance(coverage, Coverage)
@@ -197,6 +193,8 @@ def admitted_observations(result: Any, cells: frozenset[Any]) -> tuple[list[Any]
             raise ValueError("overlapping observation revisions")
         remaining.difference_update(scope)
         if not scope:
+            # Revisions absent from the stream still require an integrity check.
+            scoped.revision._verify_files()
             continue
         selected.append(ScopedRevision(scoped.revision, frozenset(scope), scoped.provider))
         identities.append(

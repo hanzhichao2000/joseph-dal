@@ -242,6 +242,26 @@ def test_observation_round_trip(results):
         assert rows[0][field]["known_at"] <= CUTOFF
 
 
+@pytest.mark.parametrize("capability", ["catalog", "observation", "empty-observation"])
+def test_universe_reads_verify_each_revision_once(results, monkeypatch, capability):
+    key = CAT if capability == "catalog" else OBS
+    revision = results[key].revisions[0].revision
+    check = revision._verify_files
+    checks = []
+
+    def verify():
+        checks.append(revision)
+        check()
+
+    monkeypatch.setattr(revision, "_verify_files", verify)
+    if capability == "catalog":
+        admitted_catalog(results[key], key, CUTOFF)
+    else:
+        cells = frozenset({key}) if capability == "observation" else frozenset()
+        admitted_observations(results[key], cells)
+    assert checks == [revision]
+
+
 def test_filter_resolves_if_and_nulls_im(results):
     plugin = FuturesUniverseFilter()
     config = {"min_open_interest": 0, "min_volume": 0, "min_days_before_expiry": 0}
