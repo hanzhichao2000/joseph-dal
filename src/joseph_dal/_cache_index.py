@@ -67,7 +67,7 @@ class CacheIndex:
             path = self.watches.get(watch)
             # These host metadata updates do not alter the verified coverage receipt.
             if path in self.roots and (
-                name in (".dal-access", ".dal-receipt-proof")
+                name in (".dal-access", ".dal-receipt-proof", ".dal-verified")
                 or re.fullmatch(r"\.dal-managed-[0-9a-f]{32}\.tmp", name) is not None
             ):
                 continue

@@ -10,17 +10,23 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from joseph_api import RevisionFile, RevisionRecord
 
-from joseph_dal.exceptions import RevisionVerificationError
+from joseph_dal.exceptions import DalHostError, RevisionVerificationError
 
 if TYPE_CHECKING:
     from joseph_dal.partitioned import PartitionManifest
 
+
+# A listed file's identity as recorded for once-per-day verification: size,
+# modification time, change time, inode and device.
+FileIdentity = tuple[int, int, int, int, int]
+_FULL_VERIFICATION = "JOSEPH_DAL_FULL_VERIFICATION"
 
 # Counters are scoped to a call context, so concurrent preflights do not mix.
 _HASH_COUNTER: ContextVar[list[int] | None] = ContextVar("hash_counter", default=None)
@@ -28,10 +34,14 @@ _ADMISSION_COUNTER: ContextVar[list[int] | None] = ContextVar("admission_counter
 
 
 class _AdmissionMemo:
-    """Bounded admission evidence owned by a provider registration for one run."""
+    """Bounded admission evidence owned by a provider registration for one run.
+
+    Each entry carries the local calendar date of its verification. The evidence
+    never answers an admission on a later day.
+    """
 
     def __init__(self, limit: int = 16384) -> None:
-        self.entries: OrderedDict[tuple[Path, str], AdmittedRevision] = OrderedDict()
+        self.entries: OrderedDict[tuple[Path, str], tuple[AdmittedRevision, date]] = OrderedDict()
         self.lock = Lock()
         self.limit = limit
 
@@ -55,6 +65,26 @@ def count_admissions() -> Iterator[list[int]]:
         yield count
     finally:
         _ADMISSION_COUNTER.reset(token)
+
+
+def _local_date() -> date:
+    """The machine's local calendar date that bounds a verification record."""
+    return datetime.now().date()
+
+
+def _full_verification() -> bool:
+    """Whether every admission must hash in full, whatever the process or daily evidence.
+
+    `JOSEPH_DAL_FULL_VERIFICATION=1` turns the mode on for formal acceptance.
+    An unset or empty variable or `0` keeps the once-per-day rule; any other value
+    is refused so that a mistyped switch never silently weakens verification.
+    """
+    value = os.environ.get(_FULL_VERIFICATION)
+    if not value or value == "0":
+        return False
+    if value == "1":
+        return True
+    raise DalHostError(f"{_FULL_VERIFICATION} must be 0 or 1")
 
 
 def _safe_path(path: str) -> bool:
@@ -105,6 +135,15 @@ def _signature(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
         info.st_mtime_ns,
         info.st_ctime_ns,
     )
+
+
+def _file_identity(info: os.stat_result) -> FileIdentity:
+    return (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)
+
+
+def _recorded_identity(signature: tuple[int, int, int, int, int, int]) -> FileIdentity:
+    device, inode, _, size, mtime_ns, ctime_ns = signature
+    return (size, mtime_ns, ctime_ns, inode, device)
 
 
 def _open_entry(root_fd: int, path: str) -> int:
@@ -226,12 +265,8 @@ def admit_revision(root: Path, receipt: str, pin: RevisionRecord) -> AdmittedRev
         return _admit_revision(root, fd, receipt, pin)
 
 
-def _admit_revision(
-    root: Path, root_fd: int, receipt: str, pin: RevisionRecord
-) -> AdmittedRevision:
-    counter = _ADMISSION_COUNTER.get()
-    if counter is not None:
-        counter[0] += 1
+def _checked_record(receipt: str, pin: RevisionRecord) -> RevisionRecord:
+    """Parse a receipt and check it against the pin before any listed file is read."""
     try:
         raw = json.loads(receipt, object_pairs_hook=_object)
         for entry in raw["files"]:
@@ -244,6 +279,16 @@ def _admit_revision(
         if getattr(record, field) != getattr(pin, field):
             raise RevisionVerificationError(f"revision pin mismatch: {field}")
     _validate_record(record)
+    return record
+
+
+def _admit_revision(
+    root: Path, root_fd: int, receipt: str, pin: RevisionRecord
+) -> AdmittedRevision:
+    counter = _ADMISSION_COUNTER.get()
+    if counter is not None:
+        counter[0] += 1
+    record = _checked_record(receipt, pin)
     signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
     identities = {
         entry.path: _read(root_fd, entry, signatures=signatures)[1] for entry in record.files
@@ -261,6 +306,65 @@ def _admit_revision(
 
             read_partition_manifest(revision)
     return revision
+
+
+def _admit_day(
+    root: Path,
+    root_fd: int,
+    name: str,
+    receipt: bytes,
+    text: str,
+    pin: RevisionRecord,
+    today: date,
+) -> AdmittedRevision | None:
+    """Admit without hashing when the entry's full verification of today is on record.
+
+    The entry must be managed, its record must bind this exact receipt to the
+    local calendar date, and every listed file must still be a regular file with
+    the recorded identity. Any doubt returns `None` and the caller hashes in full.
+    """
+    from joseph_dal._cache_store import verified_identities
+
+    record = _checked_record(text, pin)
+    if record != pin:
+        raise RevisionVerificationError("revision receipt differs from expected record")
+    recorded = verified_identities(
+        root_fd, name, record, hashlib.sha256(receipt).hexdigest(), today
+    )
+    if recorded is None:
+        return None
+    identities: dict[str, tuple[int, int]] = {}
+    signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
+    try:
+        for entry in record.files:
+            file_fd = _open_entry(root_fd, entry.path)
+            try:
+                info = os.fstat(file_fd)
+            finally:
+                os.close(file_fd)
+            if not stat.S_ISREG(info.st_mode) or _file_identity(info) != recorded.get(entry.path):
+                return None
+            identities[entry.path] = (info.st_dev, info.st_ino)
+            signatures[entry.path] = _signature(info)
+    except OSError:
+        return None
+    return AdmittedRevision(root, record, identities, _identity(root_fd), signatures)
+
+
+def _record_verification(
+    root_fd: int, name: str, revision: AdmittedRevision, digest: str, today: date
+) -> None:
+    """Bind one full verification to the identity of every listed file it verified."""
+    from joseph_dal._cache_store import record_verification
+
+    record_verification(
+        root_fd,
+        name,
+        revision.record,
+        digest,
+        {path: _recorded_identity(value) for path, value in revision._signatures.items()},
+        today,
+    )
 
 
 def _bounded_regular_read(fd: int, limit: int) -> bytes:
@@ -311,35 +415,44 @@ def _admit_receipt_file(
                 pin = RevisionRecord.model_validate_json(text, strict=True)
             except ValueError as exc:
                 raise RevisionVerificationError(f"invalid revision receipt: {exc}") from exc
-        if memo is None:
+        if memo is None or _full_verification():
             reader = _admit_revision(root, root_fd, text, pin)
             if reader.record != pin:
                 raise RevisionVerificationError("revision receipt differs from expected record")
             return reader
-        key = (root.resolve(), hashlib.sha256(receipt).hexdigest())
+        digest = hashlib.sha256(receipt).hexdigest()
+        key = (root.resolve(), digest)
+        today = _local_date()
         with memo.lock:
             cached = memo.entries.get(key)
-            if cached is not None and not _unchanged(root_fd, cached):
+            if cached is not None and (cached[1] != today or not _unchanged(root_fd, cached[0])):
                 del memo.entries[key]
                 cached = None
             if cached is None:
-                cached = _admit_revision(root, root_fd, text, pin)
-                if cached.record != pin:
-                    raise RevisionVerificationError("revision receipt differs from expected record")
+                revision = _admit_day(root, root_fd, name, receipt, text, pin, today)
+                if revision is None:
+                    revision = _admit_revision(root, root_fd, text, pin)
+                    _record_verification(root_fd, name, revision, digest, today)
+                cached = (revision, today)
                 memo.entries[key] = cached
                 if len(memo.entries) > memo.limit:
                     memo.entries.popitem(last=False)
-            if cached.record != pin:
+            revision = cached[0]
+            if revision.record != pin:
                 raise RevisionVerificationError("revision receipt differs from expected record")
             memo.entries.move_to_end(key)
             # Provider decode caches never cross admissions.
             reader = AdmittedRevision(
-                root, cached.record, cached._identities, cached._root_identity, cached._signatures
+                root,
+                revision.record,
+                revision._identities,
+                revision._root_identity,
+                revision._signatures,
             )
-            proof = cached._partition_manifest
+            proof = revision._partition_manifest
             if (
                 proof is not None
-                and proof[0] is cached.record
+                and proof[0] is revision.record
                 and proof[1].first_observed is not None
             ):
                 reader._partition_manifest = proof

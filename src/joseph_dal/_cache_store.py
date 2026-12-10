@@ -1,4 +1,4 @@
-"""Ownership and conservative retirement of DAL-managed cache revisions."""
+"""Ownership, once-per-day verification and retirement of DAL-managed cache revisions."""
 
 from __future__ import annotations
 
@@ -12,19 +12,24 @@ import shutil
 import stat
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from datetime import date
 from pathlib import Path
 
 from joseph_api import RevisionRecord
 
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
 from joseph_dal.publish import _publish_no_replace
-from joseph_dal.verify import admit_receipt_file
+from joseph_dal.verify import FileIdentity, admit_receipt_file
 
 _MARKER = ".dal-managed.json"
 _RECEIPT_PROOF = ".dal-receipt-proof"
 _ACCESS = ".dal-access"
 _ACCESS_MAGIC = b"joseph-dal-access-v1\n"
+_VERIFIED = ".dal-verified"
+_VERIFIED_MAGIC = b"joseph-dal-verified-v1\n"
+_VERIFIED_VERSION = 1
+_VERIFIED_LIMIT = 32 * 1024 * 1024
 _protected: set[tuple[int, int]] = set()
 _MAX_AGE = 30 * 24 * 60 * 60
 _MAX_BYTES = 128 * 1000**3
@@ -100,6 +105,148 @@ def record_access(
         os.close(fd)
 
 
+def _verified_state(fd: int) -> tuple[os.stat_result, bytes] | None:
+    """Stat and read the entry's verification record; `None` when the entry has none."""
+    from joseph_dal.verify import _bounded_regular_read
+
+    try:
+        verified_fd = os.open(_VERIFIED, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(verified_fd)
+    except BaseException:
+        os.close(verified_fd)
+        raise
+    # The bounded read takes ownership of the descriptor.
+    return info, _bounded_regular_read(verified_fd, _VERIFIED_LIMIT)
+
+
+def _verification_record(data: bytes) -> dict[str, object] | None:
+    """Parse the payload that follows the magic of a verification record.
+
+    `None` means the entry carries no verification evidence: its record is damaged
+    or was not written in this format. Either way it is verified in full.
+    """
+    if not data.startswith(_VERIFIED_MAGIC):
+        return None
+    from joseph_dal.verify import _object
+
+    try:
+        value = json.loads(data[len(_VERIFIED_MAGIC) :], object_pairs_hook=_object)
+    except (ValueError, UnicodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def verified_identities(
+    fd: int, receipt: str, record: RevisionRecord, digest: str, day: date
+) -> dict[str, FileIdentity] | None:
+    """Return each listed file's identity as recorded by the full verification of `day`.
+
+    `digest` is the SHA-256 of the exact receipt bytes that were verified. The
+    result is `None`, never partial, unless the entry is managed and its record is
+    intact and names this receipt, this local calendar date and exactly the files
+    the receipt lists.
+    """
+    try:
+        if _read_marker(fd) != _owner(fd, receipt, record):
+            return None
+        verified = _verified_state(fd)
+        if verified is None:
+            return None
+        value = _verification_record(verified[1])
+        if (
+            value is None
+            or set(value) != {"version", "receipt", "day", "files"}
+            or type(value["version"]) is not int
+            or value["version"] != _VERIFIED_VERSION
+            or value["receipt"] != digest
+            or value["day"] != day.isoformat()
+            or not isinstance(value["files"], list)
+        ):
+            return None
+        identities: dict[str, FileIdentity] = {}
+        for row in value["files"]:
+            if (
+                not isinstance(row, list)
+                or len(row) != 6
+                or not isinstance(row[0], str)
+                or any(type(item) is not int for item in row[1:])
+            ):
+                return None
+            if row[0] in identities:
+                return None
+            identities[row[0]] = (row[1], row[2], row[3], row[4], row[5])
+        if set(identities) != {entry.path for entry in record.files}:
+            return None
+        return identities
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return None
+
+
+def record_verification(
+    fd: int,
+    receipt: str,
+    record: RevisionRecord,
+    digest: str,
+    identities: Mapping[str, FileIdentity],
+    day: date,
+) -> bool:
+    """Record one successful full verification in a managed entry.
+
+    The caller holds `fd` on the entry it has just verified in full and does not
+    hold the entry lock through it. The record is a file of its own: the last
+    access marker keeps its bytes, and a host that does not know the record still
+    reads the entry and treats the file as content it must preserve. Writing is an
+    optimization, so an unmanaged entry, an existing file this format did not
+    write, a busy entry lock or any write failure returns `False` and the entry
+    keeps verifying in full.
+    """
+    if any(entry.path not in identities for entry in record.files):
+        return False
+    payload = {
+        "version": _VERIFIED_VERSION,
+        "receipt": digest,
+        "day": day.isoformat(),
+        "files": [[entry.path, *identities[entry.path]] for entry in record.files],
+    }
+    data = _VERIFIED_MAGIC + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    if len(data) > _VERIFIED_LIMIT:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    try:
+        if _read_marker(fd) != _owner(fd, receipt, record):
+            return False
+        existing = _verified_state(fd)
+        if existing is not None and not existing[1].startswith(_VERIFIED_MAGIC):
+            return False
+        temporary = f".dal-managed-{uuid.uuid4().hex}.tmp"
+        temporary_fd = os.open(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd
+        )
+        try:
+            with os.fdopen(temporary_fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, _VERIFIED, src_dir_fd=fd, dst_dir_fd=fd)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+        os.fsync(fd)
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def _lifecycle_state(
     root: Path, fd: int, receipt: str, owner: dict[str, object]
 ) -> _LifecycleState | None:
@@ -126,6 +273,7 @@ def _lifecycle_state(
             _MARKER,
             _RECEIPT_PROOF,
             _ACCESS,
+            _VERIFIED,
             *(entry.path for entry in record.files),
         }
         directories = {
@@ -154,6 +302,11 @@ def _lifecycle_state(
                 total += info.st_size
         access = root / _ACCESS
         if access.exists() and _bounded_regular_read(_open_entry(fd, _ACCESS), 64) != _ACCESS_MAGIC:
+            removable = False
+        verified = root / _VERIFIED
+        if verified.exists() and not _bounded_regular_read(
+            _open_entry(fd, _VERIFIED), _VERIFIED_LIMIT
+        ).startswith(_VERIFIED_MAGIC):
             removable = False
         last = (
             access.stat(follow_symlinks=False).st_mtime_ns
@@ -217,6 +370,15 @@ def _candidate_state(
                 access_info.st_mtime_ns,
                 access_info.st_ctime_ns,
             )
+        try:
+            verified_fd = _open_entry(fd, _VERIFIED)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                total += os.fstat(verified_fd).st_size
+            finally:
+                os.close(verified_fd)
         return last, total, digest, access_signature
     except (OSError, ValueError, TypeError, RevisionVerificationError):
         return None
