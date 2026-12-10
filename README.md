@@ -387,8 +387,15 @@ reuses the same admission evidence: pin enforcement, identity, compatibility and
 run on every select, and a changed file drops the entry and is admitted in full. Direct
 `admit_receipt_file` admissions still verify files in full. Readers check file identity on every
 read: on the day of a revision's verification a file is hashed only at its first use or when its
-identity changed, and a file modified while open fails closed. A revision's coverage is computed
-once per admitted revision. Other verification and overlap reads are outside these byte counters.
+identity changed, and a file modified while open fails closed. Before scoped streaming, DAL still
+checks every receipt file, using one admitted directory descriptor for the checks and confirming
+that the directory path still names the admitted directory afterward. An exact-pinned replay
+can use `replay_verification` on its admitted revisions to check all receipt files before and
+after the batch. Its consumer must defer publishing results until the context exits successfully.
+The provider's actual file reads still use the verified read interfaces. Forced full verification
+retains the per-stream checks. A revision's coverage is
+computed once per admitted revision. Other verification and overlap reads are outside these byte
+counters.
 
 Boundaries:
 

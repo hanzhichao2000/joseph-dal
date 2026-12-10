@@ -22,8 +22,11 @@ def admitted(tmp_path):
         root.mkdir()
         data = b"fixture"
         (root / "data").write_bytes(data)
-        files = (
-            RevisionFile(path="data", size=len(data), digest=hashlib.sha256(data).hexdigest()),
+        (root / "other").mkdir()
+        (root / "other" / "data").write_bytes(data)
+        files = tuple(
+            RevisionFile(path=path, size=len(data), digest=hashlib.sha256(data).hexdigest())
+            for path in ("data", "other/data")
         )
         record = RevisionRecord(
             capability_id=capability,
@@ -152,9 +155,25 @@ def test_revision_capability_mismatch_rejected_before_decoder(admitted):
     assert provider.calls == 0
 
 
-def test_modified_admitted_file_rejected_before_decoder(admitted, tmp_path: Path):
+@pytest.mark.parametrize("change", ["contents", "missing", "replacement", "symlink"])
+def test_modified_admitted_file_rejected_before_decoder(admitted, tmp_path: Path, change):
     revision = admitted()
-    (tmp_path / "0" / "data").write_bytes(b"changed")
+    # The decoder never requests this path. A scoped read still verifies it.
+    target = tmp_path / "0" / "other" / "data"
+    if change == "contents":
+        target.write_bytes(b"changed")
+    elif change == "missing":
+        target.unlink()
+    elif change == "replacement":
+        replacement = target.with_name("replacement")
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+    else:
+        directory = target.parent
+        moved = directory.with_name("moved")
+        directory.rename(moved)
+        directory.symlink_to(moved, target_is_directory=True)
+
     provider = Provider([[]])
     cursor = open_stream([ScopedRevision(revision, frozenset({CELL}))], "bars", provider)
     with pytest.raises(RevisionVerificationError):
