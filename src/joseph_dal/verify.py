@@ -293,7 +293,9 @@ def _admit_revision(
     identities = {
         entry.path: _read(root_fd, entry, signatures=signatures)[1] for entry in record.files
     }
-    revision = AdmittedRevision(root, record, identities, _identity(root_fd), signatures)
+    revision = AdmittedRevision(
+        root, record, identities, _identity(root_fd), signatures, _local_date()
+    )
     if any(entry.path == "partitions.json" for entry in record.files):
         try:
             manifest = json.loads(revision.read_bytes("partitions.json"))
@@ -348,7 +350,7 @@ def _admit_day(
             signatures[entry.path] = _signature(info)
     except OSError:
         return None
-    return AdmittedRevision(root, record, identities, _identity(root_fd), signatures)
+    return AdmittedRevision(root, record, identities, _identity(root_fd), signatures, today)
 
 
 def _record_verification(
@@ -448,6 +450,7 @@ def _admit_receipt_file(
                 revision._identities,
                 revision._root_identity,
                 revision._signatures,
+                revision._verified_on,
             )
             proof = revision._partition_manifest
             if (
@@ -474,6 +477,7 @@ class AdmittedRevision:
         identities: dict[str, tuple[int, int]],
         root_identity: tuple[int, int],
         signatures: dict[str, tuple[int, int, int, int, int, int]] | None = None,
+        verified_on: date | None = None,
     ) -> None:
         self._root = root
         self._root_identity = root_identity
@@ -481,10 +485,36 @@ class AdmittedRevision:
         self._files = {entry.path: entry for entry in record.files}
         self._identities = identities
         self._signatures = signatures if signatures is not None else {}
+        # The local calendar date of the full verification this reader was born from.
+        # Reads on that date check file identity instead of hashing again.
+        self._verified_on = verified_on
+        self._coverage_memo: dict[str, Any] = {}
         self._partition_manifest: tuple[RevisionRecord, PartitionManifest] | None = None
         self._partition_manifest_lock = Lock()
         self._partition_rows: OrderedDict[Any, Any] = OrderedDict()
         self._partition_rows_lock = Lock()
+
+    def _open_unchanged(self, root_fd: int, path: str) -> BinaryIO | None:
+        """Open a file whose identity still matches today's verification, else None.
+
+        None means the caller must fall back to full verification; a file that
+        cannot be opened is left to that path so it reports the designed error.
+        """
+        if self._verified_on is None or _full_verification() or self._verified_on != _local_date():
+            return None
+        expected = self._signatures.get(path)
+        if expected is None:
+            return None
+        try:
+            file_fd = _open_entry(root_fd, path)
+        except OSError:
+            return None
+        fh = os.fdopen(file_fd, "rb")
+        info = os.fstat(fh.fileno())
+        if stat.S_ISREG(info.st_mode) and _signature(info) == expected:
+            return fh
+        fh.close()
+        return None
 
     @contextmanager
     def open_verified(self, path: str) -> Iterator[BinaryIO]:
@@ -494,6 +524,19 @@ class AdmittedRevision:
         with _root_fd(self._root) as fd:
             if _identity(fd) != self._root_identity:
                 raise RevisionVerificationError("revision root replaced")
+            unchanged = self._open_unchanged(fd, path)
+            if unchanged is not None:
+                expected = self._signatures[path]
+                try:
+                    yield unchanged
+                finally:
+                    info = os.fstat(unchanged.fileno())
+                    unchanged.close()
+                    if _signature(info) != expected:
+                        raise RevisionVerificationError(
+                            f"revision file {path!r} changed while open"
+                        )
+                return
             with _verified_file(fd, entry) as (fh, identity, _):
                 if identity != self._identities[path]:
                     raise RevisionVerificationError(f"revision file {path!r} replaced")
@@ -506,6 +549,10 @@ class AdmittedRevision:
         with _root_fd(self._root) as fd:
             if _identity(fd) != self._root_identity:
                 raise RevisionVerificationError("revision root replaced")
+            unchanged = self._open_unchanged(fd, path)
+            if unchanged is not None:
+                unchanged.close()
+                return
             _, identity = _read(fd, entry)
         if identity != self._identities[path]:
             raise RevisionVerificationError(f"revision file {path!r} replaced")
@@ -517,6 +564,15 @@ class AdmittedRevision:
         with _root_fd(self._root) as fd:
             if _identity(fd) != self._root_identity:
                 raise RevisionVerificationError("revision root replaced")
+            unchanged = self._open_unchanged(fd, path)
+            if unchanged is not None:
+                with unchanged:
+                    data = unchanged.read()
+                    if _signature(os.fstat(unchanged.fileno())) != self._signatures[path]:
+                        raise RevisionVerificationError(
+                            f"revision file {path!r} changed while open"
+                        )
+                    return data
             data, identity = _read(fd, entry, collect=True)
         if identity != self._identities[path]:
             raise RevisionVerificationError(f"revision file {path!r} replaced")

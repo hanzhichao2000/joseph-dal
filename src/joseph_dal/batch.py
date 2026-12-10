@@ -424,6 +424,11 @@ class _BatchSource:
         return compatible
 
     def coverage(self, revision: AdmittedRevision) -> Coverage:
+        # A revision's coverage is a function of its verified bytes; compute it once per reader.
+        key = self.registration.provider_id
+        cached: Coverage | None = revision._coverage_memo.get(key)
+        if cached is not None:
+            return cached
         try:
             value = self.offline.coverage(revision)
         except Exception as exc:  # noqa: BLE001
@@ -435,6 +440,7 @@ class _BatchSource:
             raise DalHostError(
                 f"provider {self.registration.provider_id!r} returned invalid coverage"
             )
+        revision._coverage_memo[key] = value
         return value
 
     def covered_empty(self, revision: AdmittedRevision) -> frozenset[CoverageCell]:

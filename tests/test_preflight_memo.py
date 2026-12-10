@@ -139,7 +139,9 @@ def test_counters_are_per_preflight_and_concurrent(tmp_path):
         results = list(pool.map(lambda _: run(), range(2)))
     for counters in results:
         assert counters["admissions"] == 0 and counters["hash_bytes_admission"] == 0
-        assert counters["hash_bytes_compatible"] > 0 and counters["hash_bytes_coverage"] > 0
+        # Same-day reads check identity instead of hashing, and coverage is computed
+        # once per admitted revision, so a warm select hashes nothing.
+        assert counters["hash_bytes_compatible"] == 0 and counters["hash_bytes_coverage"] == 0
 
 
 def test_memo_does_not_accept_a_different_pin(tmp_path):
@@ -303,7 +305,7 @@ def test_explicit_revisions_admit_once_per_receipt_and_keep_evidence(tmp_path):
         {cell("2024-01-09")},
     ]
     for key in ("hash_bytes_compatible", "hash_bytes_coverage"):
-        assert warm[key] == cold[key] > 0
+        assert warm[key] == cold[key] == 0  # same-day reads hash nothing
     assert [document(item.revision)["rows"] for item in second.revisions] == [
         document(item.revision)["rows"] for item in first.revisions
     ]
@@ -379,7 +381,7 @@ def test_explicit_select_refuses_a_file_corrupted_inside_a_callback(tmp_path):
         pinned_select(provider, (root,))
     counters = failure.value.manifest["host_counters"]
     assert counters["admissions"] == 0
-    assert counters["hash_bytes_compatible"] > 0 and counters["hash_bytes_coverage"] > 0
+    assert counters["hash_bytes_compatible"] == 0 and counters["hash_bytes_coverage"] == 0
     # The final per-select pass refuses the file; the failure evidence then rechecks it.
     assert [call.args[1] for call in verify_file.call_args_list] == ["data.json", "data.json"]
     assert failure.value.manifest["status"] == "failure"
@@ -470,7 +472,7 @@ def test_replay_manifest_shares_memo_and_keeps_exact_demand_validation(tmp_path)
     for counters in (first.manifest["host_counters"], second.manifest["host_counters"]):
         assert counters["admissions"] == counters["hash_bytes_admission"] == 0
         for key in ("hash_bytes_compatible", "hash_bytes_coverage"):
-            assert counters[key] == original.manifest["host_counters"][key] > 0
+            assert counters[key] == original.manifest["host_counters"][key] == 0
     uncovered = {"capability_id": "daily", "day": "2024-01-04", "symbol": "A"}
     wider = copy.deepcopy(original.manifest)
     wider["demand"].append(uncovered)

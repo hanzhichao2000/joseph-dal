@@ -651,8 +651,10 @@ def test_explicit_replay_shares_run_memo_and_new_run_reverifies(plugins, tmp_pat
     fresh_counters = fresh.manifest["host_counters"]
     assert fresh_counters["admissions"] == 1
     assert fresh_counters["hash_bytes_admission"] == automatic["hash_bytes_admission"]
+    # Same-day reads check identity instead of hashing, so no arm hashes for
+    # coverage; the evidence of verification is each arm's admission.
     evidence = automatic["hash_bytes_coverage"]
-    assert evidence > 0
+    assert evidence == 0
     for counters in (replay, via_manifest.manifest["host_counters"], fresh_counters):
         assert counters["hash_bytes_coverage"] == evidence
 

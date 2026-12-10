@@ -385,8 +385,10 @@ type, size and timestamps of every listed file; a change triggers full verificat
 Create new registrations for each independent run. Explicit replay through those registrations
 reuses the same admission evidence: pin enforcement, identity, compatibility and coverage checks
 run on every select, and a changed file drops the entry and is admitted in full. Direct
-`admit_receipt_file` admissions still verify files in full, and readers still verify files on
-every read. Other verification and overlap reads are outside these byte counters.
+`admit_receipt_file` admissions still verify files in full. Readers check file identity on every
+read: on the day of a revision's verification a file is hashed only at its first use or when its
+identity changed, and a file modified while open fails closed. A revision's coverage is computed
+once per admitted revision. Other verification and overlap reads are outside these byte counters.
 
 Boundaries:
 
