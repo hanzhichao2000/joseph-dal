@@ -317,7 +317,30 @@ uses the receipt's modification time. Automatic retirement requires a receipt-bo
 proof; older entries with only an ownership marker remain readable and become eligible after
 their next verified publication registers that proof. Maintenance sums file sizes from receipt metadata and
 the entry's small metadata files. For a candidate selected for removal, DAL walks its files
-to detect unrelated content and verifies the revision again before retirement.
+to detect unrelated content and verifies the revision again before retirement. A managed
+revision also carries its once-per-day verification record, described below, in a second small
+file. Maintenance counts that file's size and, as with any content it does not recognize, never
+removes a revision whose record file it did not write.
+
+A managed cache revision is also verified once per machine-day. Its first use in a local
+calendar day on the machine, whichever process performs it, hashes every listed file against the
+receipt. DAL then stores a verification record inside the revision with that date, the SHA-256 of
+the exact receipt bytes, and the identity of every listed file: path, size, modification time,
+change time, inode and device. A later use on the same day hashes nothing while every recorded
+identity matches; its admission reports zero verification attempts and zero admission bytes and
+returns the same record. A new day, a changed identity, a different receipt, or a missing or
+damaged record triggers a full verification before use, and a digest mismatch, a missing file or an
+unreadable receipt retires the revision as described above. The record never changes the recorded
+last access, so a revision that was only verified is not kept alive by it. Unmanaged revisions
+carry no record and are verified in full whenever the process has no evidence for them. A host
+that does not know the record file treats it as content to preserve. The process-local admission
+evidence described below never answers an admission on a later day.
+
+Set `JOSEPH_DAL_FULL_VERIFICATION=1` to hash every listed file on every admission, whatever the
+date, the file identities and the process evidence; this is the mode for formal acceptance. Leave
+the variable unset or empty, or set `0`, to keep the once-per-day rule. Any other value fails the
+admission rather than silently choosing a mode. Verified reads hash the file on every read in both
+modes.
 
 Each priority is checked for compatible closed-week coverage before verified gaps are requested.
 Overlapping cache candidates must agree on each requested overlapping cell's event sequence.
