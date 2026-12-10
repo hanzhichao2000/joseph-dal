@@ -27,7 +27,7 @@ from joseph_dal.exceptions import (
 )
 from joseph_dal.host import _construct_declaring
 from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, preflight
-from joseph_dal.preflight_cache import cached_preflight
+from joseph_dal.preflight_cache import _cached_preflight
 from joseph_dal.protocols import (
     AuthDeclaring,
     CapabilityDeclaration,
@@ -173,6 +173,18 @@ def discover_batch_providers(
                 )
             exports[name] = provider
 
+    # Reject obsolete environment fields before any provider or credential activation.
+    for provider in exports.values():
+        rejected = getattr(provider, "rejected_environment_names", ())
+        if not isinstance(rejected, tuple) or any(
+            not isinstance(item, str) or fullmatch(r"[A-Z][A-Z0-9_]*", item) is None
+            for item in rejected
+        ):
+            raise ProviderDiscoveryError("invalid rejected environment field names")
+        for item in rejected:
+            if item in os.environ or (offline_config is not None and item in offline_config):
+                raise ProviderDiscoveryError(f"rejected environment field {item}")
+
     providers: dict[str, BatchProviderRegistration] = {}
     declarations: dict[str, AuthDeclaration] = {}
     offline_declarations: dict[str, Declaration] = {}
@@ -206,6 +218,11 @@ def discover_batch_providers(
             or any(transport not in ("live", "file") for transport in transports)
         ):
             raise ProviderDiscoveryError(f"provider {name!r} has invalid declarations")
+        published_only = getattr(provider, "published_only", False)
+        if type(published_only) is not bool or (published_only and transports != ("file",)):
+            raise ProviderDiscoveryError(
+                f"provider {name!r} has invalid published-only declaration"
+            )
         capabilities_by_id = {item.capability_id: item for item in capabilities}
         if len(capabilities_by_id) != len(capabilities):
             raise ProviderDiscoveryError(f"provider {name!r} repeats a capability ID")
@@ -328,7 +345,11 @@ class _BatchSource:
         if getattr_static(scoped, "iter_events_scoped", missing) is not missing:
             methods.append("iter_events_scoped")
         if cached:
-            methods.append("closed_week_before")
+            methods.append(
+                "closed_week_before_for_revision"
+                if getattr(provider, "published_only", False)
+                else "closed_week_before"
+            )
         for method in methods:
             descriptor = getattr_static(provider, method, None)
             if self.configured:
@@ -343,6 +364,16 @@ class _BatchSource:
     def closed_week_before(self) -> date:
         try:
             return cast(date, self.offline.closed_week_before())
+        except Exception as exc:  # noqa: BLE001
+            raise self._failed("closed-week check", exc) from None
+
+    @property
+    def published_only(self) -> bool:
+        return getattr(self.registration.provider, "published_only", False) is True
+
+    def closed_week_before_for_revision(self, revision: AdmittedRevision) -> date:
+        try:
+            return cast(date, self.offline.closed_week_before_for_revision(revision))
         except Exception as exc:  # noqa: BLE001
             raise self._failed("closed-week check", exc) from None
 
@@ -473,6 +504,7 @@ def select_preflight(
     revisions: tuple[Path, ...] = (),
     manifest: Mapping[str, Any] | None = None,
     read_policy: ReadPolicy = "local_first",
+    allow_partial: bool = False,
 ) -> tuple[str, PreflightResult]:
     """Resolve one nonempty capability demand, trying each provider for the whole demand."""
     requested = frozenset(demand)
@@ -487,6 +519,13 @@ def select_preflight(
     if missing:
         raise ProviderDiscoveryError(f"providers not registered: {sorted(missing)}")
     pinned = bool(revisions) or manifest is not None
+    if allow_partial and (
+        pinned
+        or read_policy != "local_first"
+        or len(provider_ids) != 1
+        or providers[provider_ids[0]].transports != ("file",)
+    ):
+        raise ValueError("partial preflight requires one automatic local-first file provider")
     if pinned:
         if cache_dir is not None or len(provider_ids) != 1 or (revisions and manifest is not None):
             raise ValueError("explicit replay needs one provider and no automatic cache lookup")
@@ -510,13 +549,21 @@ def select_preflight(
             )
             _check_cache_namespace(provider_cache)
         source = _BatchSource(
-            registration, declaration, read_policy, work_dir, provider_cache or work_dir
+            registration,
+            declaration,
+            read_policy,
+            work_dir,
+            provider_cache or work_dir,
+            on_gap="reject"
+            if provider_cache is not None
+            and (allow_partial or getattr(registration.provider, "published_only", False))
+            else "dispatch",
         )
         source._check_offline_methods(cached=provider_cache is not None)
         spec = SourceSpec(source, revisions=revisions, manifest=manifest)
         try:
             result = (
-                cached_preflight(requested, spec, provider_cache)
+                _cached_preflight(requested, spec, provider_cache, allow_partial=allow_partial)
                 if provider_cache is not None
                 else preflight(requested, spec)
             )

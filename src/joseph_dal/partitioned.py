@@ -20,7 +20,7 @@ from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.protocols import Window
-from joseph_dal.verify import AdmittedRevision
+from joseph_dal.verify import AdmittedRevision, _safe_path
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -114,7 +114,8 @@ def _parse_partition_manifest(data: bytes, record: RevisionRecord) -> PartitionM
     if (
         not isinstance(raw, dict)
         or not {"format_version", "partitions"} <= raw.keys()
-        or not raw.keys() <= {"format_version", "partitions", "empty_cells", "first_observed"}
+        or not raw.keys()
+        <= {"format_version", "partitions", "empty_cells", "first_observed", "auxiliary_files"}
         or type(raw["format_version"]) is not int
         or raw["format_version"] != _FORMAT_VERSION
         or not isinstance(raw["partitions"], list)
@@ -122,6 +123,19 @@ def _parse_partition_manifest(data: bytes, record: RevisionRecord) -> PartitionM
         raise ValueError("unsupported manifest format")
     files = {entry.path: entry for entry in record.files if entry.path != _MANIFEST_PATH}
     parts = tuple(_read_partition(item, record, files) for item in raw["partitions"])
+    auxiliary = raw.get("auxiliary_files", [])
+    if not isinstance(auxiliary, list):
+        raise TypeError("invalid auxiliary files")
+    for path in auxiliary:
+        if (
+            not isinstance(path, str)
+            or not _safe_path(path)
+            or path == _MANIFEST_PATH
+            or path == "partitions"
+            or path.startswith("partitions/")
+            or files.pop(path, None) is None
+        ):
+            raise ValueError("invalid or undeclared auxiliary file")
     if files or any(left.end >= right.start for left, right in pairwise(parts)):
         raise ValueError("partition list does not match receipt or is out of order")
     cells = frozenset(cell for part in parts for cell in part.cells)
