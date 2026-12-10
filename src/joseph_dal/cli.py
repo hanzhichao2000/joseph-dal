@@ -11,7 +11,7 @@ from joseph_api import AuthDeclaration, resolve_auth
 from joseph_api.env import Registry
 
 from joseph_dal.exceptions import ProviderDiscoveryError
-from joseph_dal.host import _entry_points, _load_entry_point
+from joseph_dal.host import _entry_points, _load_entry_point, _refuse_storage_requirement
 from joseph_dal.protocols import PROVIDER_ENTRY_POINT_GROUP, AuthDeclaring
 
 
@@ -36,8 +36,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _status(as_json: bool) -> str:
     providers: list[dict[str, object]] = []
     declarations: dict[str, AuthDeclaration] = {}
-    for ep in _entry_points(PROVIDER_ENTRY_POINT_GROUP):
-        obj = _load_entry_point(ep)
+    loaded = [(ep, _load_entry_point(ep)) for ep in _entry_points(PROVIDER_ENTRY_POINT_GROUP)]
+    for ep, obj in loaded:
+        _refuse_storage_requirement(ep.name, obj)
+    for ep, obj in loaded:
         if not isinstance(obj, AuthDeclaring):
             providers.append({"entry_point": ep.name, "auth": None})
             continue

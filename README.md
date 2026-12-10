@@ -140,6 +140,11 @@ read-only mapping containing only its declared fields. A configuration exception
 values. The returned session must be a frozen dataclass; providers must also keep its nested state
 immutable and must not resolve credentials, connect to a source, or read ambient environment.
 Its methods share one session per preflight.
+A provider requiring any storage location or path setting must declare
+`storage_location_required = True` on its class. Discovery refuses it by provider name
+before reading configuration values or credentials or activating providers. Omit the marker
+(or set it to `False`) for storage-free providers. This explicit marker cannot infer legacy
+unmarked settings; migration must remove those provider-specific paths and their declarations.
 The caller is responsible for resolving configuration and protecting trusted provider code.
 
 

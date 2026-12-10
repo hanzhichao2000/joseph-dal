@@ -25,7 +25,7 @@ from joseph_dal.exceptions import (
     ProviderDiscoveryError,
     UnsupportedDemand,
 )
-from joseph_dal.host import _construct_declaring
+from joseph_dal.host import _construct_declaring, _refuse_storage_requirement
 from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, preflight
 from joseph_dal.preflight_cache import _cached_preflight
 from joseph_dal.protocols import (
@@ -172,6 +172,9 @@ def discover_batch_providers(
                     f"provider {name!r} must register a class with a matching provider_id"
                 )
             exports[name] = provider
+
+    for name, provider in exports.items():
+        _refuse_storage_requirement(name, provider)
 
     # Reject obsolete environment fields before any provider or credential activation.
     for provider in exports.values():

@@ -58,8 +58,10 @@ def discover_providers(
             key = _transport_key(ep)
             if key is None or registry_entries.get(key) != ("file",):
                 raise LiveTransportRefused(ep.name)
-    for ep in eps:
-        obj = _load_entry_point(ep)
+    loaded = [(ep, _load_entry_point(ep)) for ep in eps]
+    for ep, obj in loaded:
+        _refuse_storage_requirement(ep.name, obj)
+    for ep, obj in loaded:
         if isinstance(obj, AuthDeclaring):
             obj = _construct_declaring(
                 ep.name, obj, read_policy, declarations, registry, explicit, controlled
@@ -84,6 +86,13 @@ def _load_entry_point(ep: EntryPoint) -> object:
         return ep.load()
     except Exception as exc:
         raise ProviderDiscoveryError(f"entry point {ep.name!r} failed to load: {exc}") from exc
+
+
+def _refuse_storage_requirement(name: str, provider: object) -> None:
+    """Reject explicit storage requirements before configuration or activation."""
+    marker = getattr(provider, "storage_location_required", False)
+    if type(marker) is not bool or marker:
+        raise ProviderDiscoveryError(f"provider {name!r} has an unsupported storage declaration")
 
 
 def _construct_declaring(
