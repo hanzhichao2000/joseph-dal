@@ -306,6 +306,19 @@ source, schema, and capability. Each namespace is `<cache_dir>/provider-<SHA-256
 and cannot be a symlink. Provider IDs start with an ASCII letter or digit and may also
 contain periods, underscores, and hyphens.
 
+For managed indexed revisions, DAL records the last admission in a small file inside the
+revision. Once per resolved cache root at the start of a batch, and after a verified
+publication, maintenance removes entries idle for more than 30 days. It then evicts least
+recently used entries if indexed managed contents across providers and capabilities exceed
+the shared 128 GB limit for that cache root.
+Entries admitted by the current process and unindexed or unrecognized content are preserved;
+these protections can leave the cache above the limit. If the access record is missing, DAL
+uses the receipt's modification time. Automatic retirement requires a receipt-bound publication
+proof; older entries with only an ownership marker remain readable and become eligible after
+their next verified publication registers that proof. Maintenance sums file sizes from receipt metadata and
+the entry's small metadata files. For a candidate selected for removal, DAL walks its files
+to detect unrelated content and verifies the revision again before retirement.
+
 Each priority is checked for compatible closed-week coverage before verified gaps are requested.
 Overlapping cache candidates must agree on each requested overlapping cell's event sequence.
 Two empty sequences agree; an empty sequence and a nonempty sequence conflict.

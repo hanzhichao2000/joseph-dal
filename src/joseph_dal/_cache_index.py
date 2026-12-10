@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import re
 import struct
 from collections import defaultdict
 from collections.abc import Callable, Iterable
@@ -63,7 +64,14 @@ class CacheIndex:
             offset += 16
             name = os.fsdecode(data[offset : offset + length].split(b"\0", 1)[0])
             offset += length
-            result.append((self.watches.get(watch), mask, name))
+            path = self.watches.get(watch)
+            # These host metadata updates do not alter the verified coverage receipt.
+            if path in self.roots and (
+                name in (".dal-access", ".dal-receipt-proof")
+                or re.fullmatch(r"\.dal-managed-[0-9a-f]{32}\.tmp", name) is not None
+            ):
+                continue
+            result.append((path, mask, name))
         return result
 
     def _changed(self) -> bool:
@@ -71,7 +79,11 @@ class CacheIndex:
         return events is None or bool(events)
 
     def register(
-        self, root: Path, cells: frozenset[CoverageCell], receipt_stat: os.stat_result
+        self,
+        root: Path,
+        cells: frozenset[CoverageCell],
+        receipt_stat: os.stat_result,
+        expected_root: tuple[int, int] | None = None,
     ) -> None:
         """Register a verified publication or invalidate on ambiguous notifications."""
         with self.lock:
@@ -92,10 +104,19 @@ class CacheIndex:
                 )
             ]
             if root in self.roots:
+                try:
+                    root_stat = root.stat(follow_symlinks=False)
+                except OSError:
+                    self.ready = False
+                    return
                 if (
                     relevant
                     or self.receipts.get(root / self.receipt_name) != receipt_stat.st_mtime_ns
                     or self.root_cells.get(root) != cells
+                    or (
+                        expected_root is not None
+                        and (root_stat.st_dev, root_stat.st_ino) != expected_root
+                    )
                 ):
                     self.ready = False
                 return
@@ -112,21 +133,30 @@ class CacheIndex:
                 self._watch(parent)
             try:
                 after = (root / self.receipt_name).stat()
+                root_stat = root.stat(follow_symlinks=False)
             except OSError:
                 self.ready = False
                 return
-            if self.fd < 0 or (
-                after.st_dev,
-                after.st_ino,
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-                after.st_size,
-            ) != (
-                receipt_stat.st_dev,
-                receipt_stat.st_ino,
-                receipt_stat.st_mtime_ns,
-                receipt_stat.st_ctime_ns,
-                receipt_stat.st_size,
+            if (
+                self.fd < 0
+                or (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_mtime_ns,
+                    after.st_ctime_ns,
+                    after.st_size,
+                )
+                != (
+                    receipt_stat.st_dev,
+                    receipt_stat.st_ino,
+                    receipt_stat.st_mtime_ns,
+                    receipt_stat.st_ctime_ns,
+                    receipt_stat.st_size,
+                )
+                or (
+                    expected_root is not None
+                    and (root_stat.st_dev, root_stat.st_ino) != expected_root
+                )
             ):
                 self.ready = False
                 return
@@ -199,8 +229,18 @@ class CacheIndex:
                         signatures.append((str(receipt), receipt.stat().st_mtime_ns))
                     except OSError:
                         signatures.append((str(receipt), -1))
+                    try:
+                        before = root.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
                     cells = load(root)
+                    try:
+                        after = root.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
                     if cells:
+                        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                            continue
                         self.root_cells[root] = cells
                         for cell in cells:
                             self.cells[cell].add(root)

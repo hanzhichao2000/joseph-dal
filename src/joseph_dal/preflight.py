@@ -497,6 +497,9 @@ def _preflight(
                     raise ValueError("reliable closed week boundary required")
             if any(cell.day is None for cell in requested):
                 raise ValueError("cache requires dated demand")
+            start_cache = getattr(spec.provider, "_start_cache", None)
+            if start_cache is not None:
+                start_cache()
             candidates: list[tuple[Path, AdmittedRevision, frozenset[CoverageCell]]] = []
             if spec.cache_dir.exists():
                 loaded: dict[Path, tuple[AdmittedRevision, frozenset[CoverageCell]]] = {}
@@ -587,6 +590,9 @@ def _preflight(
                 for root, candidate, eligible in candidates:
                     selected = eligible & remaining
                     if selected:
+                        record_access = getattr(spec.provider, "_record_cache_access", None)
+                        if record_access is not None:
+                            record_access(candidate)
                         scoped.append(ScopedRevision(candidate, frozenset(selected), spec.provider))
                         remaining.difference_update(selected)
                         manifest["revisions"].append(
