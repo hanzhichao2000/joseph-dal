@@ -628,22 +628,33 @@ def test_index_registration_invalidates_on_notification_overflow(plugins, tmp_pa
     assert not index.ready
 
 
-def test_explicit_replay_does_not_reuse_candidate_memo(plugins, tmp_path):
+def test_explicit_replay_shares_run_memo_and_new_run_reverifies(plugins, tmp_path):
     modules, _ = plugins
     cache = tmp_path / "cache"
     root = _publish(_namespace(cache, "preferred"), "preferred", {CELL})
     registrations = discover_batch_providers(modules)
-    _, automatic = select_preflight(
-        {CELL}, ["preferred"], registrations, work_dir=tmp_path / "auto", cache_dir=cache
-    )
-    _, replay = select_preflight(
-        {CELL}, ["preferred"], registrations, work_dir=tmp_path / "replay", revisions=(root,)
-    )
-    assert automatic.manifest["host_counters"]["hash_bytes_admission"] > 0
-    assert (
-        replay.manifest["host_counters"]["hash_bytes_admission"]
-        == automatic.manifest["host_counters"]["hash_bytes_admission"]
-    )
+
+    def run(providers, name, **options):
+        return select_preflight(
+            {CELL}, ["preferred"], providers, work_dir=tmp_path / name, **options
+        )[1]
+
+    automatic = run(registrations, "auto", cache_dir=cache).manifest["host_counters"]
+    replay = run(registrations, "replay", revisions=(root,)).manifest["host_counters"]
+    recorded = run(registrations, "recorded", revisions=(root,))
+    via_manifest = run(registrations, "manifest", manifest=recorded.manifest)
+    fresh = run(discover_batch_providers(modules), "fresh", revisions=(root,))
+    assert automatic["admissions"] == 1 and automatic["hash_bytes_admission"] > 0
+    for counters in (replay, via_manifest.manifest["host_counters"]):
+        assert counters["admissions"] == counters["hash_bytes_admission"] == 0
+    assert via_manifest.manifest["revisions"] == recorded.manifest["revisions"]
+    fresh_counters = fresh.manifest["host_counters"]
+    assert fresh_counters["admissions"] == 1
+    assert fresh_counters["hash_bytes_admission"] == automatic["hash_bytes_admission"]
+    evidence = automatic["hash_bytes_coverage"]
+    assert evidence > 0
+    for counters in (replay, via_manifest.manifest["host_counters"], fresh_counters):
+        assert counters["hash_bytes_coverage"] == evidence
 
 
 def test_published_only_selects_verified_fragments_and_never_acquires(tmp_path, plugins):
