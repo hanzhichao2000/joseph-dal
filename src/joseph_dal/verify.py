@@ -254,7 +254,9 @@ def _admit_revision(
             manifest = json.loads(revision.read_bytes("partitions.json"))
         except (ValueError, UnicodeDecodeError):
             manifest = None  # Legacy manifests retain their existing admission behavior.
-        if isinstance(manifest, dict) and "first_observed" in manifest:
+        if isinstance(manifest, dict) and (
+            "first_observed" in manifest or "auxiliary_files" in manifest
+        ):
             from joseph_dal.partitioned import read_partition_manifest
 
             read_partition_manifest(revision)

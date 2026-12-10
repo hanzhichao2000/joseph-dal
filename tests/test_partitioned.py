@@ -1448,3 +1448,54 @@ def test_first_observation_full_read_still_checks_unrelated_month(tmp_path):
     path.write_bytes(path.read_bytes()[:-10])
     with pytest.raises(RevisionVerificationError, match="size or digest mismatch"):
         partitioned.read_partition_manifest(revision)
+
+
+@pytest.mark.parametrize(
+    "auxiliary",
+    [
+        None,
+        "raw",
+        ["missing"],
+        ["raw", "raw"],
+        ["../raw"],
+        ["partitions.json"],
+        ["partitions/2025-01.parquet"],
+        ["partitions/other"],
+        [],
+    ],
+)
+def test_auxiliary_classification_is_checked_at_admission(tmp_path, auxiliary):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 2)))
+    raw = b"original"
+    (root / "raw").write_bytes(raw)
+    files = (*record.files, RevisionFile(path="raw", size=len(raw), digest=sha256(raw).hexdigest()))
+    digest = RevisionRecord.compute_content_digest(
+        record.capability_id, record.schema_version, record.source, files
+    )
+    record = record.model_copy(
+        update={"files": files, "content_digest": digest, "revision_id": digest}
+    )
+    manifest = json.loads((root / "partitions.json").read_bytes())
+    manifest["auxiliary_files"] = auxiliary
+    record = _rewrite_pinned_manifest(root, record, json.dumps(manifest).encode())
+    with pytest.raises(RevisionVerificationError, match="partition manifest"):
+        admit_receipt_file(root, "receipt.json", record)
+
+
+def test_auxiliary_classification_accepts_receipt_file_without_first_observed(tmp_path):
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 2)))
+    raw = b"original"
+    (root / "raw").write_bytes(raw)
+    files = (*record.files, RevisionFile(path="raw", size=len(raw), digest=sha256(raw).hexdigest()))
+    digest = RevisionRecord.compute_content_digest(
+        record.capability_id, record.schema_version, record.source, files
+    )
+    record = record.model_copy(
+        update={"files": files, "content_digest": digest, "revision_id": digest}
+    )
+    manifest = json.loads((root / "partitions.json").read_bytes())
+    manifest["auxiliary_files"] = ["raw"]
+    record = _rewrite_pinned_manifest(root, record, json.dumps(manifest).encode())
+    admitted = admit_receipt_file(root, "receipt.json", record)
+    assert admitted.read_bytes("raw") == raw
+    assert partitioned.read_partition_manifest(admitted).first_observed is None

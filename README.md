@@ -414,7 +414,11 @@ are separate calls with separate destinations and windows; selection still appli
 existing overlap rules. First-observation records must come from independent acquisition or
 availability evidence, never inferred from the files being verified. A `partitions.json`
 manifest is checked by the existing partition admission; its paths and digests must describe
-exactly the published partitions.
+exactly the published partitions. An optional `auxiliary_files` list names other receipt files,
+such as retained original payload and metadata, using unique safe paths outside `partitions/`.
+Every receipt file other than the manifest must be classified exactly once as a partition or
+auxiliary file. Auxiliary files contribute no coverage or observation claims; their receipt
+digests and sizes are checked at admission and on verified access, not on each scoped partition read.
 
 The optional `on_published(destination, record)` callback runs synchronously after the
 atomic publication and verification. An exception reaches the caller; the published entry

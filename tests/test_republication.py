@@ -267,3 +267,112 @@ def test_partitioned_window_publication_preserves_files_and_evidence(tmp_path: P
         assert published.files == record.files
         assert read_partition_manifest(result).first_observed == (("A", day, "historical", None),)
         assert all(result.read_bytes(path) == acquired.read_bytes(path) for path in parts)
+
+
+def test_publication_preserves_auxiliary_and_scoped_partition_proofs(tmp_path):
+    import json
+    from datetime import UTC, date, datetime
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.partitioned import (
+        PartitionedExport,
+        iter_partitioned_rows,
+        read_partition_manifest,
+    )
+    from joseph_dal.protocols import Window
+    from joseph_dal.publish import publish_revision
+
+    start, day = date(2024, 1, 1), date(2024, 1, 2)
+    window = Window(start=start, end=day)
+    source_dir = tmp_path / "raw-source"
+    source_dir.mkdir()
+    pq.write_table(pa.table({"original": [1, 2, 3]}), source_dir / "raw.parquet")
+    original = (source_dir / "raw.parquet").read_bytes()
+    evidence = b'{"first_day":"2024-01-02","cutoff":"2024-01-02"}'
+    (source_dir / "availability.json").write_bytes(evidence)
+    files = tuple(
+        RevisionFile(path=name, size=len(data), digest=hashlib.sha256(data).hexdigest())
+        for name, data in [("raw.parquet", original), ("availability.json", evidence)]
+    )
+    digest = RevisionRecord.compute_content_digest("acquired", "1", "fixture", files)
+    source_record = RevisionRecord(
+        capability_id="acquired",
+        schema_version="1",
+        source="fixture",
+        revision_id=digest,
+        files=files,
+        content_digest=digest,
+    )
+    (source_dir / "receipt").write_text(source_record.to_json())
+    source = admit_receipt_file(source_dir, "receipt", source_record)
+    schema = pa.schema(
+        [("day", pa.date32()), ("symbol", pa.string()), ("timestamp", pa.timestamp("us", tz="UTC"))]
+    )
+    batch = pa.RecordBatch.from_pylist(
+        [{"day": day, "symbol": "A", "timestamp": datetime(2024, 1, 2, tzinfo=UTC)}], schema=schema
+    )
+    projection_dir = tmp_path / "projection"
+    projected = publish_revision(
+        PartitionedExport(
+            "fixture",
+            "1",
+            schema,
+            [batch],
+            covered_empty=[(start, "A")],
+            first_observed={"A": (day, "historical", None)},
+        ),
+        "bars",
+        window,
+        projection_dir,
+        receipt_name="receipt",
+    )
+    manifest = json.loads((projection_dir / "partitions.json").read_bytes())
+    manifest["auxiliary_files"] = ["raw.parquet", "availability.json"]
+    metadata = {"partitions.json": json.dumps(manifest).encode()}
+    metadata.update(
+        {
+            entry.path: (projection_dir / entry.path).read_bytes()
+            for entry in projected.files
+            if entry.path != "partitions.json"
+        }
+    )
+    destination = tmp_path / "published"
+    options = {
+        "payload": {"raw.parquet": "raw.parquet", "availability.json": "availability.json"},
+        "metadata": metadata,
+        "source_name": "fixture",
+        "schema_version": "1",
+        "receipt_name": "receipt",
+    }
+    published = publish_files(source, "bars", window, destination, **options)
+    admitted = admit_receipt_file(destination, "receipt", published)
+    entries = {entry.path: entry for entry in published.files}
+    assert entries["raw.parquet"].digest == files[0].digest
+    assert admitted.read_bytes("raw.parquet") == original
+    assert entries["partitions/2024-01.parquet"].digest != entries["raw.parquet"].digest
+    assert admitted.read_bytes("availability.json") == evidence
+    parsed = read_partition_manifest(admitted)
+    empty, populated = CoverageCell("bars", start, "A"), CoverageCell("bars", day, "A")
+    assert parsed.empty_cells == frozenset({empty})
+    assert {empty, populated} <= parsed.coverage.cells
+    assert CoverageCell("bars", day, "B") not in parsed.coverage.cells
+    (destination / "raw.parquet").write_bytes(b"changed")
+    assert list(iter_partitioned_rows(admitted, cells=frozenset({empty}), columns=())) == []
+    assert len(list(iter_partitioned_rows(admitted, cells=frozenset({populated}), columns=()))) == 1
+    with pytest.raises(RevisionVerificationError):
+        admitted.read_bytes("raw.parquet")
+    with pytest.raises(RevisionVerificationError):
+        admit_receipt_file(destination, "receipt", published)
+    (source_dir / "availability.json").unlink()
+    with pytest.raises(RevisionVerificationError):
+        publish_files(source, "bars", window, tmp_path / "missing", **options)
+    (source_dir / "availability.json").write_bytes(b"invalid")
+    with pytest.raises(RevisionVerificationError):
+        publish_files(source, "bars", window, tmp_path / "bad", **options)
+    (source_dir / "availability.json").write_bytes(evidence)
+    (source_dir / "raw.parquet").write_bytes(b"changed")
+    with pytest.raises(RevisionVerificationError):
+        publish_files(source, "bars", window, tmp_path / "bad-raw", **options)
