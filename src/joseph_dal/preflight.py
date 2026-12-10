@@ -382,17 +382,28 @@ def _preflight(
             finally:
                 counters[key] += count[0]
 
-    def admit(*args: Any, candidate: bool = False) -> AdmittedRevision:
-        memo = getattr(provider, "_admission_memo", None) if candidate else None
+    def admit(
+        root: Path, name: str, pin: RevisionRecord | None = None, *, reuse: bool = False
+    ) -> AdmittedRevision:
+        """Admit one receipt; ``reuse`` lets the registration memo answer a repeat receipt.
+
+        The memo is keyed by cache root and receipt digest. A hit still proves the root and
+        every recorded file unchanged and still enforces the pin, so explicit revisions and
+        replay rows share it with automatic candidates. Data reads keep their own verification.
+        """
+        memo = getattr(provider, "_admission_memo", None) if reuse else None
         with count_admissions() as count:
             try:
                 if memo is not None:
                     return cast(
                         AdmittedRevision,
-                        measured("hash_bytes_admission", _admit_receipt_file, *args, None, memo),
+                        measured(
+                            "hash_bytes_admission", _admit_receipt_file, root, name, pin, memo
+                        ),
                     )
                 return cast(
-                    AdmittedRevision, measured("hash_bytes_admission", admit_receipt_file, *args)
+                    AdmittedRevision,
+                    measured("hash_bytes_admission", admit_receipt_file, root, name, pin),
                 )
             finally:
                 counters["admissions"] += count[0]
@@ -508,7 +519,7 @@ def _preflight(
                 def load_candidate(root: Path) -> frozenset[CoverageCell] | None:
                     nonlocal retired
                     try:
-                        candidate = admit(root, spec.receipt_name, candidate=True)
+                        candidate = admit(root, spec.receipt_name, reuse=True)
                         if (
                             candidate.record.source,
                             candidate.record.schema_version,
@@ -611,7 +622,7 @@ def _preflight(
             expected = (
                 RevisionRecord.model_validate(row["record"]) if replay_rows is not None else None
             )
-            reader = admit(root, spec.receipt_name, expected)
+            reader = admit(root, spec.receipt_name, expected, reuse=True)
             record = reader.record
             if (record.source, record.schema_version, record.capability_id) != (
                 spec.source,
