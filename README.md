@@ -359,9 +359,11 @@ during admission, compatibility, and coverage separately in `host_counters`. Aut
 reuses bounded admission evidence within the lifetime of the discovered provider registrations,
 keyed by resolved root and receipt digest. Each reuse checks the identity,
 type, size and timestamps of every listed file; a change triggers full verification again.
-Create new registrations for each independent run. Explicit replay and direct admissions verify
-files in full, and readers still verify files on every read. Other verification and overlap reads
-are outside these byte counters.
+Create new registrations for each independent run. Explicit replay through those registrations
+reuses the same admission evidence: pin enforcement, identity, compatibility and coverage checks
+run on every select, and a changed file drops the entry and is admitted in full. Direct
+`admit_receipt_file` admissions still verify files in full, and readers still verify files on
+every read. Other verification and overlap reads are outside these byte counters.
 
 Boundaries:
 

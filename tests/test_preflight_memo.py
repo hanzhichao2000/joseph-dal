@@ -14,7 +14,12 @@ from test_preflight_cache_fixture import FixtureProvider, cell, document
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.preflight import GapError, SourceSpec, preflight
 from joseph_dal.preflight_cache import cached_preflight
-from joseph_dal.verify import _AdmissionMemo, _admit_receipt_file, admit_receipt_file
+from joseph_dal.verify import (
+    AdmittedRevision,
+    _AdmissionMemo,
+    _admit_receipt_file,
+    admit_receipt_file,
+)
 
 ROWS = (
     {"day": "2024-01-02", "symbol": "A", "close": 10},
@@ -241,11 +246,11 @@ def test_concurrent_cold_preflights_attribute_single_verification(tmp_path):
     ]
 
 
-def pinned_provider(tmp_path, **revisions):
+def pinned_provider(tmp_path, provider_class=FixtureProvider, **revisions):
     """A strict-local provider admitted through explicit revisions, owning one run memo."""
     retained = tmp_path / "retained"
     retained.mkdir()
-    provider = FixtureProvider(retained)
+    provider = provider_class(retained)
     provider.read_policy = "strict_local"
     provider._admission_memo = _AdmissionMemo()
     return provider, {name: provider.publish(name, rows) for name, rows in revisions.items()}
@@ -253,6 +258,13 @@ def pinned_provider(tmp_path, **revisions):
 
 def pinned_select(provider, roots, days=DAYS):
     return preflight([cell(day) for day in days], SourceSpec(provider, revisions=tuple(roots)))
+
+
+def memo_hit(provider, roots, days=DAYS):
+    """Select again and pin that the registration memo answered without a full admission."""
+    counters = pinned_select(provider, roots, days).manifest["host_counters"]
+    assert counters["admissions"] == 0 and counters["hash_bytes_admission"] == 0
+    return counters
 
 
 def replay_select(provider, manifest, days=DAYS):
@@ -306,6 +318,7 @@ def test_explicit_select_fails_closed_on_changed_bytes_after_memo_entry(tmp_path
     provider, roots = pinned_provider(tmp_path, a=ROWS)
     root = with_unused_file(roots["a"])
     first = pinned_select(provider, (root,))
+    memo_hit(provider, (root,))
     path = root / ("unused" if change == "unselected_file" else "data.json")
     before, original = path.stat(), path.read_bytes()
     after_timestamp_gap(path)
@@ -335,6 +348,47 @@ def test_explicit_select_fails_closed_on_changed_bytes_after_memo_entry(tmp_path
         first.revisions[0].revision.read_bytes(path.name)
 
 
+def test_explicit_select_refuses_a_file_corrupted_inside_a_callback(tmp_path):
+    class CorruptingProvider(FixtureProvider):
+        """Rewrites the selected file after its own verified coverage read."""
+
+        def __init__(self, retained):
+            super().__init__(retained)
+            self.target = None
+
+        def coverage(self, reader):
+            value = super().coverage(reader)
+            if self.target is not None:
+                self.target.write_bytes(different_digit(self.target.read_bytes()))
+                self.target = None
+            return value
+
+    provider, roots = pinned_provider(tmp_path, CorruptingProvider, a=ROWS)
+    root = roots["a"]
+    pinned_select(provider, (root,))
+    provider.target = root / "data.json"
+    with (
+        patch.object(
+            AdmittedRevision,
+            "verify_file",
+            autospec=True,
+            side_effect=AdmittedRevision.verify_file,
+        ) as verify_file,
+        pytest.raises(RevisionVerificationError, match="size or digest mismatch") as failure,
+    ):
+        pinned_select(provider, (root,))
+    counters = failure.value.manifest["host_counters"]
+    assert counters["admissions"] == 0
+    assert counters["hash_bytes_compatible"] > 0 and counters["hash_bytes_coverage"] > 0
+    # The final per-select pass refuses the file; the failure evidence then rechecks it.
+    assert [call.args[1] for call in verify_file.call_args_list] == ["data.json", "data.json"]
+    assert failure.value.manifest["status"] == "failure"
+    assert failure.value.manifest["revisions"] == []
+    with pytest.raises(RevisionVerificationError) as again:
+        pinned_select(provider, (root,))
+    assert again.value.manifest["host_counters"]["admissions"] == 1
+
+
 @pytest.mark.parametrize(
     "field", ("capability_id", "schema_version", "source", "revision_id", "content_digest")
 )
@@ -352,6 +406,7 @@ def test_explicit_replay_pin_mismatch_fails_after_memo_entry(tmp_path, field):
 def test_explicit_select_rejects_rewritten_receipt_after_memo_entry(tmp_path):
     provider, roots = pinned_provider(tmp_path, a=ROWS)
     pinned_select(provider, (roots["a"],))
+    memo_hit(provider, (roots["a"],))
     receipt = roots["a"] / "receipt.json"
     record = RevisionRecord.model_validate_json(receipt.read_text(), strict=True)
     receipt.write_text(record.model_copy(update={"content_digest": "0" * 64}).to_json())
@@ -364,6 +419,7 @@ def test_explicit_select_rechecks_replaced_root_after_memo_entry(tmp_path, repla
     provider, roots = pinned_provider(tmp_path, a=ROWS)
     root = roots["a"]
     first = pinned_select(provider, (root,))
+    memo_hit(provider, (root,))
     kept = tmp_path / "kept"
     root.rename(kept)
     if replacement == "symlink":
