@@ -279,6 +279,25 @@ def test_changed_identity_verifies_in_full(tmp_path, request, field):
     assert admit(root)[:2] == (0, 0)
 
 
+@pytest.mark.parametrize("field", FIELDS)
+def test_changed_identity_with_mismatching_content_is_retired(tmp_path, request, field):
+    root, _, _ = managed(tmp_path, request)
+    admit(root)
+    data = root / "data"
+    data.write_bytes(b"!" * size(root))
+    info = data.stat()
+    row = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev]
+    # Exactly one recorded field no longer describes the file.
+    row[FIELDS.index(field)] += 1
+    payload = recorded(root)
+    payload["files"][0][1:] = row
+    rewrite(root, payload)
+    with pytest.raises(RevisionVerificationError, match="size or digest mismatch"):
+        admit(root)
+    assert store.retire_corrupt(root, "receipt.json", "preferred", "1", "daily")
+    assert not root.exists()
+
+
 def test_real_file_changes_are_verified_again(tmp_path, request):
     root, _, _ = managed(tmp_path, request)
     admit(root)
