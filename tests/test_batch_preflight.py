@@ -705,6 +705,10 @@ def test_published_only_invalid_boundary_fails_closed(tmp_path, plugins, boundar
 
 
 def test_rejected_environment_names_before_activation(tmp_path, plugins, monkeypatch):
+    from joseph_dal import batch
+
+    sweeps = []
+    monkeypatch.setattr(batch, "maintain_cache_root", lambda root: sweeps.append(root))
     base = plugins[0][0].DAL_PROVIDERS["preferred"]
 
     class Rejected(base):
@@ -720,6 +724,22 @@ def test_rejected_environment_names_before_activation(tmp_path, plugins, monkeyp
         discover_batch_providers([module], offline_config={"OLD_SETTING": "secret-canary"})
     assert "secret-canary" not in str(exc.value)
     assert not plugins[1]
+    assert not sweeps
+
+
+def test_invalid_cache_boundary_does_not_start_maintenance(tmp_path, plugins, monkeypatch):
+    from joseph_dal import batch
+
+    provider = plugins[0][0].DAL_PROVIDERS["preferred"]
+    monkeypatch.setattr(provider, "closed_week_before", staticmethod(lambda: None))
+    sweeps = []
+    monkeypatch.setattr(batch, "maintain_cache_root", lambda root: sweeps.append(root))
+    regs = discover_batch_providers(plugins[0])
+    with pytest.raises(ValueError, match="reliable closed week boundary"):
+        select_preflight(
+            {CELL}, ["preferred"], regs, work_dir=tmp_path / "run", cache_dir=tmp_path / "cache"
+        )
+    assert not sweeps
 
 
 def test_partial_preflight_is_verified_and_never_dispatches(tmp_path, plugins):
@@ -825,3 +845,59 @@ def test_partial_checks_overlapping_candidates(tmp_path, plugins):
             cache_dir=cache,
             allow_partial=True,
         )
+
+
+def test_batch_sweeps_once_across_providers_capabilities_and_warm_lookups(
+    plugins, tmp_path, monkeypatch
+):
+    from joseph_api import RevisionRecord
+
+    from joseph_dal import batch
+
+    modules, _ = plugins
+    secondary = modules[1].DAL_PROVIDERS["secondary"]
+    secondary.capabilities = (
+        secondary.capabilities[0].model_copy(update={"capability_id": "other"}),
+    )
+
+    def other_events(revision, capability):
+        with revision.open_verified("data") as payload:
+            for value in json.load(payload):
+                day = date.fromisoformat(value)
+                yield CoverageCell(capability, day, "A"), datetime.combine(day, time(), UTC), value
+
+    def other_coverage(revision):
+        cells = frozenset(cell for cell, _, _ in other_events(revision, "other"))
+        return Coverage("secondary", "1", cells, True)
+
+    secondary.iter_events = staticmethod(other_events)
+    secondary.coverage = staticmethod(other_coverage)
+    cache = tmp_path / "cache"
+    _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    other_cell = CoverageCell("other", OTHER.day, OTHER.symbol)
+    root = _publish(_namespace(cache, "secondary"), "secondary", {OTHER})
+    from joseph_dal.verify import admit_receipt_file
+
+    record = admit_receipt_file(root, "receipt.json").record
+    fields = record.model_dump()
+    fields["capability_id"] = "other"
+    fields["content_digest"] = RevisionRecord.compute_content_digest(
+        "other", record.schema_version, record.source, record.files
+    )
+    (root / "receipt.json").write_text(RevisionRecord.model_validate(fields).to_json())
+    providers = discover_batch_providers(modules)
+    calls = []
+    original = batch.maintain_cache_root
+
+    def sweep(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(batch, "maintain_cache_root", sweep)
+    for provider, cell in (("preferred", CELL), ("secondary", other_cell), ("preferred", CELL)):
+        _, result = select_preflight(
+            {cell}, [provider], providers, work_dir=tmp_path / "run", cache_dir=cache
+        )
+        assert result.manifest["status"] == "success"
+    assert calls == [cache]
+    assert result.manifest["host_counters"]["index_entries_read"] == 0

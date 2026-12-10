@@ -62,12 +62,15 @@ def test_real_publish_hook_no_scan(plugins, tmp_path, monkeypatch):
         receipt_name="receipt.json",
         on_published=cache_publication_hook(regs["preferred"], "daily", cache),
     )
+    # Publication maintenance may enumerate namespaces, but the warm lookup must not.
+    scans.clear()
     _, result = select_preflight(
         {OTHER}, ["preferred"], regs, work_dir=tmp_path / "second", cache_dir=cache
     )
     assert result.revisions[0].revision.record == record
     assert result.revisions[0].revision.read_bytes("data") == source.read_bytes("data")
     assert result.revisions[0].scope == frozenset({OTHER})
+    assert result.manifest["host_counters"]["index_entries_read"] == 0
     assert not calls
     assert scans == [], f"namespace enumerated: {scans}; register events={events!r}"
 

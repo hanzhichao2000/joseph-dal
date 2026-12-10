@@ -10,6 +10,7 @@ from hashlib import sha256
 from inspect import getattr_static
 from pathlib import Path
 from re import fullmatch
+from threading import Lock
 from types import MappingProxyType, ModuleType
 from typing import Any, cast
 
@@ -17,7 +18,12 @@ from joseph_api import AuthDeclaration, RevisionRecord
 from joseph_api.env import Declaration, Registry
 
 from joseph_dal._cache_index import CacheIndex
-from joseph_dal._cache_store import mark_managed, retire_corrupt
+from joseph_dal._cache_store import (
+    maintain_cache_root,
+    mark_managed,
+    record_access,
+    retire_corrupt,
+)
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -99,10 +105,25 @@ def cache_publication_hook(
         coverage = source.coverage(revision)
         if not coverage.supported:
             raise DalHostError("published revision has unsupported coverage")
-        mark_managed(root, source.receipt_name, record, revision._root_identity)
-        source._cache_index(namespace).register(root, coverage.cells, after)
+        mark_managed(root, source.receipt_name, record, revision._root_identity, after)
+        record_access(root, revision._root_identity, source.receipt_name, record)
+        index = source._cache_index(namespace)
+        index.register(root, coverage.cells, after, revision._root_identity)
+        maintain_cache_root(namespace.parent)
 
     return published
+
+
+@dataclass
+class _BatchMaintenance:
+    lock: Lock = field(default_factory=Lock)
+    roots: set[Path] = field(default_factory=set)
+
+    def start(self, root: Path) -> None:
+        with self.lock:
+            if root not in self.roots:
+                maintain_cache_root(root)
+                self.roots.add(root)
 
 
 @dataclass(frozen=True)
@@ -123,6 +144,9 @@ class BatchProviderRegistration:
     )
     _cache_indexes: dict[tuple[Path, str, str], CacheIndex] = field(
         default_factory=dict, repr=False, compare=False
+    )
+    _maintenance: _BatchMaintenance = field(
+        default_factory=_BatchMaintenance, repr=False, compare=False
     )
 
     def activate(self, read_policy: ReadPolicy) -> object:
@@ -189,6 +213,7 @@ def discover_batch_providers(
                 raise ProviderDiscoveryError(f"rejected environment field {item}")
 
     providers: dict[str, BatchProviderRegistration] = {}
+    maintenance = _BatchMaintenance()
     declarations: dict[str, AuthDeclaration] = {}
     offline_declarations: dict[str, Declaration] = {}
     for name, provider in exports.items():
@@ -249,6 +274,7 @@ def discover_batch_providers(
             controlled,
             trusted_local_providers is not None and trusted_local_providers.get(name) is provider,
             MappingProxyType(dict(offline_config or {})),
+            _maintenance=maintenance,
         )
     return providers
 
@@ -327,6 +353,12 @@ class _BatchSource:
             self.schema_version,
             self.declaration.capability_id,
         )
+
+    def _record_cache_access(self, revision: AdmittedRevision) -> None:
+        record_access(revision._root, revision._root_identity, self.receipt_name, revision.record)
+
+    def _start_cache(self) -> None:
+        self.registration._maintenance.start(self.target_dir.parent)
 
     @property
     def source(self) -> str:
