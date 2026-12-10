@@ -260,14 +260,23 @@ def test_filter_resolves_if_and_nulls_im(results):
     assert isinstance(outcome, NormalNull)
 
 
+def _forget_coverage(results):
+    # Coverage is computed once per admitted revision; these tests alter the provider
+    # after preflight, so the revision must consult it again.
+    for scoped in results[CAT].revisions:
+        scoped.revision._coverage_memo.clear()
+
+
 def test_incomplete_catalog_rejected(results, monkeypatch):
     _SyntheticProvider.alter_coverage(monkeypatch, complete=False)
+    _forget_coverage(results)
     with pytest.raises(ValueError, match="incomplete admitted catalog"):
         admitted_catalog(results[CAT], CAT, CUTOFF)
 
 
 def test_missing_completeness_evidence_rejected(results, monkeypatch):
     _SyntheticProvider.alter_coverage(monkeypatch, catalog_completeness=())
+    _forget_coverage(results)
     with pytest.raises(ValueError, match="invalid catalog completeness evidence"):
         admitted_catalog(results[CAT], CAT, CUTOFF)
 

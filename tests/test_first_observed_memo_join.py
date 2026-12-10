@@ -108,7 +108,8 @@ def test_strict_replay_scans_first_observed_once_and_rechecks_partitions(tmp_pat
     assert scan.call_count == 1
     cold, warm = (item.manifest["host_counters"] for item in (first, second))
     assert cold["admissions"] == 1 and warm["admissions"] == 0
-    assert cold["hash_bytes_coverage"] == warm["hash_bytes_coverage"] > 0
+    # Partitions are identity-checked on same-day reads, not re-hashed.
+    assert cold["hash_bytes_coverage"] == warm["hash_bytes_coverage"] == 0
     assert second.manifest["revisions"] == first.manifest["revisions"]
     path = root / "partitions/2025-02.parquet"
     path.write_bytes(path.read_bytes()[:-10])

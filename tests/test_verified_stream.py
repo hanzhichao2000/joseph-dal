@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from joseph_api import RevisionFile, RevisionRecord
@@ -51,29 +50,24 @@ def test_verified_stream_rejects_replacement_with_same_content(tmp_path: Path) -
         pytest.fail("replacement opened")
 
 
-def test_verified_stream_rejects_mutation_while_hashing(tmp_path: Path, monkeypatch) -> None:
+def test_verified_stream_rejects_mutation_while_open(tmp_path: Path, monkeypatch) -> None:
     reader = admitted(tmp_path, b"hello")
     target = tmp_path / "data"
     before = target.stat()
+    real_signature = verify._signature
 
-    class MutatingHash:
-        def __init__(self):
-            self.digest = hashlib.sha256()
+    def mutating_signature(info):
+        # Rewrite the file right after the identity check, before the handle is yielded.
+        target.write_bytes(b"HELLO")
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return real_signature(info)
 
-        def update(self, chunk):
-            self.digest.update(chunk)
-            target.write_bytes(b"HELLO")
-            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
-
-        def hexdigest(self):
-            return self.digest.hexdigest()
-
-    monkeypatch.setattr(verify, "hashlib", SimpleNamespace(sha256=MutatingHash))
+    monkeypatch.setattr(verify, "_signature", mutating_signature)
     with (
-        pytest.raises(RevisionVerificationError, match="size or digest mismatch"),
-        reader.open_verified("data"),
+        pytest.raises(RevisionVerificationError, match="changed while open"),
+        reader.open_verified("data") as stream,
     ):
-        pytest.fail("file modified during hashing was handed to the decoder")
+        stream.read()
     assert target.read_bytes() == b"HELLO"
 
 

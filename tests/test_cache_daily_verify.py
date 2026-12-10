@@ -515,7 +515,9 @@ def test_partitioned_entry_skips_hashing_and_parses_its_manifest_lazily(request)
     scope = frozenset({CoverageCell("bars", JAN_31, "A")})
     first = preflight(provider, scope, trusted={"fixture": provider})
     assert first.manifest["host_counters"]["admissions"] == 1
-    assert first.manifest["host_counters"]["hash_bytes_admission"] > sum(
+    # Every file is hashed exactly once: the manifest read inside the admission
+    # checks identity instead of hashing again.
+    assert first.manifest["host_counters"]["hash_bytes_admission"] >= sum(
         entry.size for entry in left.files
     )
     second = preflight(provider, scope, trusted={"fixture": provider})
