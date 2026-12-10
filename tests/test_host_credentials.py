@@ -244,3 +244,19 @@ def test_discovery_does_not_finalize_the_registry(fake_entry_points, isolated_ho
     discover_providers(registry=registry, explicit={"token": "synthetic-token-value"})
     with pytest.raises(RuntimeError):
         registry.owner_of("JOSEPH_EXAMPLE_TOKEN")
+
+
+def test_storage_declaration_refused_before_any_credentials_or_activation(
+    fake_entry_points, monkeypatch
+):
+    class StorageProvider:
+        storage_location_required = True
+
+    fake_entry_points({"normal": DeclaringProvider, "storage": StorageProvider})
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("credentials read")
+
+    monkeypatch.setattr("joseph_dal.host.resolve_auth", forbidden)
+    with pytest.raises(ProviderDiscoveryError, match="provider 'storage'"):
+        discover_providers()

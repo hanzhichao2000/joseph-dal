@@ -357,3 +357,33 @@ def test_closed_week_failure_does_not_disclose_configuration(tmp_path, capsys):
     assert "closed-week" in str(error.value)
     assert all(canary not in value for value in (str(error.value), stderr, manifest))
     assert '"status": "failure"' in manifest
+
+
+def test_storage_requirement_precedes_config_reads_and_activation():
+    class NoReads(dict):
+        def __iter__(self):
+            raise AssertionError("configuration read")
+
+        def keys(self):
+            raise AssertionError("configuration read")
+
+        def __getitem__(self, key):
+            raise AssertionError("configuration read")
+
+    class Normal:
+        provider_id = "normal"
+        transports = ("file",)
+        capabilities = ()
+
+        def __init__(self):
+            raise AssertionError("activation")
+
+    class Storage:
+        provider_id = "storage"
+        storage_location_required = True
+
+    module = ModuleType("plugin")
+    module.DAL_PROVIDERS = {"normal": Normal, "storage": Storage}
+    with pytest.raises(ProviderDiscoveryError, match="provider 'storage'") as error:
+        discover_batch_providers([module], offline_config=NoReads(VALUE="secret"))
+    assert "secret" not in str(error.value)
