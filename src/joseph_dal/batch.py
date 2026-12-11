@@ -546,8 +546,11 @@ def select_preflight(
     manifest: Mapping[str, Any] | None = None,
     read_policy: ReadPolicy = "local_first",
     allow_partial: bool = False,
+    persist_manifest: bool = True,
 ) -> tuple[str, PreflightResult]:
     """Resolve one nonempty capability demand, trying each provider for the whole demand."""
+    if type(persist_manifest) is not bool:
+        raise TypeError("persist_manifest must be bool")
     requested = frozenset(demand)
     capabilities = {cell.capability_id for cell in requested}
     if len(capabilities) != 1:
@@ -604,9 +607,15 @@ def select_preflight(
         spec = SourceSpec(source, revisions=revisions, manifest=manifest)
         try:
             result = (
-                _cached_preflight(requested, spec, provider_cache, allow_partial=allow_partial)
+                _cached_preflight(
+                    requested,
+                    spec,
+                    provider_cache,
+                    allow_partial=allow_partial,
+                    persist_manifest=persist_manifest,
+                )
                 if provider_cache is not None
-                else preflight(requested, spec)
+                else preflight(requested, spec, persist_manifest=persist_manifest)
             )
         except GapError as exc:
             if pinned:

@@ -11,9 +11,13 @@ from joseph_dal.preflight import PreflightResult, SourceSpec, _preflight
 
 
 def cached_preflight(
-    demand: Iterable[CoverageCell], source: SourceSpec | Any, cache_dir: Path
+    demand: Iterable[CoverageCell],
+    source: SourceSpec | Any,
+    cache_dir: Path,
+    *,
+    persist_manifest: bool = True,
 ) -> PreflightResult:
-    return _cached_preflight(demand, source, cache_dir)
+    return _cached_preflight(demand, source, cache_dir, persist_manifest=persist_manifest)
 
 
 def _cached_preflight(
@@ -22,6 +26,7 @@ def _cached_preflight(
     cache_dir: Path,
     *,
     allow_partial: bool = False,
+    persist_manifest: bool = True,
 ) -> PreflightResult:
     spec = source if isinstance(source, SourceSpec) else SourceSpec(source)
     if getattr(spec.source, "read_policy", "live") != "local_first":
@@ -30,4 +35,10 @@ def _cached_preflight(
         raise ValueError(
             "cached preflight cannot combine cache discovery with explicit revisions or replay"
         )
-    return _preflight(demand, spec, cache_dir=cache_dir, allow_partial=allow_partial)
+    return _preflight(
+        demand,
+        spec,
+        cache_dir=cache_dir,
+        allow_partial=allow_partial,
+        persist_manifest=persist_manifest,
+    )

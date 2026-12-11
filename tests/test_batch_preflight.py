@@ -914,3 +914,117 @@ def test_batch_sweeps_once_across_providers_capabilities_and_warm_lookups(
         assert result.manifest["status"] == "success"
     assert calls == [cache]
     assert result.manifest["host_counters"]["index_entries_read"] == 0
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_pinned_ephemeral_preflight_preserves_evidence(plugins, tmp_path, monkeypatch, missing):
+    import os
+
+    modules, _ = plugins
+    providers = discover_batch_providers(modules[:1])
+    root = _publish(tmp_path / "pins", "preferred", {CELL})
+    demand = {CELL, OTHER} if missing else {CELL}
+    work = tmp_path / "run"
+    calls = []
+    fsync = os.fsync
+
+    def record_fsync(fd):
+        calls.append(fd)
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    kwargs = {"work_dir": work, "revisions": (root,)}
+    if missing:
+        with pytest.raises(GapError) as durable:
+            select_preflight(demand, ["preferred"], providers, **kwargs)
+        baseline = durable.value.manifest
+    else:
+        _, original = select_preflight(demand, ["preferred"], providers, **kwargs)
+        baseline = original.manifest
+    assert len(calls) == 2
+    (work / "manifest.json").unlink()
+    calls.clear()
+    providers = discover_batch_providers(modules[:1])
+    if missing:
+        with pytest.raises(GapError) as ephemeral:
+            select_preflight(demand, ["preferred"], providers, persist_manifest=False, **kwargs)
+        assert ephemeral.value.gaps == frozenset({OTHER})
+        assert ephemeral.value.manifest == baseline
+        assert ephemeral.value.manifest["status"] == "failure"
+        assert ephemeral.value.manifest["gaps"] == [
+            {"capability_id": "daily", "day": "2024-01-03", "symbol": "A"}
+        ]
+        assert ephemeral.value.journal == []
+    else:
+        _, result = select_preflight(
+            demand, ["preferred"], providers, persist_manifest=False, **kwargs
+        )
+        assert result.manifest == baseline
+        assert result.gaps == original.gaps
+        assert [(r.revision.record, r.scope) for r in result.revisions] == [
+            (r.revision.record, r.scope) for r in original.revisions
+        ]
+    assert calls == []
+    assert not (work / "manifest.json").exists()
+
+
+def test_cached_ephemeral_preflight_reuses_verified_revision(plugins, tmp_path, monkeypatch):
+    import joseph_dal.preflight as preflight_module
+
+    modules, calls = plugins
+    providers = discover_batch_providers(modules[:1])
+    cache = tmp_path / "cache"
+    root = _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    persisted = []
+    original = preflight_module._persist
+
+    def track_persist(path, manifest):
+        persisted.append(path)
+        original(path, manifest)
+
+    monkeypatch.setattr(preflight_module, "_persist", track_persist)
+    for index in range(2):
+        work = tmp_path / f"run-{index}"
+        _, result = select_preflight(
+            {CELL},
+            ["preferred"],
+            providers,
+            work_dir=work,
+            cache_dir=cache,
+            persist_manifest=False,
+        )
+        assert result.revisions[0].revision.record.source == "preferred"
+        assert result.manifest["revisions"][0]["root"] == str(root)
+        assert not (work / "manifest.json").exists()
+    assert persisted == []
+    assert calls == []
+    (root / "data").write_text("corrupt")
+    monkeypatch.setattr(
+        modules[0].DAL_PROVIDERS["preferred"], "acquire", lambda *args, **kwargs: []
+    )
+    with pytest.raises(GapError):
+        select_preflight(
+            {CELL},
+            ["preferred"],
+            providers,
+            work_dir=tmp_path / "bad",
+            cache_dir=cache,
+            persist_manifest=False,
+        )
+
+
+@pytest.mark.parametrize("value", [1, "false"])
+def test_select_preflight_rejects_non_bool_persist_manifest_without_matching_provider(
+    plugins, tmp_path, value
+):
+    modules, _ = plugins
+    providers = discover_batch_providers(modules)
+    missing_capability = CoverageCell("missing", date(2024, 1, 2), "A")
+    with pytest.raises(TypeError, match="persist_manifest"):
+        select_preflight(
+            {missing_capability},
+            ["preferred"],
+            providers,
+            work_dir=tmp_path,
+            persist_manifest=value,
+        )

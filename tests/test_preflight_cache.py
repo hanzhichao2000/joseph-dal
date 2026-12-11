@@ -5,7 +5,7 @@ import pytest
 from test_preflight import revision
 
 from joseph_dal.coverage import Coverage, CoverageCell
-from joseph_dal.preflight import SourceSpec, preflight
+from joseph_dal.preflight import GapError, SourceSpec, preflight
 from joseph_dal.preflight_cache import cached_preflight
 
 
@@ -85,3 +85,30 @@ def test_oversized_receipt_is_rejected(tmp_path):
     (item.root / "receipt.json").write_bytes(item.receipt.encode() + b" " * (8 * 1024 * 1024))
     with pytest.raises(RevisionVerificationError, match="receipt"):
         admit_receipt_file(item.root, "receipt.json")
+
+
+def test_cached_preflight_ephemeral_reuses_verified_pin(tmp_path, monkeypatch):
+    import os
+
+    retained = tmp_path / "cache"
+    retained.mkdir()
+    item = revision(retained / "revision", ["2024-01-02"])
+    (item.root / "receipt.json").write_text(item.receipt)
+    provider = Provider()
+    provider.work_dir = tmp_path / "run"
+    calls = []
+    monkeypatch.setattr(os, "fsync", lambda fd: calls.append(fd))
+    for _ in range(2):
+        result = cached_preflight([cell(2)], provider, retained, persist_manifest=False)
+        assert result.revisions[0].revision.record == item.pin
+        assert result.revisions[0].scope == frozenset({cell(2)})
+        assert result.gaps == frozenset()
+    assert provider.requests == []
+    assert calls == []
+    assert not (provider.work_dir / "manifest.json").exists()
+    (item.root / "data").write_text("corrupt")
+    provider.work_dir = tmp_path / "failure"
+    with pytest.raises(GapError) as failure:
+        cached_preflight([cell(2)], provider, retained, persist_manifest=False)
+    assert failure.value.gaps == frozenset({cell(2)})
+    assert provider.requests == [frozenset({cell(2)})]

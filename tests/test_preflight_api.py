@@ -580,3 +580,72 @@ def test_partial_failure_preserves_valid_revision_when_another_is_corrupt(tmp_pa
     assert failure.value.journal[-1]["observed_cells"] == [
         {"capability_id": "daily", "day": "2024-01-02", "symbol": "A"}
     ]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_ephemeral_manifest_matches_durable_and_skips_fsync(tmp_path, monkeypatch, missing):
+    import os
+
+    from joseph_dal.preflight import GapError
+
+    item = revision(tmp_path / "revision", ["2024-01-02"])
+    (item.root / "receipt.json").write_text(item.receipt)
+    work = tmp_path / "run"
+    provider = configured(OfflineProvider(), read_policy="strict_local", work_dir=work)
+    spec = SourceSpec(provider, revisions=() if missing else (item.root,))
+    calls = []
+    fsync = os.fsync
+
+    def record_fsync(fd):
+        calls.append(fd)
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    if missing:
+        with pytest.raises(GapError) as durable:
+            preflight({CELL}, spec)
+        baseline = durable.value.manifest
+        assert durable.value.gaps == frozenset({CELL})
+        assert durable.value.journal == []
+    else:
+        baseline_result = preflight({CELL}, spec)
+        baseline = baseline_result.manifest
+    assert len(calls) == 2
+    assert json.loads((work / "manifest.json").read_text()) == baseline
+    (work / "manifest.json").unlink()
+    calls.clear()
+    if missing:
+        with pytest.raises(GapError) as ephemeral:
+            preflight({CELL}, spec, persist_manifest=False)
+        assert ephemeral.value.gaps == frozenset({CELL})
+        assert ephemeral.value.manifest == baseline
+        assert ephemeral.value.manifest["status"] == "failure"
+        assert ephemeral.value.manifest["gaps"] == [
+            {"capability_id": "daily", "day": "2024-01-02", "symbol": "A"}
+        ]
+        assert ephemeral.value.journal == []
+    else:
+        result = preflight({CELL}, spec, persist_manifest=False)
+        assert result.manifest == baseline
+        assert result.gaps == baseline_result.gaps
+        assert [(r.revision.record, r.scope) for r in result.revisions] == [
+            (r.revision.record, r.scope) for r in baseline_result.revisions
+        ]
+    assert calls == []
+    assert not (work / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("value", [1, "false"])
+def test_preflight_rejects_non_bool_persist_manifest(value):
+    with pytest.raises(TypeError, match="persist_manifest"):
+        preflight({CELL}, OfflineProvider(), persist_manifest=value)
+
+
+def test_ephemeral_preflight_without_work_dir(tmp_path):
+    item = revision(tmp_path / "revision", ["2024-01-02"])
+    (item.root / "receipt.json").write_text(item.receipt)
+    provider = configured(OfflineProvider(), read_policy="strict_local", work_dir=None)
+    result = preflight({CELL}, SourceSpec(provider, revisions=(item.root,)), persist_manifest=False)
+    assert result.gaps == frozenset()
+    assert result.revisions[0].revision.record == item.pin
+    assert result.manifest["status"] == "success"
