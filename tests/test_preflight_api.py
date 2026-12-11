@@ -633,3 +633,19 @@ def test_ephemeral_manifest_matches_durable_and_skips_fsync(tmp_path, monkeypatc
         ]
     assert calls == []
     assert not (work / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("value", [1, "false"])
+def test_preflight_rejects_non_bool_persist_manifest(value):
+    with pytest.raises(TypeError, match="persist_manifest"):
+        preflight({CELL}, OfflineProvider(), persist_manifest=value)
+
+
+def test_ephemeral_preflight_without_work_dir(tmp_path):
+    item = revision(tmp_path / "revision", ["2024-01-02"])
+    (item.root / "receipt.json").write_text(item.receipt)
+    provider = configured(OfflineProvider(), read_policy="strict_local", work_dir=None)
+    result = preflight({CELL}, SourceSpec(provider, revisions=(item.root,)), persist_manifest=False)
+    assert result.gaps == frozenset()
+    assert result.revisions[0].revision.record == item.pin
+    assert result.manifest["status"] == "success"

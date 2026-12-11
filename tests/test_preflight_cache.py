@@ -5,7 +5,7 @@ import pytest
 from test_preflight import revision
 
 from joseph_dal.coverage import Coverage, CoverageCell
-from joseph_dal.preflight import SourceSpec, preflight
+from joseph_dal.preflight import GapError, SourceSpec, preflight
 from joseph_dal.preflight_cache import cached_preflight
 
 
@@ -107,7 +107,8 @@ def test_cached_preflight_ephemeral_reuses_verified_pin(tmp_path, monkeypatch):
     assert calls == []
     assert not (provider.work_dir / "manifest.json").exists()
     (item.root / "data").write_text("corrupt")
-    provider.read_policy = "local_first"
     provider.work_dir = tmp_path / "failure"
-    with pytest.raises(ValueError):
+    with pytest.raises(GapError) as failure:
         cached_preflight([cell(2)], provider, retained, persist_manifest=False)
+    assert failure.value.gaps == frozenset({cell(2)})
+    assert provider.requests == [frozenset({cell(2)})]

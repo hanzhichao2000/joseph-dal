@@ -549,6 +549,8 @@ def select_preflight(
     persist_manifest: bool = True,
 ) -> tuple[str, PreflightResult]:
     """Resolve one nonempty capability demand, trying each provider for the whole demand."""
+    if type(persist_manifest) is not bool:
+        raise TypeError("persist_manifest must be bool")
     requested = frozenset(demand)
     capabilities = {cell.capability_id for cell in requested}
     if len(capabilities) != 1:

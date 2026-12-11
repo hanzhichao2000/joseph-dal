@@ -1011,3 +1011,20 @@ def test_cached_ephemeral_preflight_reuses_verified_revision(plugins, tmp_path, 
             cache_dir=cache,
             persist_manifest=False,
         )
+
+
+@pytest.mark.parametrize("value", [1, "false"])
+def test_select_preflight_rejects_non_bool_persist_manifest_without_matching_provider(
+    plugins, tmp_path, value
+):
+    modules, _ = plugins
+    providers = discover_batch_providers(modules)
+    missing_capability = CoverageCell("missing", date(2024, 1, 2), "A")
+    with pytest.raises(TypeError, match="persist_manifest"):
+        select_preflight(
+            {missing_capability},
+            ["preferred"],
+            providers,
+            work_dir=tmp_path,
+            persist_manifest=value,
+        )
