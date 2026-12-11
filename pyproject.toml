@@ -8,7 +8,7 @@ version = "0.4.2"
 description = "DAL plugin host: capability protocols, entry-point discovery, strict-local refusal, revision verification."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a3e7c0a211e6edda1000b33282c20ce90742422f"]
+dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@d8d62b59fdae88456ca34804e0791f5ee248802b"]
 license = { text = "Apache-2.0" }
 
 [project.scripts]
