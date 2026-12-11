@@ -315,8 +315,10 @@ def _check_cache_overlap(
         ) from None
 
 
-def preflight(demand: Iterable[CoverageCell], source: SourceSpec | Any) -> PreflightResult:
-    return _preflight(demand, source)
+def preflight(
+    demand: Iterable[CoverageCell], source: SourceSpec | Any, *, persist_manifest: bool = True
+) -> PreflightResult:
+    return _preflight(demand, source, persist_manifest=persist_manifest)
 
 
 def _preflight(
@@ -325,7 +327,11 @@ def _preflight(
     cache_dir: Path | None = None,
     *,
     allow_partial: bool = False,
+    persist_manifest: bool = True,
 ) -> PreflightResult:
+    if type(persist_manifest) is not bool:
+        raise TypeError("persist_manifest must be bool")
+
     from types import SimpleNamespace
 
     from joseph_dal.streaming import ScopedRevision
@@ -741,7 +747,7 @@ def _preflight(
             manifest["strict_local_zero_host_live"] = True
         manifest["status"] = "partial" if remaining else "success"
         manifest["gaps"] = _cells(remaining)
-        if spec.work_dir is not None and not remaining:
+        if persist_manifest and spec.work_dir is not None and not remaining:
             spec.work_dir.mkdir(parents=True, exist_ok=True)
             _persist(spec.work_dir / "manifest.json", manifest)
         print(
@@ -774,7 +780,7 @@ def _preflight(
         try:
             manifest["error"] = type(exc).__name__
             manifest["gaps"] = _cells(remaining)
-            if spec.work_dir is not None:
+            if persist_manifest and spec.work_dir is not None:
                 spec.work_dir.mkdir(parents=True, exist_ok=True)
                 _persist(spec.work_dir / "manifest.json", manifest)
         except BaseException as evidence_error:  # noqa: BLE001
