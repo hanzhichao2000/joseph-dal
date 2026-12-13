@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import date, datetime
 from importlib.metadata import version
 from statistics import fmean, pstdev
@@ -18,6 +19,11 @@ from joseph_dal.universe_filter import (
     admitted_catalog,
     admitted_observations,
 )
+
+
+def _consumer_symbol(symbol: str) -> str:
+    match = re.fullmatch(r"([A-Z]{1,3}[0-9]{4})\.CFE", symbol)
+    return f"CFFEX.{match.group(1)}" if match else symbol
 
 
 def _metadata_clocks_valid(row: dict[str, Any], cutoff: datetime) -> bool:
@@ -236,4 +242,4 @@ class FuturesUniverseFilter:
                 for o, a in zip(oi, amount)
             ]
             winner = eligible[max(range(len(scores)), key=lambda i: scores[i])]
-        return Resolved(winner["symbol"], receipt)
+        return Resolved(_consumer_symbol(winner["symbol"]), receipt)
