@@ -25,6 +25,346 @@ _WINDOW = Window(start=date(2030, 1, 7), end=date(2030, 1, 8))
 _SYMBOL = "ETF1"
 
 
+def test_file_only_batch_decoder_is_registered_without_live_runtime() -> None:
+    import joseph_dal_cnequity
+
+    from joseph_dal.batch import discover_batch_providers
+
+    registrations = discover_batch_providers([joseph_dal_cnequity])
+    decoder = registrations["cnequity_etf"]
+    assert decoder.transports == ("file",)
+    assert decoder.capabilities[_CAPABILITY].source == "cnequity@0.25.0"
+
+
+def test_file_only_batch_decoder_exposes_offline_read_methods() -> None:
+    from inspect import getattr_static
+
+    from joseph_dal_cnequity import CnequityEtfBatchProvider
+
+    for method in ("compatible", "coverage", "iter_events", "closed_week_before"):
+        assert isinstance(getattr_static(CnequityEtfBatchProvider, method, None), staticmethod)
+
+
+def test_file_decoder_validates_and_reads_exported_snapshot(
+    monkeypatch: pytest.MonkeyPatch, etf_request: EtfBundleConfig, tmp_path: Path
+) -> None:
+    from joseph_dal_cnequity import CnequityEtfBatchProvider
+
+    _install_source(monkeypatch, etf_request)
+    root = tmp_path / "revision"
+    record = CnequityProvider(cne_bin="native-cne", etf_bundle=etf_request).export(
+        _CAPABILITY, _WINDOW, root
+    )
+    admitted = admit_receipt_file(root, f"{_CAPABILITY}.revision.json", record)
+    assert CnequityEtfBatchProvider.compatible(admitted)
+    assert len(CnequityEtfBatchProvider.coverage(admitted).cells) == 2
+    events = list(CnequityEtfBatchProvider.iter_events(admitted, _CAPABILITY))
+    assert len(events) == 2
+    assert events[0][1].isoformat() == "2030-01-07T07:00:00+00:00"
+    assert events[0][2]["adj_is_exact"] is True
+    assert len(CnequityEtfBatchProvider.calendar(admitted)) == 2
+
+
+def test_file_decoder_requires_caller_expected_record(
+    monkeypatch: pytest.MonkeyPatch, etf_request: EtfBundleConfig, tmp_path: Path
+) -> None:
+    import joseph_dal_cnequity
+
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.exceptions import RevisionVerificationError
+
+    _install_source(monkeypatch, etf_request)
+    root = tmp_path / "revision"
+    record = CnequityProvider(cne_bin="native-cne", etf_bundle=etf_request).export(
+        _CAPABILITY, _WINDOW, root
+    )
+    provider = joseph_dal_cnequity.CnequityEtfBatchProvider
+    registrations = discover_batch_providers(
+        [joseph_dal_cnequity], trusted_local_providers={"cnequity_etf": provider}
+    )
+    demand = {CoverageCell(_CAPABILITY, _WINDOW.start, _SYMBOL)}
+    with pytest.raises(ValueError, match="expected record"):
+        select_preflight(
+            demand, ["cnequity_etf"], registrations, work_dir=tmp_path, revisions=(root,)
+        )
+    _, result = select_preflight(
+        demand,
+        ["cnequity_etf"],
+        registrations,
+        work_dir=tmp_path,
+        revisions=(root,),
+        expected_record=record,
+    )
+    assert result.manifest["status"] == "success"
+    wrong = record.model_copy(update={"source": "wrong"})
+    with pytest.raises(RevisionVerificationError):
+        select_preflight(
+            demand,
+            ["cnequity_etf"],
+            registrations,
+            work_dir=tmp_path,
+            revisions=(root,),
+            expected_record=wrong,
+        )
+
+
+def test_direct_preflight_requires_independent_caller_pin(
+    monkeypatch: pytest.MonkeyPatch, etf_request: EtfBundleConfig, tmp_path: Path
+) -> None:
+    from joseph_dal_cnequity import CnequityEtfBatchProvider
+
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.exceptions import RevisionVerificationError
+    from joseph_dal.preflight import SourceSpec, preflight
+    from joseph_dal.preflight_cache import cached_preflight
+    from joseph_dal.streaming import open_stream
+
+    _install_source(monkeypatch, etf_request)
+    root = tmp_path / "revision"
+    record = CnequityProvider(cne_bin="native-cne", etf_bundle=etf_request).export(
+        _CAPABILITY, _WINDOW, root
+    )
+
+    class DirectProvider(CnequityEtfBatchProvider):
+        source = record.source
+        schema_version = record.schema_version
+        read_policy = "local_first"
+        on_gap = "reject"
+
+    demand = {CoverageCell(_CAPABILITY, _WINDOW.start, _SYMBOL)}
+    provider = DirectProvider()
+    provider.expected_record = record
+    explicit = SourceSpec(provider, revisions=(root,))
+    with pytest.raises(ValueError, match="expected record"):
+        preflight(demand, explicit, persist_manifest=False)
+    with pytest.raises(ValueError, match="expected record"):
+        preflight(demand, SourceSpec(DirectProvider, revisions=(root,)), persist_manifest=False)
+    with pytest.raises(ValueError, match="expected record"):
+        cached_preflight(demand, provider, tmp_path / "empty-cache", persist_manifest=False)
+    result = preflight(demand, explicit, expected_record=record, persist_manifest=False)
+    stream = open_stream(result.revisions, _CAPABILITY)
+    assert stream.next()["symbol"] == _SYMBOL
+    replay = SourceSpec(provider, manifest=result.manifest)
+    with pytest.raises(ValueError, match="expected record"):
+        preflight(demand, replay, persist_manifest=False)
+    wrong = record.model_copy(update={"source": "wrong"})
+    with pytest.raises(RevisionVerificationError):
+        preflight(demand, explicit, expected_record=wrong, persist_manifest=False)
+    with pytest.raises(ValueError, match="expected record mismatch"):
+        preflight(demand, replay, expected_record=wrong, persist_manifest=False)
+    assert preflight(demand, replay, expected_record=record, persist_manifest=False).revisions
+
+
+def test_narrow_scope_keeps_published_distribution_once(
+    monkeypatch: pytest.MonkeyPatch, etf_request: EtfBundleConfig, tmp_path: Path
+) -> None:
+    import joseph_dal_cnequity
+
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.streaming import open_stream
+
+    inventory = json.loads(etf_request.inventory_path.read_text())
+    inventory["boundary_events"] = [
+        {
+            "symbol": _SYMBOL,
+            "publication_date": "2030-01-06",
+            "record_date": "2030-01-08",
+            "ex_date": "2030-01-09",
+            "payment_date": "2030-01-10",
+            "cash_yuan_per_unit": "0.1",
+            "notice_url": "https://example.org/notice",
+            "notice_sha256": "a" * 64,
+        }
+    ]
+    etf_request.inventory_path.write_text(json.dumps(inventory))
+    etf_request = replace(
+        etf_request,
+        inventory_digest=hashlib.sha256(etf_request.inventory_path.read_bytes()).hexdigest(),
+    )
+    _install_source(monkeypatch, etf_request)
+    root = tmp_path / "revision"
+    record = CnequityProvider(cne_bin="native-cne", etf_bundle=etf_request).export(
+        _CAPABILITY, _WINDOW, root
+    )
+    provider = joseph_dal_cnequity.CnequityEtfBatchProvider
+    registrations = discover_batch_providers(
+        [joseph_dal_cnequity], trusted_local_providers={"cnequity_etf": provider}
+    )
+    demand = {CoverageCell(_CAPABILITY, _WINDOW.end, _SYMBOL)}
+    _, result = select_preflight(
+        demand,
+        ["cnequity_etf"],
+        registrations,
+        work_dir=tmp_path,
+        revisions=(root,),
+        expected_record=record,
+    )
+    stream = open_stream(result.revisions, _CAPABILITY)
+    events = []
+    while stream.peek() is not None:
+        events.append(stream.next())
+    distributions = [event for event in events if event.get("type") == "distribution"]
+    assert len(distributions) == 1
+    assert distributions[0]["timestamp"].isoformat() == "2030-01-06T15:59:59.999999+00:00"
+    assert distributions[0]["record_date"] == "2030-01-08"
+    assert distributions[0]["day"] == date(2030, 1, 6)
+    assert distributions[0]["event_id"] == "a" * 64
+    assert distributions[0]["amount_per_unit"] == "0.1"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("notice_sha256", None),
+        ("cash_yuan_per_unit", None),
+        ("event_id", "conflict"),
+        ("amount_per_unit", "0.2"),
+    ],
+)
+def test_distribution_rejects_missing_or_conflicting_identity_and_amount(
+    monkeypatch: pytest.MonkeyPatch,
+    etf_request: EtfBundleConfig,
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
+    inventory = json.loads(etf_request.inventory_path.read_text())
+    event = {
+        "symbol": _SYMBOL,
+        "publication_date": "2030-01-06",
+        "record_date": "2030-01-08",
+        "ex_date": "2030-01-09",
+        "payment_date": "2030-01-10",
+        "cash_yuan_per_unit": "0.1",
+        "notice_url": "https://example.org/notice",
+        "notice_sha256": "a" * 64,
+    }
+    event[field] = value
+    inventory["boundary_events"] = [event]
+    etf_request.inventory_path.write_text(json.dumps(inventory))
+    etf_request = replace(
+        etf_request,
+        inventory_digest=hashlib.sha256(etf_request.inventory_path.read_bytes()).hexdigest(),
+    )
+    _install_source(monkeypatch, etf_request)
+    with pytest.raises(ValueError):
+        CnequityProvider(cne_bin="native-cne", etf_bundle=etf_request).export(
+            _CAPABILITY, _WINDOW, tmp_path / "out"
+        )
+
+
+def test_decoder_rejects_duplicate_notice_identity(
+    monkeypatch: pytest.MonkeyPatch, etf_request: EtfBundleConfig, tmp_path: Path
+) -> None:
+    from joseph_dal_cnequity import CnequityEtfBatchProvider
+
+    inventory = json.loads(etf_request.inventory_path.read_text())
+    event = {
+        "symbol": _SYMBOL,
+        "publication_date": "2030-01-06",
+        "record_date": "2030-01-08",
+        "ex_date": "2030-01-09",
+        "payment_date": "2030-01-10",
+        "cash_yuan_per_unit": "0.1",
+        "notice_url": "https://example.org/notice",
+        "notice_sha256": "a" * 64,
+    }
+    inventory["boundary_events"] = [event, {**event, "ex_date": "2030-01-10"}]
+    etf_request.inventory_path.write_text(json.dumps(inventory))
+    etf_request = replace(
+        etf_request,
+        inventory_digest=hashlib.sha256(etf_request.inventory_path.read_bytes()).hexdigest(),
+    )
+    _install_source(monkeypatch, etf_request)
+    root = tmp_path / "revision"
+    record = CnequityProvider(cne_bin="native-cne", etf_bundle=etf_request).export(
+        _CAPABILITY, _WINDOW, root
+    )
+    revision = admit_receipt_file(root, f"{_CAPABILITY}.revision.json", record)
+    with pytest.raises(ValueError, match="event identity"):
+        CnequityEtfBatchProvider.coverage(revision)
+
+
+@pytest.mark.parametrize("same_scope", [True, False])
+def test_multiple_etf_scopes_are_rejected_before_any_event(
+    monkeypatch: pytest.MonkeyPatch,
+    etf_request: EtfBundleConfig,
+    tmp_path: Path,
+    same_scope: bool,
+) -> None:
+    import shutil
+
+    import joseph_dal_cnequity
+
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.streaming import ScopedRevision, open_stream
+
+    inventory = json.loads(etf_request.inventory_path.read_text())
+    inventory["boundary_events"] = [
+        {
+            "symbol": _SYMBOL,
+            "publication_date": "2030-01-06",
+            "record_date": "2030-01-08",
+            "ex_date": "2030-01-09",
+            "payment_date": "2030-01-10",
+            "cash_yuan_per_unit": "0.1",
+            "notice_url": "https://example.org/notice",
+            "notice_sha256": "a" * 64,
+        }
+    ]
+    etf_request.inventory_path.write_text(json.dumps(inventory))
+    etf_request = replace(
+        etf_request,
+        inventory_digest=hashlib.sha256(etf_request.inventory_path.read_bytes()).hexdigest(),
+    )
+    _install_source(monkeypatch, etf_request)
+    root = tmp_path / "revision"
+    record = CnequityProvider(cne_bin="native-cne", etf_bundle=etf_request).export(
+        _CAPABILITY, _WINDOW, root
+    )
+    second_root = tmp_path / "revision-copy"
+    shutil.copytree(root, second_root)
+    second_revision = admit_receipt_file(second_root, f"{_CAPABILITY}.revision.json", record)
+    provider = joseph_dal_cnequity.CnequityEtfBatchProvider
+    registrations = discover_batch_providers(
+        [joseph_dal_cnequity], trusted_local_providers={"cnequity_etf": provider}
+    )
+    first = CoverageCell(_CAPABILITY, _WINDOW.start, _SYMBOL)
+    second = first if same_scope else CoverageCell(_CAPABILITY, _WINDOW.end, _SYMBOL)
+    _, result = select_preflight(
+        {first, second},
+        ["cnequity_etf"],
+        registrations,
+        work_dir=tmp_path,
+        revisions=(root,),
+        expected_record=record,
+    )
+    with pytest.raises(ValueError, match="single.*revision"):
+        select_preflight(
+            {first, second},
+            ["cnequity_etf"],
+            registrations,
+            work_dir=tmp_path,
+            revisions=(root, second_root),
+            expected_record=record,
+        )
+    selected = result.revisions[0]
+    for decoder in (selected.provider, provider):
+        revisions = (
+            ScopedRevision(selected.revision, frozenset({first}), decoder),
+            ScopedRevision(second_revision, frozenset({second}), decoder),
+        )
+        emitted = []
+        with pytest.raises(ValueError, match="single.*revision"):
+            stream = open_stream(iter(revisions), _CAPABILITY, single_revision=True)
+            while stream.peek() is not None:
+                emitted.append(stream.next())
+        assert emitted == []
+
+
 @pytest.fixture
 def etf_request(tmp_path: Path) -> EtfBundleConfig:
     config = tmp_path / "selected.toml"

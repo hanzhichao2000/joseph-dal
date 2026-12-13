@@ -31,6 +31,7 @@ from joseph_dal.protocols import CapabilityDeclaration, ReplayPolicy, Transport,
 from joseph_dal.verify import admit_receipt_file
 
 from .etf import ETF_CAPABILITY, ETF_SCHEMA, EtfBundleConfig, stage_etf_bundle
+from .etf_replay import CnequityEtfDecoder
 
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
 _CALENDAR = "trading_calendar"
@@ -72,6 +73,25 @@ _SCHEMA_VERSION = "cne-contract-0.25.0"
 class CoverageError(ValueError):
     """A window the source cannot vouch for: before the coverage start, outside its calendar, or
     with a trading day missing from the written files. Nothing partial is returned."""
+
+
+class CnequityEtfBatchProvider(CnequityEtfDecoder):
+    provider_id = "cnequity_etf"
+    requires_expected_record = True
+    single_revision = True
+    transports: tuple[Transport, ...] = ("file",)
+    receipt_name = f"{ETF_CAPABILITY}.revision.json"
+    capabilities = (
+        CapabilityDeclaration(
+            capability_id=ETF_CAPABILITY,
+            schema_version=ETF_SCHEMA,
+            source="cnequity@0.25.0",
+            history_mode="by_date",
+        ),
+    )
+
+
+DAL_PROVIDERS = {"cnequity_etf": CnequityEtfBatchProvider}
 
 
 class CnequityProvider:

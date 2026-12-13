@@ -6,6 +6,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from joseph_api import RevisionRecord
+
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import PreflightResult, SourceSpec, _preflight
 
@@ -16,8 +18,15 @@ def cached_preflight(
     cache_dir: Path,
     *,
     persist_manifest: bool = True,
+    expected_record: RevisionRecord | None = None,
 ) -> PreflightResult:
-    return _cached_preflight(demand, source, cache_dir, persist_manifest=persist_manifest)
+    return _cached_preflight(
+        demand,
+        source,
+        cache_dir,
+        persist_manifest=persist_manifest,
+        expected_record=expected_record,
+    )
 
 
 def _cached_preflight(
@@ -27,6 +36,7 @@ def _cached_preflight(
     *,
     allow_partial: bool = False,
     persist_manifest: bool = True,
+    expected_record: RevisionRecord | None = None,
 ) -> PreflightResult:
     spec = source if isinstance(source, SourceSpec) else SourceSpec(source)
     if getattr(spec.source, "read_policy", "live") != "local_first":
@@ -41,4 +51,5 @@ def _cached_preflight(
         cache_dir=cache_dir,
         allow_partial=allow_partial,
         persist_manifest=persist_manifest,
+        expected_record=expected_record,
     )

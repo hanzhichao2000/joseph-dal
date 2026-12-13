@@ -161,7 +161,13 @@ def open_stream(
     provider: StreamingProvider[Revision, Event]
     | ScopedStreamingProvider[Revision, Event]
     | None = None,
+    *,
+    single_revision: bool = False,
 ) -> Stream[Revision, Event]:
+    if single_revision:
+        revisions = tuple(revisions)
+        if len(revisions) > 1:
+            raise ValueError("single revision policy requires at most one scoped revision")
     return Stream(revisions, capability, provider)
 
 

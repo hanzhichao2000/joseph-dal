@@ -111,7 +111,11 @@ def _events(
                 raise ValueError("unsupported dividend boundary outside the ex-date window")
         elif not window.start <= ex_date <= window.end:
             raise ValueError("dividend ex-date is outside the reviewed window")
-        _cash(event["cash_yuan_per_unit"])
+        amount = _cash(event["cash_yuan_per_unit"])
+        if "event_id" in row and row["event_id"] != event["notice_sha256"]:
+            raise ValueError("dividend event identity conflicts with notice")
+        if "amount_per_unit" in row and _cash(row["amount_per_unit"]) != amount:
+            raise ValueError("dividend event amount conflicts with evidence")
         url = urlsplit(event["notice_url"])
         if url.scheme != "https" or not url.netloc or not _SHA256.fullmatch(event["notice_sha256"]):
             raise ValueError("invalid dividend notice URL or SHA-256")

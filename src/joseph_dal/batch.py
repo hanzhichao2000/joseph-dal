@@ -333,6 +333,14 @@ class _BatchSource:
         self.configured = True
 
     @property
+    def single_revision(self) -> bool:
+        return getattr(self.registration.provider, "single_revision", False) is True
+
+    @property
+    def requires_expected_record(self) -> bool:
+        return getattr(self.registration.provider, "requires_expected_record", False) is True
+
+    @property
     def _admission_memo(self) -> _AdmissionMemo:
         return self.registration._admission_memo
 
@@ -547,6 +555,7 @@ def select_preflight(
     read_policy: ReadPolicy = "local_first",
     allow_partial: bool = False,
     persist_manifest: bool = True,
+    expected_record: RevisionRecord | None = None,
 ) -> tuple[str, PreflightResult]:
     """Resolve one nonempty capability demand, trying each provider for the whole demand."""
     if type(persist_manifest) is not bool:
@@ -583,6 +592,11 @@ def select_preflight(
     last_gap = requested
     for provider_id in provider_ids:
         registration = providers[provider_id]
+        if (
+            getattr(registration.provider, "requires_expected_record", False)
+            and expected_record is None
+        ):
+            raise ValueError("provider requires a caller expected record")
         declaration = registration.capabilities.get(capability)
         if declaration is None:
             continue
@@ -613,9 +627,15 @@ def select_preflight(
                     provider_cache,
                     allow_partial=allow_partial,
                     persist_manifest=persist_manifest,
+                    expected_record=expected_record,
                 )
                 if provider_cache is not None
-                else preflight(requested, spec, persist_manifest=persist_manifest)
+                else preflight(
+                    requested,
+                    spec,
+                    persist_manifest=persist_manifest,
+                    expected_record=expected_record,
+                )
             )
         except GapError as exc:
             if pinned:
