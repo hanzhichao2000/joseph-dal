@@ -5,7 +5,7 @@ revisions (capability, version, source, revision id, digest; receipt plus immuta
 file list with per-file digests). Replay consumers should read admitted pinned revisions rather than
 live sources; trusted plugins and callbacks are not sandboxed or globally prevented from networking.
 
-[Quickstart](https://github.com/hanzhichao2000/joseph-docs-public/blob/main/packages/joseph-dal/quickstart.md)
+Quickstart is available in the public documentation repository.
 
 Providers ship as separate plugins (e.g. `dal-cnequity`).
 
@@ -153,9 +153,13 @@ The caller is responsible for resolving configuration and protecting trusted pro
 The current entry point is `preflight(demand, spec)`, with a `SourceSpec` and a provider
 implementing coverage extraction. It returns scoped revisions, a journal and a manifest.
 The revision content digest is in each manifest revision's `record.content_digest`; it is not
-an event-stream hash. Explicit revision roots are admitted from their receipts without an
-independently supplied expected pin. A trusted replay manifest supplies expected records, but
-its authenticity and protection are the caller's responsibility.
+an event-stream hash. By default explicit revision roots are admitted from their receipts without
+an independently supplied expected pin. Providers declaring `requires_expected_record` require
+the caller to pass a trusted `expected_record` to `preflight`, `cached_preflight`, or
+`select_preflight`; a replay manifest or provider attribute does not replace that expectation.
+When supplied, the expected record must match the admitted receipt and any replay manifest record.
+For other providers a trusted replay manifest supplies expected records; its authenticity and
+protection are the caller's responsibility.
 
 The following runnable example uses the minimal offline `FixtureProvider` in
 `tests/test_readme_streaming.py` and the checked-in Parquet fixture. From the repository root,
@@ -402,7 +406,7 @@ Boundaries:
 - Batch consumes the caller's selected modules. Eager discovery uses installed entry points.
 - Provider declarations identify the sources available for point-in-time margin and commission data.
 - Keep run manifests and generated reports out of this repository.
-- Public contracts: https://github.com/hanzhichao2000/joseph-docs-public
+- Public contracts are maintained in the public documentation repository.
 
 ## Local hooks
 
@@ -470,6 +474,16 @@ the bundle before publication.
 Replay with the trusted `RevisionRecord` and `admit_receipt_file`; it verifies
 the bundle locally without a source interpreter or lake. Receipt validation
 and factor coverage do not certify historical availability at a signal cutoff.
+The file-only ETF provider requires one trusted revision: preflight rejects multiple
+revision specifications or selected scoped revisions. For manually assembled
+`open_stream` inputs, pass `single_revision=True` to reject multiple scoped
+revisions before any event. A mixed or lazy low-level stream without that explicit
+policy is not a trusted ETF replay path; separate streams do not deduplicate
+publication events. Distribution events expose `day` as the publication date,
+`event_id` as the verified notice SHA-256, and `amount_per_unit` as the validated
+positive decimal string in CNY; publication, record, ex-date, payment and symbol
+fields remain available. Conflicting supplied generic identity or amount fields
+are rejected.
 
 ### Republishing verified files
 

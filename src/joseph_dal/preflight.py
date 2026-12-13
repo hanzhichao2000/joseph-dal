@@ -316,9 +316,15 @@ def _check_cache_overlap(
 
 
 def preflight(
-    demand: Iterable[CoverageCell], source: SourceSpec | Any, *, persist_manifest: bool = True
+    demand: Iterable[CoverageCell],
+    source: SourceSpec | Any,
+    *,
+    persist_manifest: bool = True,
+    expected_record: RevisionRecord | None = None,
 ) -> PreflightResult:
-    return _preflight(demand, source, persist_manifest=persist_manifest)
+    return _preflight(
+        demand, source, persist_manifest=persist_manifest, expected_record=expected_record
+    )
 
 
 def _preflight(
@@ -328,6 +334,7 @@ def _preflight(
     *,
     allow_partial: bool = False,
     persist_manifest: bool = True,
+    expected_record: RevisionRecord | None = None,
 ) -> PreflightResult:
     if type(persist_manifest) is not bool:
         raise TypeError("persist_manifest must be bool")
@@ -345,6 +352,15 @@ def _preflight(
     requested = frozenset(demand)
     supplied = source if isinstance(source, SourceSpec) else SourceSpec(source)
     provider = supplied.source
+    if getattr(provider, "single_revision", False) is True and (
+        len(supplied.revisions) > 1
+        or (supplied.manifest is not None and len(supplied.manifest.get("revisions", ())) > 1)
+    ):
+        raise ValueError("single revision policy requires at most one revision")
+    if expected_record is not None and not isinstance(expected_record, RevisionRecord):
+        raise TypeError("expected record must be a RevisionRecord")
+    if getattr(provider, "requires_expected_record", False) and expected_record is None:
+        raise ValueError("provider requires a caller expected record")
     capabilities = {cell.capability_id for cell in requested}
     if len(capabilities) > 1:
         raise ValueError("demand capability mismatch")
@@ -397,6 +413,10 @@ def _preflight(
         every recorded file unchanged and still enforces the pin, so explicit revisions and
         replay rows share it with automatic candidates. Data reads keep their own verification.
         """
+        if expected_record is not None:
+            if pin is not None and pin != expected_record:
+                raise ValueError("manifest expected record mismatch")
+            pin = expected_record
         memo = getattr(provider, "_admission_memo", None) if reuse else None
         with count_admissions() as count:
             try:
@@ -525,6 +545,10 @@ def _preflight(
                 def load_candidate(root: Path) -> frozenset[CoverageCell] | None:
                     nonlocal retired
                     try:
+                        if expected_record is not None:
+                            unpinned = admit_receipt_file(root, spec.receipt_name)
+                            if unpinned.record != expected_record:
+                                return None
                         candidate = admit(root, spec.receipt_name, reuse=True)
                         if (
                             candidate.record.source,
@@ -571,12 +595,15 @@ def _preflight(
                     roots = sorted(spec.cache_dir.iterdir())
                 else:
                     index = index_factory(spec.cache_dir)
-                    roots = index.lookup(requested, load_candidate)
+                    pin_identity = (
+                        expected_record.to_json() if expected_record is not None else None
+                    )
+                    roots = index.lookup(requested, load_candidate, pin_identity)
                     counters["index_entries_read"] = index.entries_read
                     if retired:
                         retired = False
                         loaded.clear()
-                        roots = index.lookup(requested, load_candidate)
+                        roots = index.lookup(requested, load_candidate, pin_identity)
                         counters["index_entries_read"] += index.entries_read
                         if retired:
                             raise ValueError("cache changed repeatedly during retirement")
@@ -731,6 +758,8 @@ def _preflight(
                         }
                     )
             counters["dispatch_successes"] = 1
+        if getattr(provider, "single_revision", False) is True and len(scoped) > 1:
+            raise ValueError("single revision policy requires at most one revision")
         for item in scoped:
             for entry in item.revision.record.files:
                 item.revision.verify_file(entry.path)

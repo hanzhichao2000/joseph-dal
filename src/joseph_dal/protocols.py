@@ -1,4 +1,4 @@
-"""Provider protocol (see joseph-docs-public/contracts/provider-protocol.md).
+"""Provider protocol (see the public provider-protocol contract).
 
 The host imports no provider module by name and contains no provider literal.
 """

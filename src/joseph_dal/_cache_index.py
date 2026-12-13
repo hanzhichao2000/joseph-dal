@@ -26,6 +26,7 @@ class CacheIndex:
         self.fd = -1
         self.lock = Lock()
         self.ready = False
+        self.pin_identity: str | None = None
         self.entries_read = 0
         self.watches: dict[int, Path] = {}
         self.receipts: dict[Path, int] = {}
@@ -183,9 +184,13 @@ class CacheIndex:
         self,
         demand: Iterable[CoverageCell],
         load: Callable[[Path], frozenset[CoverageCell] | None],
+        pin_identity: str | None = None,
     ) -> list[Path]:
         with self.lock:
             self.entries_read = 0
+            if self.pin_identity != pin_identity:
+                self.ready = False
+                self.pin_identity = pin_identity
             if not self.ready or self._changed():
                 self._rebuild(load)
             roots: set[Path] = set()

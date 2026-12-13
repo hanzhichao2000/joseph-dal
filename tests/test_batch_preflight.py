@@ -133,6 +133,62 @@ def plugins(monkeypatch):
     return modules, calls
 
 
+def test_cache_index_respects_changing_expected_record(plugins, tmp_path):
+    from joseph_dal.exceptions import RevisionVerificationError
+
+    modules, _ = plugins
+    cache = tmp_path / "cache"
+    namespace = _namespace(cache, "preferred")
+    namespace.mkdir(parents=True)
+    first = revision(namespace / "first", [CELL.day.isoformat()], source="preferred")
+    second = revision(namespace / "second", [CELL.day.isoformat()], source="preferred")
+    for pin in (first, second):
+        (pin.root / "receipt.json").write_text(pin.receipt)
+    providers = discover_batch_providers(modules)
+
+    def run(pin, **kwargs):
+        return select_preflight(
+            {CELL},
+            ["preferred"],
+            providers,
+            work_dir=tmp_path / "run",
+            expected_record=pin,
+            persist_manifest=False,
+            **kwargs,
+        )[1]
+
+    assert run(first.pin, revisions=(first.root,)).revisions[0].revision.record == first.pin
+    assert run(first.pin, cache_dir=cache).revisions[0].revision.record == first.pin
+    assert run(second.pin, cache_dir=cache).revisions[0].revision.record == second.pin
+    with pytest.raises(RevisionVerificationError):
+        run(second.pin, revisions=(first.root,))
+    wrong = first.pin.model_copy(update={"source": "wrong"})
+    with pytest.raises((GapError, RevisionVerificationError)):
+        run(wrong, cache_dir=cache)
+
+
+@pytest.mark.parametrize("order", [("irrelevant", "preferred"), ("preferred", "irrelevant")])
+def test_irrelevant_provider_does_not_require_pin(plugins, tmp_path, order):
+    modules, _ = plugins
+    base = modules[0].DAL_PROVIDERS["preferred"]
+
+    class Irrelevant(base):
+        provider_id = "irrelevant"
+        requires_expected_record = True
+        capabilities = (base.capabilities[0].model_copy(update={"capability_id": "other"}),)
+
+    cache = tmp_path / "cache"
+    _publish(_namespace(cache, "preferred"), "preferred", {CELL})
+    providers = discover_batch_providers(
+        [modules[0], _module("irrelevant", {"irrelevant": Irrelevant})]
+    )
+    selected, result = select_preflight(
+        {CELL}, order, providers, work_dir=tmp_path / "run", cache_dir=cache
+    )
+    assert selected == "preferred"
+    assert result.revisions
+
+
 def test_scope_selection_validates_module_metadata_without_activation(plugins):
     modules, calls = plugins
     preferred = modules[0].DAL_PROVIDERS["preferred"]
