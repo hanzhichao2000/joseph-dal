@@ -595,12 +595,15 @@ def _preflight(
                     roots = sorted(spec.cache_dir.iterdir())
                 else:
                     index = index_factory(spec.cache_dir)
-                    roots = index.lookup(requested, load_candidate)
+                    pin_identity = (
+                        expected_record.to_json() if expected_record is not None else None
+                    )
+                    roots = index.lookup(requested, load_candidate, pin_identity)
                     counters["index_entries_read"] = index.entries_read
                     if retired:
                         retired = False
                         loaded.clear()
-                        roots = index.lookup(requested, load_candidate)
+                        roots = index.lookup(requested, load_candidate, pin_identity)
                         counters["index_entries_read"] += index.entries_read
                         if retired:
                             raise ValueError("cache changed repeatedly during retirement")

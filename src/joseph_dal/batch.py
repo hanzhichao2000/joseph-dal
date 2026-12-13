@@ -592,14 +592,14 @@ def select_preflight(
     last_gap = requested
     for provider_id in provider_ids:
         registration = providers[provider_id]
+        declaration = registration.capabilities.get(capability)
+        if declaration is None:
+            continue
         if (
             getattr(registration.provider, "requires_expected_record", False)
             and expected_record is None
         ):
             raise ValueError("provider requires a caller expected record")
-        declaration = registration.capabilities.get(capability)
-        if declaration is None:
-            continue
         provider_cache = None
         if cache_dir is not None:
             provider_cache = (
