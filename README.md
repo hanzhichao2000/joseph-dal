@@ -5,7 +5,7 @@ revisions (capability, version, source, revision id, digest; receipt plus immuta
 file list with per-file digests). Replay consumers should read admitted pinned revisions rather than
 live sources; trusted plugins and callbacks are not sandboxed or globally prevented from networking.
 
-[Quickstart](https://github.com/hanzhichao2000/joseph-docs-public/blob/main/packages/joseph-dal/quickstart.md)
+Quickstart is available in the public documentation repository.
 
 Providers ship as separate plugins (e.g. `dal-cnequity`).
 
@@ -406,7 +406,7 @@ Boundaries:
 - Batch consumes the caller's selected modules. Eager discovery uses installed entry points.
 - Provider declarations identify the sources available for point-in-time margin and commission data.
 - Keep run manifests and generated reports out of this repository.
-- Public contracts: https://github.com/hanzhichao2000/joseph-docs-public
+- Public contracts are maintained in the public documentation repository.
 
 ## Local hooks
 
