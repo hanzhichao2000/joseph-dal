@@ -63,6 +63,11 @@ def test_selectors(resolve, rule, expected):
     assert len(result.receipt.input_identities) == (1 if rule == "@1" else 2)
 
 
+def test_ifind_contract_symbol_is_normalized_for_consumer(resolve):
+    rows = [row("IF2401.CFE", date(2024, 2, 1), 10, 5)]
+    assert resolve("%1", rows).contract == "CFFEX.IF2401"
+
+
 def test_filter_inclusive_and_expiry_strict(resolve):
     rows = [row("A", date(2024, 1, 5), 99, 5), row("B", date(2024, 1, 6), 5, 5)]
     assert (
