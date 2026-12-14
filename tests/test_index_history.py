@@ -400,7 +400,8 @@ def test_exact_authorized_gap_acquisition_and_pinned_offline_replay(tmp_path):
 
 @pytest.mark.parametrize("local_mode", ["explicit", "cache"])
 def test_single_revision_policy_spans_local_and_acquired_results(tmp_path, local_mode):
-    registration = _discover([])
+    calls = []
+    registration = _discover(calls)
     registration.provider.single_revision = True
     if local_mode == "cache":
         cache = tmp_path / "cache"
@@ -420,6 +421,18 @@ def test_single_revision_policy_spans_local_and_acquired_results(tmp_path, local
             authorized=(_cell(SECOND),),
             **options,
         )
+    assert calls == []
+
+
+def test_single_revision_policy_allows_first_acquisition(tmp_path):
+    calls = []
+    registration = _discover(calls)
+    registration.provider.single_revision = True
+    result = read_index_history(
+        (FIRST,), DIRECTORY, registration, work_dir=tmp_path, authorized=(_cell(FIRST),)
+    )
+    assert result.cells[0].gap is None
+    assert calls == ["activated", {_cell(FIRST): "code50"}]
 
 
 def test_single_revision_policy_applies_to_pinned_replay(tmp_path):

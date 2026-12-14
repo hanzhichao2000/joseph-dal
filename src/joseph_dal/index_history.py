@@ -600,6 +600,8 @@ def read_index_history(
         }
         to_acquire = gaps & allowed
         if to_acquire:
+            if provider.single_revision and any(result.revisions for result in results):
+                raise ValueError("single revision policy requires at most one revision")
             try:
                 acquired = _preflight(
                     to_acquire,
