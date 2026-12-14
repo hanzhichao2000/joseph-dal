@@ -32,6 +32,41 @@ The `industry_members` capability is a sparse industry-mapping snapshot: the lak
 only a single snapshot and no historical month-end coverage is promised. A window is optional and
 does not imply completeness.
 
+## Query daily contract data from a prepared cache
+
+Use [daily_query.py](examples/daily_query.py) from a source checkout with the DAL and a
+trusted batch plugin installed. Set `MODULE` to the plugin's Python module exporting
+`DAL_PROVIDERS` and `CACHE_DIR` to the prepared DAL cache root. Only import trusted modules.
+For an offline audit use a network-isolated environment without credentials.
+
+```sh
+python examples/daily_query.py --module "$MODULE" --list
+```
+
+Choose a listed provider ID for `PROVIDER`. The list includes only `contract-day`
+registrations with file transport, `published_only=True` and no required external pin.
+The example expects product-day coverage and JSON-compatible events with `product`,
+an exact `symbol` and an ISO `day`. Replace the illustrative identifiers and explicit
+trading dates with values from your plugin and cache.
+
+```sh
+python examples/daily_query.py --module "$MODULE" --provider "$PROVIDER" \
+  --product A --symbol X.A1 --days 2024-01-02 2024-01-03 --cache-dir "$CACHE_DIR"
+```
+
+Read JSON on stdout. The host selects verified revisions automatically without an
+acquisition or provider fallback. The example checks exact symbols in the local
+stream before returning rows. A `complete` result means one row per requested date.
+Inspect `receipts` for sources, revision IDs and file digests. Check individual fields
+and clocks separately. The example preserves supplied OHLC prices, `settle`, volume,
+open interest, missing values and availability metadata. It never fills a missing
+settlement from the close. Repeat the command to check warm reuse.
+
+A nonzero exit with `gap` identifies missing days at the product or contract level.
+Publish the missing verified inputs for that symbol and retry. For `conflict`, verify
+the overlapping revisions and use a prepared cache with unambiguous data. Neither
+case returns partial rows.
+
 ## Universe filter prototype
 
 The separate futures filter entry point must be explicitly activated. Its `expand` accepts actual
