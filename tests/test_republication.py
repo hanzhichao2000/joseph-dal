@@ -155,62 +155,41 @@ def test_lineage_identity_covers_scope_and_normalizes_receipt_serialization(tmp_
     assert revision_identity(record)["record_digest"] != revision_identity(changed)["record_digest"]
 
 
-def test_file_provider_example_constructs_through_host(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("windowed", [False, True])
+def test_file_provider_example_constructs_through_host(
+    fake_entry_points, tmp_path: Path, windowed: bool
+) -> None:
+    from datetime import date
+    from runpy import run_path
+
     from joseph_dal import host
-    from joseph_dal.protocols import CapabilityDeclaration
+    from joseph_dal.exceptions import ProviderDiscoveryError
+    from joseph_dal.protocols import Window
+    from joseph_dal.publish import publish_revision
 
-    class FileProvider:
-        provider_id = "example"
-        capabilities = (
-            CapabilityDeclaration(
-                capability_id="bars", schema_version="1", source="example", history_mode="by_date"
-            ),
-        )
-        replay_policy = "idempotent_refetch"
-        transports = ("file",)
-
-        def export(self, capability, window, out_dir):
-            from joseph_api import RevisionWindow
-
-            data = b"example"
-            (out_dir / "data").write_bytes(data)
-            files = (
-                RevisionFile(path="data", size=len(data), digest=hashlib.sha256(data).hexdigest()),
-            )
-            return RevisionRecord(
-                capability_id=capability,
-                schema_version="1",
-                source="example",
-                revision_id="example-v1",
-                window=RevisionWindow(start=window.start, end=window.end) if window else None,
-                files=files,
-                content_digest=RevisionRecord.compute_content_digest(
-                    capability, "1", "example", files
-                ),
-            )
-
-        def locate(self, record, root):
-            return root / record.files[0].path
-
-    class Entry:
-        name = "example"
-
-        def load(self):
-            return FileProvider
-
-    monkeypatch.setattr(host, "_entry_points", lambda group: [Entry()])
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    snippet = readme.split("<!-- file-provider-start -->\n```python\n", 1)[1].split(
+        "\n```\n<!-- file-provider-end -->", 1
+    )[0]
+    script = tmp_path / "example_provider.py"
+    script.write_text(snippet, encoding="utf-8")
+    example = run_path(str(script))["FileProvider"]
+    fake_entry_points({"example": example})
     provider = host.discover_providers()["example"]
     host.admit(provider, "strict_local")
     assert provider.capabilities[0].capability_id == "bars"
-    from joseph_dal.publish import publish_revision
-
+    window = Window(start=date(2024, 1, 1), end=date(2024, 1, 2)) if windowed else None
     published = publish_revision(
-        provider, "bars", None, tmp_path / "example", receipt_name="receipt"
+        provider, "bars", window, tmp_path / "example", receipt_name="receipt"
     )
     assert (
         admit_receipt_file(tmp_path / "example", "receipt", published).read_bytes("data")
         == b"example"
     )
+
+    example.storage_location_required = True
+    with pytest.raises(ProviderDiscoveryError, match="provider 'example'.*storage"):
+        host.discover_providers()
 
 
 def test_partitioned_window_publication_preserves_files_and_evidence(tmp_path: Path) -> None:

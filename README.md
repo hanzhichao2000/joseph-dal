@@ -528,6 +528,32 @@ positive decimal string in CNY; publication, record, ex-date, payment and symbol
 fields remain available. Conflicting supplied generic identity or amount fields
 are rejected.
 
+## Provider publication guide
+
+Declare a stable provider ID, transports and replay policy. Give each
+`CapabilityDeclaration` its capability ID, schema version, source and history mode.
+Set `window_limits`, `coverage_start` and `derived_from` only when applicable.
+The caller selects the destination. DAL owns the cache and supplies the staging
+directory to `export` and the admitted root to `locate`. Do not configure plugin
+storage. Discovery rejects a class declaring `storage_location_required = True`
+before construction (see [configured batch providers](#configured-batch-providers)).
+
+### Publish evidence with the files
+
+Use [staging-only publication](#staging-only-publication) for new exports.
+Return a `RevisionRecord` binding the declared capability, schema, source, revision ID
+and requested window to the file inventory (relative paths, sizes and digests)
+and content digest. Keep independent acquisition or availability evidence for
+any claim that a product was covered but had no events before its first observation.
+
+For partitioned data, supply `PartitionedExport.first_observed` as a mapping from
+product to `(first_day, clock_mode, first_day_in_window)`. The last value is
+`None` unless the first observation predates the window, in which case provide
+the first witnessed day inside it. DAL writes the window and records to the
+receipt-bound `partitions.json`. With this evidence enabled, admission checks the
+earliest event day for each product. An absent or mismatched witness leaves a
+gap. Only explicit empty cells before the verified first day count as covered empty.
+
 ### Republishing verified files
 
 `joseph_dal.republication.publish_files` publishes one capability and window at a time.
@@ -561,8 +587,11 @@ including window; whitespace in the raw receipt is not identity. The caller sele
 admits sources, performs overlap checks, and invokes authority validation before consumption.
 Downstream integrations must record the provenance and enforce this call at the decision boundary.
 
-A minimal file provider can declare its capabilities and be constructed by host discovery:
+### File provider example
 
+This minimal provider exports a fixed example payload into DAL staging.
+
+<!-- file-provider-start -->
 ```python
 import hashlib
 from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
@@ -586,6 +615,7 @@ class FileProvider:
     def locate(self, record, root):
         return root / record.files[0].path
 ```
+<!-- file-provider-end -->
 
 Expose the class through the `joseph_dal.providers` entry-point group. The host constructs it
 without storage arguments; strict-local discovery also requires a trusted file-only registration.
