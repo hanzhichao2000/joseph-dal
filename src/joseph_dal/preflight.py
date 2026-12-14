@@ -333,6 +333,8 @@ def _preflight(
     cache_dir: Path | None = None,
     *,
     allow_partial: bool = False,
+    dispatch_partial: bool = False,
+    retain_cache_overlaps: bool = False,
     persist_manifest: bool = True,
     expected_record: RevisionRecord | None = None,
 ) -> PreflightResult:
@@ -624,15 +626,18 @@ def _preflight(
                         c for c in cells & requested if c.day is not None and c.day < boundary
                     )
                     if eligible:
-                        for _, previous, previous_cells in candidates:
-                            overlap = eligible & previous_cells
-                            if overlap:
-                                _check_cache_overlap(spec.provider, previous, candidate, overlap)
+                        if not retain_cache_overlaps:
+                            for _, previous, previous_cells in candidates:
+                                overlap = eligible & previous_cells
+                                if overlap:
+                                    _check_cache_overlap(
+                                        spec.provider, previous, candidate, overlap
+                                    )
                         candidates.append((root, candidate, eligible))
                 if index is not None and index.fd >= 0 and not index.unchanged():
                     raise ValueError("cache changed during selection; retry preflight")
                 for root, candidate, eligible in candidates:
-                    selected = eligible & remaining
+                    selected = eligible if retain_cache_overlaps else eligible & remaining
                     if selected:
                         record_access = getattr(spec.provider, "_record_cache_access", None)
                         if record_access is not None:
@@ -698,7 +703,7 @@ def _preflight(
             raise GapError(remaining)
         if (
             remaining
-            and not allow_partial
+            and (not allow_partial or dispatch_partial)
             and spec.read_policy != "strict_local"
             and spec.on_gap == "dispatch"
         ):
