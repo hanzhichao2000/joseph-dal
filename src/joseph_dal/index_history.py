@@ -67,7 +67,7 @@ class IndexDirectory(_FrozenModel):
             item
             for item in self.mappings
             if item.source == source
-            and (item.index_id == index if index in canonical else item.code == index)
+            and (item.index_id == index or item.code == index)
             and item.valid_from <= session
             and (item.valid_through is None or session <= item.valid_through)
         }
@@ -588,6 +588,8 @@ def read_index_history(
         )
         results.append(result)
 
+    if provider.single_revision and sum(len(result.revisions) for result in results) > 1:
+        raise ValueError("single revision policy requires at most one revision")
     raw = _observations(results, provider)
     cells = _read_cells(mapped, raw, require_weights)
     if allowed and not provider.published_only:
@@ -610,6 +612,11 @@ def read_index_history(
                 unsupported = frozenset(to_acquire)
             else:
                 results.append(acquired)
+                if (
+                    provider.single_revision
+                    and sum(len(result.revisions) for result in results) > 1
+                ):
+                    raise ValueError("single revision policy requires at most one revision")
                 for coordinate, observations in _observations((acquired,), provider).items():
                     raw.setdefault(coordinate, []).extend(observations)
                 cells = _read_cells(mapped, raw, require_weights)

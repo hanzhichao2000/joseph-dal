@@ -219,6 +219,27 @@ def test_multi_index_alias_resolution_and_required_coverage(tmp_path):
     assert calls == []
 
 
+def test_directory_resolves_canonical_and_alias_within_source_and_date():
+    canonical = DIRECTORY.mappings[0]
+    alias = DIRECTORY.mappings[1].model_copy(update={"code": canonical.index_id})
+    for inactive in (
+        canonical.model_copy(update={"source": "other"}),
+        canonical.model_copy(update={"valid_from": NEXT_DAY}),
+    ):
+        directory = IndexDirectory(version="1", mappings=(inactive, alias))
+        assert directory.resolve(canonical.index_id, DAY, SOURCE) == alias
+    directory = IndexDirectory(version="1", mappings=(canonical, alias))
+    with pytest.raises(IndexLookupError, match="ambiguous_index"):
+        directory.resolve(canonical.index_id, DAY, SOURCE)
+    same = canonical.model_copy(update={"code": canonical.index_id})
+    assert (
+        IndexDirectory(version="1", mappings=(same,)).resolve(canonical.index_id, DAY, SOURCE)
+        == same
+    )
+    with pytest.raises(IndexLookupError, match="index_not_mapped"):
+        directory.resolve(canonical.index_id, DAY, "other")
+
+
 def test_observation_clock_incomplete_raw_and_sparse_snapshot(tmp_path):
     earlier = FIRST
     later = FIRST.model_copy(update={"cutoff": LATE})
@@ -375,6 +396,48 @@ def test_exact_authorized_gap_acquisition_and_pinned_offline_replay(tmp_path):
     with pytest.raises(RevisionVerificationError, match="revisions.*original"):
         read_index_history(requests, DIRECTORY, registration, **offline_options)
     assert offline_calls == []
+
+
+@pytest.mark.parametrize("local_mode", ["explicit", "cache"])
+def test_single_revision_policy_spans_local_and_acquired_results(tmp_path, local_mode):
+    registration = _discover([])
+    registration.provider.single_revision = True
+    if local_mode == "cache":
+        cache = tmp_path / "cache"
+        root = cache / f"provider-{hashlib.sha256(SOURCE.encode()).hexdigest()}" / "original"
+        root.parent.mkdir(parents=True)
+        options = {"cache_dir": cache}
+    else:
+        root = tmp_path / "original"
+        options = {"revisions": (root,)}
+    _publish(root, [(_cell(FIRST), _observation())])
+    with pytest.raises(ValueError, match="single revision policy"):
+        read_index_history(
+            (FIRST, SECOND),
+            DIRECTORY,
+            registration,
+            work_dir=tmp_path / "work",
+            authorized=(_cell(SECOND),),
+            **options,
+        )
+
+
+def test_single_revision_policy_applies_to_pinned_replay(tmp_path):
+    root = _publish(tmp_path / "original", [(_cell(FIRST), _observation())])
+    registration = _discover([])
+    result = read_index_history(
+        (FIRST, SECOND),
+        DIRECTORY,
+        registration,
+        work_dir=tmp_path / "work",
+        revisions=(root,),
+        authorized=(_cell(SECOND),),
+    )
+    registration.provider.single_revision = True
+    with pytest.raises(ValueError, match="single revision policy"):
+        read_index_history(
+            (FIRST, SECOND), DIRECTORY, registration, work_dir=tmp_path / "offline", pin=result.pin
+        )
 
 
 def test_conflicting_complete_sets_and_incompatible_sources_fail_closed(tmp_path):

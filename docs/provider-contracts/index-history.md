@@ -7,6 +7,8 @@ cutoff. Supply the selected `BatchProviderRegistration` from
 `discover_batch_providers` and a versioned `IndexDirectory` whose mappings
 contain the canonical index, issuer, venue, source, provider code and inclusive
 validity dates.
+Both canonical IDs and aliases are resolved within the selected source and
+session. If they identify different mappings there, the request is ambiguous.
 
 The result returns the qualified members, weight evidence when available, and a
 revision and observation for each covered coordinate. Uncovered requests carry a
@@ -61,6 +63,8 @@ revision. Return partial revisions when fields or dates are missing in the
 response. Raise `UnsupportedDemand` to decline the attempted scope. Only the
 remaining gaps in that scope become `unsupported`. Keep the provider's runtime
 and account policy in the adapter.
+For a provider with a single-revision policy, the local and acquired revisions
+used by a read together must satisfy that policy, including on pinned replay.
 
 To reproduce a read in a fresh process, store both fields of its
 `IndexHistoryPin` and pass that pin with the same coordinates, directory and
