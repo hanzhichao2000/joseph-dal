@@ -288,6 +288,7 @@ class _BatchSource:
     target_dir: Path
     on_gap: OnGap = "dispatch"
     exclusive_scopes: bool = True
+    index_codes: Mapping[CoverageCell, str] | None = field(default=None, repr=False)
     offline: Any = field(init=False, repr=False)
     configured: bool = field(init=False, default=False)
 
@@ -510,16 +511,23 @@ class _BatchSource:
             not self.registration.trusted_local or self.registration.transports != ("file",)
         ):
             raise LiveTransportRefused(self.registration.provider_id)
+        method = "acquire"
+        request: frozenset[CoverageCell] | Mapping[CoverageCell, str] = demand
+        if self.index_codes is not None:
+            method = "acquire_index_constituents"
+            if demand - self.index_codes.keys():
+                raise DalHostError("constituent acquisition requires a resolved provider code")
+            request = MappingProxyType({cell: self.index_codes[cell] for cell in demand})
         self.target_dir.mkdir(parents=True, exist_ok=True)
         _check_cache_namespace(self.target_dir)
         provider = self.offline if self.configured else self.registration.activate(self.read_policy)
-        acquire = getattr(provider, "acquire", None)
+        acquire = getattr(provider, method, None)
         if not callable(acquire):
             raise ProviderDiscoveryError(
-                f"provider {self.registration.provider_id!r} requires an acquire method"
+                f"provider {self.registration.provider_id!r} requires an {method} method"
             )
         try:
-            roots = tuple(acquire(demand, target_dir=self.target_dir))
+            roots = tuple(acquire(request, target_dir=self.target_dir))
         except (GapError, UnsupportedDemand):
             raise
         except Exception as exc:  # noqa: BLE001
