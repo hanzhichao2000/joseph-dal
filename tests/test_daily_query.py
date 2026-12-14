@@ -179,3 +179,17 @@ def test_record_required_provider_and_damaged_file(monkeypatch, query, tmp_path)
     result = query(DAY)
     assert result["status"] in ("error", "gap")
     assert "rows" not in result
+
+
+def test_suffix_miss_recommends_emitted_symbol_before_republication(tmp_path, query):
+    publish(tmp_path, "one", row())
+    miss = query(DAY, symbol="A1.X")
+    assert miss["status"] == "gap" and miss["coverage_level"] == "contract"
+    assert "rows" not in miss
+    hint = miss["next_step"]
+    assert "exact symbol" in hint
+    assert hint.index("EX.PRODUCT1") < hint.index("Publish")
+    assert query(DAY, symbol="X.A1")["status"] == "complete"
+    product_gap = query(NEXT)
+    assert product_gap["coverage_level"] == "product"
+    assert "EX.PRODUCT1" not in product_gap["next_step"]

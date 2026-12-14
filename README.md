@@ -47,7 +47,10 @@ Choose a listed provider ID for `PROVIDER`. The list includes only `contract-day
 registrations with file transport, `published_only=True` and no required external pin.
 The example expects product-day coverage and JSON-compatible events with `product`,
 an exact `symbol` and an ISO `day`. Replace the illustrative identifiers and explicit
-trading dates with values from your plugin and cache.
+trading dates with values from your plugin and cache. Pass the exact symbol emitted
+by the provider. For example, a source may store `PRODUCT1.EX` while the provider
+emits `EX.PRODUCT1`. In that case use `--symbol EX.PRODUCT1`. The example performs
+no alias conversion.
 
 ```sh
 python examples/daily_query.py --module "$MODULE" --provider "$PROVIDER" \
@@ -62,10 +65,15 @@ and clocks separately. The example preserves supplied OHLC prices, `settle`, vol
 open interest, missing values and availability metadata. It never fills a missing
 settlement from the close. Repeat the command to check warm reuse.
 
-A nonzero exit with `gap` identifies missing days at the product or contract level.
-Publish the missing verified inputs for that symbol and retry. For `conflict`, verify
-the overlapping revisions and use a prepared cache with unambiguous data. Neither
-case returns partial rows.
+A nonzero exit with `gap` includes `missing_days` and `coverage_level`.
+
+- `product` means product-day coverage is missing. Check the product and dates,
+  then publish the missing verified inputs.
+- `contract` means product coverage exists but the exact symbol was absent.
+  Check the emitted symbol spelling and retry before publishing more data.
+
+For `conflict`, verify overlapping revisions and use a prepared cache with
+unambiguous data. Failures return no partial rows.
 
 ## Universe filter prototype
 

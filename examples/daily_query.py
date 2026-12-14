@@ -93,12 +93,19 @@ def lookup(args):
 
 
 def gap(days, level):
+    next_step = "Publish verified revisions for the requested product and missing days, then retry."
+    if level == "contract":
+        next_step = (
+            "Check the exact symbol emitted by the provider and retry. "
+            "It may use an exchange prefix (EX.PRODUCT1) instead of a source suffix (PRODUCT1.EX). "
+            "Publish verified inputs only if the requested contract is still missing."
+        )
     return {
         "status": "gap",
         "cache": "incomplete",
         "coverage_level": level,
         "missing_days": sorted(days),
-        "next_step": "Publish verified revisions for the requested product, symbol and missing days, then retry.",
+        "next_step": next_step,
     }
 
 
