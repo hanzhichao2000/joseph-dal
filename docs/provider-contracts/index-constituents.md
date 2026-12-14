@@ -78,3 +78,20 @@ cannot silently replace the selected revision set.
 The existing lake export interface continues to use its own revision format.
 The history reader consumes the observation protocol above through batch
 provider discovery.
+
+### CNE dated snapshots
+
+The CNE plugin registers the file-only batch provider `cnequity_index_constituents`
+for existing `index_constituents.revision.json` exports from `cnequity@0.25.0`.
+Use the CNE index symbol as both the directory's canonical index ID and provider
+code (for example, `399006.SZ`), since the pinned files store that symbol.
+Supply explicit pinned revisions; cache-based lookup is unsupported because the
+source has no verified closed-week boundary. A stored snapshot establishes only its date and members. Neither completeness
+nor historical availability is attested, so the PIT reader reports
+`incomplete_membership`; it does not return these members as covered data.
+
+For retrospective inspection, call
+`joseph_dal_cnequity.index_constituents.read_published_index_constituents(root, index=..., day=..., expected_record=...)`
+with an independently retained `RevisionRecord`. It verifies the revision and
+returns the exact dated observation, or `None` when absent. This lookup does not
+prove that the snapshot was complete or available at the historical cutoff.
