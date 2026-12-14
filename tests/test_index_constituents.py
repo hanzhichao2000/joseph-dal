@@ -17,20 +17,20 @@ from joseph_dal import (
     publish_revision,
 )
 from joseph_dal.coverage import Coverage
-from joseph_dal.index_history import (
+from joseph_dal.index_constituents import (
     INDEX_CONSTITUENTS,
-    IndexChange,
-    IndexChangeSeries,
-    IndexCoordinate,
+    IndexConstituentChange,
+    IndexConstituentChangeSeries,
+    IndexConstituentCoordinate,
+    IndexConstituentObservation,
+    IndexConstituentsGapError,
+    IndexConstituentSnapshot,
+    IndexConstituentsPin,
+    IndexConstituentWeights,
     IndexDirectory,
-    IndexHistoryGapError,
-    IndexHistoryPin,
     IndexLookupError,
     IndexMapping,
-    IndexObservation,
-    IndexSnapshot,
-    IndexWeights,
-    read_index_history,
+    read_index_constituents,
 )
 
 DAY = date(2024, 1, 8)
@@ -39,8 +39,8 @@ LATER = date(2024, 1, 10)
 EARLY = datetime(2024, 1, 8, 1, tzinfo=UTC)
 LATE = datetime(2024, 1, 8, 2, tzinfo=UTC)
 ACQUIRED = datetime(2024, 2, 8, 1, tzinfo=UTC)
-FIRST = IndexCoordinate(index="X:50", session=DAY, cutoff=EARLY)
-SECOND = IndexCoordinate(index="X:300", session=DAY, cutoff=EARLY)
+FIRST = IndexConstituentCoordinate(index="X:50", session=DAY, cutoff=EARLY)
+SECOND = IndexConstituentCoordinate(index="X:300", session=DAY, cutoff=EARLY)
 SOURCE = "fixture"
 SCHEMA = "1"
 DIRECTORY = IndexDirectory(
@@ -64,7 +64,7 @@ def _cell(coordinate):
 
 
 def _snapshot(day=DAY, *, complete=True, known_at=EARLY, members=("SEC-A", "SEC-B")):
-    return IndexSnapshot(
+    return IndexConstituentSnapshot(
         snapshot_date=day,
         effective_from=day,
         effective_through=day,
@@ -77,7 +77,7 @@ def _snapshot(day=DAY, *, complete=True, known_at=EARLY, members=("SEC-A", "SEC-
 
 
 def _observation(membership=None, *, provider_code="code50", weights=None):
-    return IndexObservation(
+    return IndexConstituentObservation(
         provider_code=provider_code,
         membership=membership or _snapshot(),
         weights=weights,
@@ -146,7 +146,7 @@ def _discover(calls, available_days=frozenset({DAY}), *, decline=False):
                 yield (
                     CoverageCell(capability, day, symbol),
                     EARLY,
-                    IndexObservation.model_validate_json(json.dumps(data)),
+                    IndexConstituentObservation.model_validate_json(json.dumps(data)),
                 )
 
         @classmethod
@@ -158,7 +158,7 @@ def _discover(calls, available_days=frozenset({DAY}), *, decline=False):
                 supported=True,
             )
 
-        def acquire_index_history(self, demand, *, target_dir):
+        def acquire_index_constituents(self, demand, *, target_dir):
             calls.append(dict(demand))
             if decline:
                 raise UnsupportedDemand("fixture declines the attempted scope")
@@ -192,7 +192,7 @@ def test_multi_index_alias_resolution_and_required_coverage(tmp_path):
     directory = IndexDirectory(version="2", mappings=DIRECTORY.mappings + extra)
     conflict = ambiguous.model_copy(update={"session": NEXT_DAY})
     requests = (known_alias, SECOND, unknown, ambiguous, conflict)
-    result = read_index_history(
+    result = read_index_constituents(
         requests, directory, registration, work_dir=tmp_path, revisions=(original,)
     )
     assert [item.gap for item in result.cells] == [
@@ -206,8 +206,8 @@ def test_multi_index_alias_resolution_and_required_coverage(tmp_path):
     assert result.cells[0].members == ("SEC-A", "SEC-B")
     assert result.cells[0].weights is None
     assert result.cells[0].revision.revision_id == "original"
-    with pytest.raises(IndexHistoryGapError) as exc:
-        read_index_history(
+    with pytest.raises(IndexConstituentsGapError) as exc:
+        read_index_constituents(
             requests,
             directory,
             registration,
@@ -255,7 +255,7 @@ def test_observation_clock_incomplete_raw_and_sparse_snapshot(tmp_path):
             (_cell(outside), _observation(_snapshot())),
         ],
     )
-    rows = read_index_history(
+    rows = read_index_constituents(
         (earlier, later, unknown, incomplete, outside),
         DIRECTORY,
         _discover([]),
@@ -273,7 +273,7 @@ def test_observation_clock_incomplete_raw_and_sparse_snapshot(tmp_path):
 
 
 def test_adjustment_boundaries_and_independent_weights(tmp_path):
-    regular = IndexChange(
+    regular = IndexConstituentChange(
         effective_from=NEXT_DAY,
         announced_at=EARLY,
         known_at=EARLY,
@@ -281,7 +281,7 @@ def test_adjustment_boundaries_and_independent_weights(tmp_path):
         remove=("SEC-B",),
         evidence_ref="regular change",
     )
-    temporary = IndexChange(
+    temporary = IndexConstituentChange(
         effective_from=NEXT_DAY,
         effective_until=LATER,
         announced_at=EARLY,
@@ -290,14 +290,14 @@ def test_adjustment_boundaries_and_independent_weights(tmp_path):
         remove=("SEC-A",),
         evidence_ref="temporary change",
     )
-    series = IndexChangeSeries(
+    series = IndexConstituentChangeSeries(
         baseline=_snapshot(),
         complete_through=LATER,
         changes=(temporary, regular),
         inventory_known_at=EARLY,
         inventory_evidence_ref="complete changes",
     )
-    weights = IndexWeights(
+    weights = IndexConstituentWeights(
         session=NEXT_DAY,
         known_at=LATE,
         acquired_at=ACQUIRED,
@@ -319,7 +319,7 @@ def test_adjustment_boundaries_and_independent_weights(tmp_path):
     )
     requests = (FIRST, adjusted, adjusted_later, after_temporary)
     registration = _discover([])
-    result = read_index_history(
+    result = read_index_constituents(
         requests, DIRECTORY, registration, work_dir=tmp_path, revisions=(original,)
     )
     assert [row.members for row in result.cells] == [
@@ -331,7 +331,7 @@ def test_adjustment_boundaries_and_independent_weights(tmp_path):
     assert [row.weights is not None for row in result.cells] == [False, False, True, False]
     assert result.cells[2].weights.values == (("SEC-C", 0.6), ("SEC-D", 0.4))
     assert result.cells[2].observation.membership.changes[0].announced_at == EARLY
-    strict = read_index_history(
+    strict = read_index_constituents(
         requests,
         DIRECTORY,
         registration,
@@ -353,7 +353,7 @@ def test_exact_authorized_gap_acquisition_and_pinned_offline_replay(tmp_path):
     third = FIRST.model_copy(update={"session": NEXT_DAY})
     second_again = SECOND.model_copy(update={"cutoff": LATE})
     requests = (FIRST, SECOND, second_again, SECOND, third)
-    cold = read_index_history(
+    cold = read_index_constituents(
         requests,
         DIRECTORY,
         _discover(source_calls),
@@ -374,27 +374,27 @@ def test_exact_authorized_gap_acquisition_and_pinned_offline_replay(tmp_path):
     offline_calls = []
     offline_options = {
         "work_dir": tmp_path / "offline",
-        "pin": IndexHistoryPin(cold.pin.manifest, cold.pin.digest),
+        "pin": IndexConstituentsPin(cold.pin.manifest, cold.pin.digest),
     }
     registration = _discover(offline_calls)
-    replay = read_index_history(requests, DIRECTORY, registration, **offline_options)
+    replay = read_index_constituents(requests, DIRECTORY, registration, **offline_options)
     assert replay == cold
     assert not offline_options["work_dir"].exists()
     reordered = IndexDirectory(version="1", mappings=DIRECTORY.mappings[::-1])
-    assert read_index_history(requests, reordered, registration, **offline_options) == cold
+    assert read_index_constituents(requests, reordered, registration, **offline_options) == cold
     with pytest.raises(RevisionVerificationError, match="pin identity mismatch"):
-        read_index_history(
+        read_index_constituents(
             requests, DIRECTORY, registration, require_weights=True, **offline_options
         )
     with pytest.raises(RevisionVerificationError, match="pin identity mismatch"):
-        read_index_history(
+        read_index_constituents(
             requests, DIRECTORY.model_copy(update={"version": "2"}), registration, **offline_options
         )
     with pytest.raises(RevisionVerificationError, match="pin identity mismatch"):
-        read_index_history(requests[:2] + (third,), DIRECTORY, registration, **offline_options)
+        read_index_constituents(requests[:2] + (third,), DIRECTORY, registration, **offline_options)
     (original / "membership.json").write_text("[]")
     with pytest.raises(RevisionVerificationError, match="revisions.*original"):
-        read_index_history(requests, DIRECTORY, registration, **offline_options)
+        read_index_constituents(requests, DIRECTORY, registration, **offline_options)
     assert offline_calls == []
 
 
@@ -413,7 +413,7 @@ def test_single_revision_policy_spans_local_and_acquired_results(tmp_path, local
         options = {"revisions": (root,)}
     _publish(root, [(_cell(FIRST), _observation())])
     with pytest.raises(ValueError, match="single revision policy"):
-        read_index_history(
+        read_index_constituents(
             (FIRST, SECOND),
             DIRECTORY,
             registration,
@@ -428,7 +428,7 @@ def test_single_revision_policy_allows_first_acquisition(tmp_path):
     calls = []
     registration = _discover(calls)
     registration.provider.single_revision = True
-    result = read_index_history(
+    result = read_index_constituents(
         (FIRST,), DIRECTORY, registration, work_dir=tmp_path, authorized=(_cell(FIRST),)
     )
     assert result.cells[0].gap is None
@@ -438,7 +438,7 @@ def test_single_revision_policy_allows_first_acquisition(tmp_path):
 def test_single_revision_policy_applies_to_pinned_replay(tmp_path):
     root = _publish(tmp_path / "original", [(_cell(FIRST), _observation())])
     registration = _discover([])
-    result = read_index_history(
+    result = read_index_constituents(
         (FIRST, SECOND),
         DIRECTORY,
         registration,
@@ -448,7 +448,7 @@ def test_single_revision_policy_applies_to_pinned_replay(tmp_path):
     )
     registration.provider.single_revision = True
     with pytest.raises(ValueError, match="single revision policy"):
-        read_index_history(
+        read_index_constituents(
             (FIRST, SECOND), DIRECTORY, registration, work_dir=tmp_path / "offline", pin=result.pin
         )
 
@@ -460,7 +460,7 @@ def test_conflicting_complete_sets_and_incompatible_sources_fail_closed(tmp_path
         [(_cell(FIRST), _observation(_snapshot(members=("SEC-C",))))],
     )
     with pytest.raises(RevisionVerificationError, match="first.*second"):
-        read_index_history(
+        read_index_constituents(
             (FIRST,), DIRECTORY, _discover([]), work_dir=tmp_path, revisions=(root, conflicting)
         )
 
@@ -472,7 +472,7 @@ def test_conflicting_complete_sets_and_incompatible_sources_fail_closed(tmp_path
             schema=schema,
         )
         with pytest.raises(ValueError, match="revision identity mismatch"):
-            read_index_history(
+            read_index_constituents(
                 (FIRST,), DIRECTORY, _discover([]), work_dir=tmp_path, revisions=(incompatible,)
             )
 
@@ -485,21 +485,21 @@ def test_existing_cache_uses_only_authorized_gaps(tmp_path):
     _publish(namespace / "original", [(_cell(FIRST), _observation())])
     registration = _discover(calls)
     options = {"work_dir": tmp_path / "online", "cache_dir": cache}
-    partial = read_index_history((FIRST, SECOND), DIRECTORY, registration, **options)
+    partial = read_index_constituents((FIRST, SECOND), DIRECTORY, registration, **options)
     assert [row.gap for row in partial.cells] == [None, "missing"]
     assert calls == []
-    cold = read_index_history(
+    cold = read_index_constituents(
         (FIRST, SECOND), DIRECTORY, registration, authorized=(_cell(SECOND),), **options
     )
     assert calls == ["activated", {_cell(SECOND): "code300"}]
-    warm = read_index_history((FIRST, SECOND), DIRECTORY, registration, **options)
+    warm = read_index_constituents((FIRST, SECOND), DIRECTORY, registration, **options)
     assert warm.cells == cold.cells
     assert calls == ["activated", {_cell(SECOND): "code300"}]
 
 
 def test_regular_change_can_follow_an_active_temporary_change(tmp_path):
     expiration = date(2024, 1, 11)
-    temporary = IndexChange(
+    temporary = IndexConstituentChange(
         effective_from=NEXT_DAY,
         effective_until=expiration,
         known_at=EARLY,
@@ -507,14 +507,14 @@ def test_regular_change_can_follow_an_active_temporary_change(tmp_path):
         remove=("SEC-A",),
         evidence_ref="temporary change",
     )
-    regular = IndexChange(
+    regular = IndexConstituentChange(
         effective_from=LATER,
         known_at=EARLY,
         add=("SEC-D",),
         remove=("SEC-C",),
         evidence_ref="regular change",
     )
-    series = IndexChangeSeries(
+    series = IndexConstituentChangeSeries(
         baseline=_snapshot(),
         complete_through=expiration,
         changes=(regular, temporary),
@@ -529,10 +529,10 @@ def test_regular_change_can_follow_an_active_temporary_change(tmp_path):
     )
     options = {"work_dir": tmp_path, "revisions": (root,)}
     registration = _discover([])
-    history = read_index_history((active,), DIRECTORY, registration, **options)
+    history = read_index_constituents((active,), DIRECTORY, registration, **options)
     assert history.cells[0].members == ("SEC-B", "SEC-D")
     with pytest.raises(RevisionVerificationError, match="series.*conflicting constituent changes"):
-        read_index_history((expired,), DIRECTORY, registration, **options)
+        read_index_constituents((expired,), DIRECTORY, registration, **options)
 
 
 def test_cached_temporal_observations_are_checked_at_cutoff(tmp_path):
@@ -547,17 +547,17 @@ def test_cached_temporal_observations_are_checked_at_cutoff(tmp_path):
     calls = []
     registration = _discover(calls)
     options = {"work_dir": tmp_path / "work", "cache_dir": cache}
-    early = read_index_history((FIRST,), DIRECTORY, registration, **options)
+    early = read_index_constituents((FIRST,), DIRECTORY, registration, **options)
     assert early.cells[0].members == ("SEC-A", "SEC-B")
     assert (
-        read_index_history(
+        read_index_constituents(
             (FIRST,), DIRECTORY, registration, work_dir=tmp_path / "offline", pin=early.pin
         )
         == early
     )
     later = FIRST.model_copy(update={"cutoff": LATE})
     with pytest.raises(RevisionVerificationError, match="early.*late"):
-        read_index_history((later,), DIRECTORY, registration, **options)
+        read_index_constituents((later,), DIRECTORY, registration, **options)
     assert calls == []
 
 
@@ -569,12 +569,12 @@ def test_provider_acquisition_policy_is_preserved(tmp_path, policy):
     options = {"work_dir": tmp_path, "authorized": (_cell(FIRST),)}
     if policy == "published_only":
         assert (
-            read_index_history((FIRST,), DIRECTORY, registration, **options).cells[0].gap
+            read_index_constituents((FIRST,), DIRECTORY, registration, **options).cells[0].gap
             == "missing"
         )
     else:
         with pytest.raises(ValueError, match="provider requires a caller expected record"):
-            read_index_history((FIRST,), DIRECTORY, registration, **options)
+            read_index_constituents((FIRST,), DIRECTORY, registration, **options)
     assert calls == []
 
 
@@ -592,7 +592,7 @@ def test_acquisition_receives_dated_codes_for_arbitrary_aliases(tmp_path):
     next_session = FIRST.model_copy(update={"session": NEXT_DAY})
     after = next_session.model_copy(update={"index": current})
     calls = []
-    result = read_index_history(
+    result = read_index_constituents(
         (before, FIRST, after, next_session),
         directory,
         _discover(calls, {DAY, NEXT_DAY}),
@@ -624,7 +624,7 @@ def test_conflicting_alias_codes_for_one_raw_cell_refuse_dispatch(tmp_path):
     )
     calls = []
     with pytest.raises(IndexLookupError, match="conflicting provider codes"):
-        read_index_history(
+        read_index_constituents(
             requests, directory, _discover(calls), work_dir=tmp_path, authorized=(_cell(FIRST),)
         )
     assert calls == []
@@ -640,12 +640,14 @@ def test_declined_acquisition_preserves_verified_hits_and_pinned_gaps(tmp_path):
         "revisions": (original,),
         "authorized": (_cell(SECOND),),
     }
-    cold = read_index_history(requests, DIRECTORY, _discover(calls, decline=True), **cold_options)
+    cold = read_index_constituents(
+        requests, DIRECTORY, _discover(calls, decline=True), **cold_options
+    )
     assert calls == ["activated", {_cell(SECOND): "code300"}]
     assert [cell.gap for cell in cold.cells] == [None, "unsupported", "missing"]
     assert cold.cells[0].revision.revision_id == "original"
-    with pytest.raises(IndexHistoryGapError) as strict:
-        read_index_history(
+    with pytest.raises(IndexConstituentsGapError) as strict:
+        read_index_constituents(
             requests, DIRECTORY, _discover([], decline=True), require_complete=True, **cold_options
         )
     assert strict.value.gaps == cold.cells[1:]
@@ -653,18 +655,20 @@ def test_declined_acquisition_preserves_verified_hits_and_pinned_gaps(tmp_path):
     offline_calls = []
     offline_options = {"work_dir": tmp_path / "offline", "pin": cold.pin}
     offline = _discover(offline_calls)
-    assert read_index_history(requests, DIRECTORY, offline, **offline_options) == cold
+    assert read_index_constituents(requests, DIRECTORY, offline, **offline_options) == cold
     assert offline_calls == []
-    with pytest.raises(IndexHistoryGapError) as replay_strict:
-        read_index_history(requests, DIRECTORY, offline, require_complete=True, **offline_options)
+    with pytest.raises(IndexConstituentsGapError) as replay_strict:
+        read_index_constituents(
+            requests, DIRECTORY, offline, require_complete=True, **offline_options
+        )
     assert replay_strict.value.gaps == cold.cells[1:]
 
     manifest = json.loads(cold.pin.manifest)
     manifest["unsupported"][0]["symbol"] = "outside-demand"
     serialized = json.dumps(manifest)
-    changed_pin = IndexHistoryPin(serialized, hashlib.sha256(serialized.encode()).hexdigest())
+    changed_pin = IndexConstituentsPin(serialized, hashlib.sha256(serialized.encode()).hexdigest())
     with pytest.raises(RevisionVerificationError, match="pin scope exceeds the demand"):
-        read_index_history(
+        read_index_constituents(
             requests, DIRECTORY, offline, work_dir=tmp_path / "offline", pin=changed_pin
         )
     assert offline_calls == []

@@ -514,7 +514,7 @@ class _BatchSource:
         method = "acquire"
         request: frozenset[CoverageCell] | Mapping[CoverageCell, str] = demand
         if self.index_codes is not None:
-            method = "acquire_index_history"
+            method = "acquire_index_constituents"
             if demand - self.index_codes.keys():
                 raise DalHostError("constituent acquisition requires a resolved provider code")
             request = MappingProxyType({cell: self.index_codes[cell] for cell in demand})

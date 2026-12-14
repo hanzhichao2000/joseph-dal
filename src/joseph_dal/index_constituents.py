@@ -83,7 +83,7 @@ class IndexLookupError(ValueError):
     """An index could not be resolved in the selected source on the requested date."""
 
 
-class IndexCoordinate(_FrozenModel):
+class IndexConstituentCoordinate(_FrozenModel):
     index: str = Field(min_length=1)
     session: date
     cutoff: AwareDatetime
@@ -96,7 +96,7 @@ class _MembershipEvidence(_FrozenModel):
     evidence_ref: str = Field(min_length=1)
 
 
-class IndexSnapshot(_MembershipEvidence):
+class IndexConstituentSnapshot(_MembershipEvidence):
     effective_from: date
     effective_through: date
     members: tuple[str, ...]
@@ -113,7 +113,7 @@ class IndexSnapshot(_MembershipEvidence):
         return self
 
 
-class IndexChange(_FrozenModel):
+class IndexConstituentChange(_FrozenModel):
     effective_from: date
     effective_until: date | None = None
     announced_at: AwareDatetime | None = None
@@ -132,10 +132,10 @@ class IndexChange(_FrozenModel):
         return self
 
 
-class IndexChangeSeries(_FrozenModel):
-    baseline: IndexSnapshot
+class IndexConstituentChangeSeries(_FrozenModel):
+    baseline: IndexConstituentSnapshot
     complete_through: date
-    changes: tuple[IndexChange, ...]
+    changes: tuple[IndexConstituentChange, ...]
     inventory_known_at: AwareDatetime | None
     inventory_evidence_ref: str = Field(min_length=1)
 
@@ -151,7 +151,7 @@ class IndexChangeSeries(_FrozenModel):
         return self
 
 
-class IndexWeights(_MembershipEvidence):
+class IndexConstituentWeights(_MembershipEvidence):
     session: date
     semantics: str = Field(min_length=1)
     values: tuple[tuple[str, float], ...]
@@ -166,15 +166,15 @@ class IndexWeights(_MembershipEvidence):
         return self
 
 
-class IndexObservation(_FrozenModel):
+class IndexConstituentObservation(_FrozenModel):
     """The value emitted by a provider decoder for an observed raw coordinate."""
 
     provider_code: str = Field(min_length=1)
-    membership: IndexSnapshot | IndexChangeSeries
-    weights: IndexWeights | None = None
+    membership: IndexConstituentSnapshot | IndexConstituentChangeSeries
+    weights: IndexConstituentWeights | None = None
 
 
-HistoryGap = Literal[
+IndexConstituentsGap = Literal[
     "unknown_index",
     "ambiguous_index",
     "index_not_mapped",
@@ -188,18 +188,18 @@ HistoryGap = Literal[
 
 
 @dataclass(frozen=True)
-class IndexHistoryCell:
-    request: IndexCoordinate
+class IndexConstituentsCell:
+    request: IndexConstituentCoordinate
     index_id: str | None
     members: tuple[str, ...] = ()
-    weights: IndexWeights | None = None
-    observation: IndexObservation | None = None
+    weights: IndexConstituentWeights | None = None
+    observation: IndexConstituentObservation | None = None
     revision: RevisionRecord | None = None
-    gap: HistoryGap | None = None
+    gap: IndexConstituentsGap | None = None
 
 
 @dataclass(frozen=True)
-class IndexHistoryPin:
+class IndexConstituentsPin:
     """Save both fields and supply this pin to a fresh offline read."""
 
     manifest: str
@@ -207,15 +207,15 @@ class IndexHistoryPin:
 
 
 @dataclass(frozen=True)
-class IndexHistoryResult:
-    cells: tuple[IndexHistoryCell, ...]
-    pin: IndexHistoryPin
+class IndexConstituentsResult:
+    cells: tuple[IndexConstituentsCell, ...]
+    pin: IndexConstituentsPin
 
 
-class IndexHistoryGapError(ValueError):
-    def __init__(self, gaps: tuple[IndexHistoryCell, ...]):
+class IndexConstituentsGapError(ValueError):
+    def __init__(self, gaps: tuple[IndexConstituentsCell, ...]):
         self.gaps = gaps
-        super().__init__(f"index history has {len(gaps)} required coverage gaps")
+        super().__init__(f"index constituents have {len(gaps)} required coverage gaps")
 
 
 def _json(value: Any) -> str:
@@ -226,7 +226,7 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _clock_gap(cutoff: datetime, *clocks: datetime | None) -> HistoryGap | None:
+def _clock_gap(cutoff: datetime, *clocks: datetime | None) -> IndexConstituentsGap | None:
     if any(clock is None for clock in clocks):
         return "unknown_availability"
     if any(clock is not None and clock > cutoff for clock in clocks):
@@ -234,7 +234,7 @@ def _clock_gap(cutoff: datetime, *clocks: datetime | None) -> HistoryGap | None:
     return None
 
 
-def _changed(members: set[str], changes: Iterable[IndexChange], session: date) -> None:
+def _changed(members: set[str], changes: Iterable[IndexConstituentChange], session: date) -> None:
     events: dict[tuple[date, int], list[tuple[tuple[str, ...], tuple[str, ...]]]] = defaultdict(
         list
     )
@@ -259,9 +259,10 @@ def _changed(members: set[str], changes: Iterable[IndexChange], session: date) -
 
 
 def _membership(
-    evidence: IndexSnapshot | IndexChangeSeries, request: IndexCoordinate
-) -> tuple[tuple[str, ...], HistoryGap | None]:
-    snapshot = evidence.baseline if isinstance(evidence, IndexChangeSeries) else evidence
+    evidence: IndexConstituentSnapshot | IndexConstituentChangeSeries,
+    request: IndexConstituentCoordinate,
+) -> tuple[tuple[str, ...], IndexConstituentsGap | None]:
+    snapshot = evidence.baseline if isinstance(evidence, IndexConstituentChangeSeries) else evidence
     session, cutoff = request.session, request.cutoff
     if snapshot.effective_from <= session <= snapshot.effective_through:
         if not snapshot.complete:
@@ -269,7 +270,7 @@ def _membership(
         gap = _clock_gap(cutoff, snapshot.known_at)
         return (() if gap else tuple(sorted(snapshot.members))), gap
     if not (
-        isinstance(evidence, IndexChangeSeries)
+        isinstance(evidence, IndexConstituentChangeSeries)
         and snapshot.effective_through < session <= evidence.complete_through
     ):
         return (), "incomplete_membership"
@@ -289,8 +290,10 @@ def _membership(
 
 
 def _weights(
-    observation: IndexObservation, members: tuple[str, ...], request: IndexCoordinate
-) -> IndexWeights | None:
+    observation: IndexConstituentObservation,
+    members: tuple[str, ...],
+    request: IndexConstituentCoordinate,
+) -> IndexConstituentWeights | None:
     evidence = observation.weights
     if (
         evidence is None
@@ -302,17 +305,17 @@ def _weights(
     return evidence.model_copy(update={"values": tuple(sorted(evidence.values))})
 
 
-_Observation = tuple[IndexObservation, RevisionRecord]
+_Observation = tuple[IndexConstituentObservation, RevisionRecord]
 
 
 def _qualified_cell(
-    request: IndexCoordinate,
+    request: IndexConstituentCoordinate,
     mapping: IndexMapping,
     raw: Iterable[_Observation],
     require_weights: bool,
-) -> IndexHistoryCell:
-    candidates: list[IndexHistoryCell] = []
-    gap: HistoryGap = "missing"
+) -> IndexConstituentsCell:
+    candidates: list[IndexConstituentsCell] = []
+    gap: IndexConstituentsGap = "missing"
     index_id = mapping.index_id
     for observation, revision in raw:
         if observation.provider_code != mapping.code:
@@ -329,11 +332,11 @@ def _qualified_cell(
         if candidates and candidates[0].members != members:
             _conflict(candidates[0], revision)
         candidates.append(
-            IndexHistoryCell(request, index_id, members, weights, observation, revision)
+            IndexConstituentsCell(request, index_id, members, weights, observation, revision)
         )
 
     if not candidates:
-        return IndexHistoryCell(request, index_id, gap=gap)
+        return IndexConstituentsCell(request, index_id, gap=gap)
 
     weighted = [candidate for candidate in candidates if candidate.weights is not None]
     if weighted:
@@ -348,11 +351,11 @@ def _qualified_cell(
                 _conflict(first, candidate.revision)
         return first
     if require_weights:
-        return IndexHistoryCell(request, index_id, gap="weights_unavailable")
+        return IndexConstituentsCell(request, index_id, gap="weights_unavailable")
     return candidates[0]
 
 
-def _conflict(previous: IndexHistoryCell, current: RevisionRecord) -> None:
+def _conflict(previous: IndexConstituentsCell, current: RevisionRecord) -> None:
     assert previous.revision is not None
     raise RevisionVerificationError(
         f"conflicting constituent revisions: {previous.revision.revision_id!r}, "
@@ -374,7 +377,7 @@ def _observations(
             ):
                 if cell not in scoped.scope:
                     continue
-                if not isinstance(observation, IndexObservation):
+                if not isinstance(observation, IndexConstituentObservation):
                     raise RevisionVerificationError(
                         f"revision {revision.record.revision_id!r}: invalid constituent observation"
                     )
@@ -388,10 +391,10 @@ def _observations(
 
 
 def _read_cells(
-    mapped: Iterable[tuple[IndexCoordinate, IndexMapping | HistoryGap]],
+    mapped: Iterable[tuple[IndexConstituentCoordinate, IndexMapping | IndexConstituentsGap]],
     raw: Mapping[CoverageCell, list[_Observation]],
     require_weights: bool,
-) -> tuple[IndexHistoryCell, ...]:
+) -> tuple[IndexConstituentsCell, ...]:
     return tuple(
         _qualified_cell(
             request,
@@ -400,26 +403,26 @@ def _read_cells(
             require_weights,
         )
         if isinstance(mapping, IndexMapping)
-        else IndexHistoryCell(request, None, gap=mapping)
+        else IndexConstituentsCell(request, None, gap=mapping)
         for request, mapping in mapped
     )
 
 
-def _raw_cell(request: IndexCoordinate, mapping: IndexMapping) -> CoverageCell:
+def _raw_cell(request: IndexConstituentCoordinate, mapping: IndexMapping) -> CoverageCell:
     return CoverageCell(INDEX_CONSTITUENTS, request.session, mapping.index_id)
 
 
 def _mapped_cells(
-    coordinates: Iterable[IndexCoordinate], directory: IndexDirectory, source: str
-) -> tuple[tuple[IndexCoordinate, IndexMapping | HistoryGap], ...]:
-    mapped: list[tuple[IndexCoordinate, IndexMapping | HistoryGap]] = []
+    coordinates: Iterable[IndexConstituentCoordinate], directory: IndexDirectory, source: str
+) -> tuple[tuple[IndexConstituentCoordinate, IndexMapping | IndexConstituentsGap], ...]:
+    mapped: list[tuple[IndexConstituentCoordinate, IndexMapping | IndexConstituentsGap]] = []
     for request in coordinates:
         try:
-            mapping: IndexMapping | HistoryGap = directory.resolve(
+            mapping: IndexMapping | IndexConstituentsGap = directory.resolve(
                 request.index, request.session, source
             )
         except IndexLookupError as exc:
-            mapping = cast(HistoryGap, str(exc))
+            mapping = cast(IndexConstituentsGap, str(exc))
         mapped.append((request, mapping))
     return tuple(mapped)
 
@@ -437,7 +440,7 @@ def _pinned_scope(result: PreflightResult) -> dict[str, Any]:
     }
 
 
-def _read_pin(pin: IndexHistoryPin, identity: dict[str, Any]) -> dict[str, Any]:
+def _read_pin(pin: IndexConstituentsPin, identity: dict[str, Any]) -> dict[str, Any]:
     if _digest(pin.manifest) != pin.digest:
         raise RevisionVerificationError("constituent history pin digest mismatch")
     try:
@@ -493,8 +496,8 @@ def _replay(
     return results
 
 
-def read_index_history(
-    coordinates: Iterable[IndexCoordinate],
+def read_index_constituents(
+    coordinates: Iterable[IndexConstituentCoordinate],
     directory: IndexDirectory,
     registration: BatchProviderRegistration,
     *,
@@ -504,9 +507,9 @@ def read_index_history(
     authorized: Iterable[CoverageCell] = (),
     require_weights: bool = False,
     require_complete: bool = False,
-    pin: IndexHistoryPin | None = None,
+    pin: IndexConstituentsPin | None = None,
     expected_record: RevisionRecord | None = None,
-) -> IndexHistoryResult:
+) -> IndexConstituentsResult:
     """Read one selected source, acquiring only explicitly authorized raw gaps."""
     requests = tuple(dict.fromkeys(coordinates))
     if not requests:
@@ -540,7 +543,9 @@ def read_index_history(
     if declaration is None:
         if unsupported:
             raise RevisionVerificationError("constituent history pin scope exceeds the demand")
-        cells = tuple(IndexHistoryCell(request, None, gap="unsupported") for request in requests)
+        cells = tuple(
+            IndexConstituentsCell(request, None, gap="unsupported") for request in requests
+        )
         return _finish(cells, identity, (), require_complete, pin, saved, unsupported)
 
     mapped = _mapped_cells(requests, directory, declaration.source)
@@ -641,14 +646,14 @@ def read_index_history(
 
 
 def _finish(
-    cells: tuple[IndexHistoryCell, ...],
+    cells: tuple[IndexConstituentsCell, ...],
     identity: dict[str, Any],
     results: Iterable[PreflightResult],
     require_complete: bool,
-    pin: IndexHistoryPin | None,
+    pin: IndexConstituentsPin | None,
     saved: dict[str, Any] | None,
     unsupported: frozenset[CoverageCell],
-) -> IndexHistoryResult:
+) -> IndexConstituentsResult:
     qualified_digest = _digest(
         _json(
             [
@@ -672,7 +677,7 @@ def _finish(
     if require_complete:
         uncovered = tuple(cell for cell in cells if cell.gap is not None)
         if uncovered:
-            raise IndexHistoryGapError(uncovered)
+            raise IndexConstituentsGapError(uncovered)
     if pin is None:
         manifest = _json(
             {
@@ -682,5 +687,5 @@ def _finish(
                 "unsupported": _cells(unsupported),
             }
         )
-        pin = IndexHistoryPin(manifest, _digest(manifest))
-    return IndexHistoryResult(cells, pin)
+        pin = IndexConstituentsPin(manifest, _digest(manifest))
+    return IndexConstituentsResult(cells, pin)
