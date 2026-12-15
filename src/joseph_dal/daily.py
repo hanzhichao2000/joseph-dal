@@ -6,6 +6,7 @@ import argparse
 import json
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
+from difflib import get_close_matches
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -133,18 +134,34 @@ def _lookup(
 ) -> dict[str, Any]:
     if registrations is None:
         registrations = _registrations(args)
-    eligible = {
-        name: {"schema": declaration.schema_version, "source": declaration.source}
+    readable = {
+        name
         for name, reg in registrations.items()
         if reg.transports == ("file",)
         and getattr(reg.provider, "published_only", False) is True
         and not getattr(reg.provider, "requires_expected_record", False)
-        and (declaration := reg.capabilities.get(args.capability)) is not None
+    }
+    eligible = {
+        name: {"schema": declaration.schema_version, "source": declaration.source}
+        for name, reg in registrations.items()
+        if name in readable and (declaration := reg.capabilities.get(args.capability)) is not None
     }
     if args.list:
         result: dict[str, Any] = {"status": "listed", "providers": eligible, "fields": FIELDS}
         result["installed_capabilities"] = {
             name: sorted(reg.capabilities) for name, reg in sorted(registrations.items())
+        }
+        commands = {CAPABILITY: "daily", "contract-bars-5m": "bars"}
+        result["symbol_example"] = "X.A1"
+        result["capability_details"] = {
+            name: {
+                cap: {
+                    "schema": declaration.schema_version,
+                    "query": commands.get(cap) if name in readable else None,
+                }
+                for cap, declaration in sorted(reg.capabilities.items())
+            }
+            for name, reg in sorted(registrations.items())
         }
         if not eligible:
             result["next_step"] = "Install a trusted published-only contract-day file provider."
@@ -178,7 +195,10 @@ def _lookup(
     if args.provider not in eligible:
         return {
             "status": "unsupported",
-            "next_step": "Use --list to choose a published-only file provider.",
+            "next_step": (
+                "Run joseph-dal daily --list and check installed_capabilities for a "
+                f"published-only file provider declaring {args.capability}."
+            ),
         }
 
     demand = {CoverageCell(args.capability, day, args.product) for day in args.days}
@@ -207,7 +227,10 @@ def _lookup(
                     if row["symbol"] != args.symbol:
                         continue
                     day = row["day"]
-                    if row["product"] != args.product or day not in days:
+                    product = row.get("product", row.get("subject") if bars else None)
+                    if bars and row.get("subject", product) != product:
+                        raise ValueError("ambiguous bar product")
+                    if product != args.product or day not in days:
                         raise ValueError("event outside declared scope")
                     key = day
                     if bars:
@@ -218,7 +241,15 @@ def _lookup(
                             continue
                         key = timestamp.astimezone(UTC).isoformat()
                     if key in rows:
-                        return _conflict() | ({"rows_verification": "verified"} if bars else {})
+                        if bars:
+                            return _conflict() | {"rows_verification": "verified"}
+                        return {
+                            "status": "conflict",
+                            "next_step": (
+                                "Found multiple rows for the same symbol and day. "
+                                "Use a unique daily series or inspect the timed events separately."
+                            ),
+                        }
                     rows[key] = dict(row)
 
         product_gaps = {_day(cell) for cell in selection.gaps}
@@ -250,7 +281,8 @@ def _lookup(
                     "Check the bounded time interval. Publish verified revisions",
                 )
             if field_gaps:
-                gap["missing_days"] = sorted(set(gap["missing_days"]) | field_gaps.keys())
+                missing_days = {rows[key]["day"] for key in field_gaps}
+                gap["missing_days"] = sorted(set(gap["missing_days"]) | missing_days)
                 gap["coverage_level"] = "mixed" if product_gaps or contract_gaps else "field"
             return gap
         result.update(status="complete", cache="hit")
@@ -333,10 +365,21 @@ def run(args: argparse.Namespace) -> int:
         context["cache_dir"] = str(cache)
         supported = "contract-bars-5m" if bars else CAPABILITY
         if args.capability != supported:
-            result = {
+            registrations = _registrations(
+                argparse.Namespace(list=True, module=getattr(args, "module", None))
+            )
+            installed = {name for reg in registrations.values() for name in reg.capabilities}
+            result: dict[str, Any] = {
                 "status": "unsupported",
-                "next_step": f"Use --capability {supported} or --list.",
+                "reason": "unsupported_capability",
+                "next_step": (
+                    f"Use --capability {supported} for this command. "
+                    "Run joseph-dal daily --list and check installed_capabilities."
+                ),
             }
+            if args.capability not in installed:
+                result["reason"] = "unregistered_capability"
+                result["suggestions"] = get_close_matches(args.capability, sorted(installed), n=1)
         elif not args.list and (
             not all((args.product, args.symbol, args.days))
             or (not args.provider and not args.preflight)

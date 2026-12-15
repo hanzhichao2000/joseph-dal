@@ -38,7 +38,12 @@ Start in an environment with trusted plugins installed. Run this command to find
 eligible provider IDs, their sources and schemas, the cache root and the fields
 the reader can project. Some revisions omit fields or carry nulls.
 `installed_capabilities` lists matching batch registrations by provider. Only
-the IDs in `providers` can be used for this daily query.
+the IDs in `providers` can be used for this daily query. For each installed
+provider and capability, `capability_details` gives its schema and the applicable
+query command (`daily`, `bars`, or null if unsupported). Use the exact Joseph
+symbol as illustrated by `symbol_example`. A bar may identify the product by
+`subject` or `product`. If both are present they must agree. Daily reads reject
+multiple snapshots per symbol and day to avoid guessing which one to use.
 
 ```sh
 joseph-dal daily --list
@@ -67,7 +72,10 @@ select a prepared root. An empty cache reports a gap and never triggers acquisit
   `contract_missing_days`. Check the symbol first for contract gaps. A provider
   may emit `EX.PRODUCT1` while the original source uses `PRODUCT1.EX`. The reader
   never guesses aliases or substitutes a close for a missing settlement.
-- For `unsupported`, check `--list` and the capability name (`contract-day`).
+- For `unsupported`, run `joseph-dal daily --list` and check `installed_capabilities`.
+  An unknown capability has `reason: unregistered_capability` and `suggestions`
+  with a close installed name when available. A registered capability outside
+  this command has `reason: unsupported_capability`. Daily reads use `contract-day`.
   For `conflict`, verify overlapping revisions. Failures exit nonzero without
   partial rows.
 
@@ -89,14 +97,17 @@ Both bounds must use the same provider-compatible offset. They expand to their s
 calendar dates for cache coverage and may span at most 367 dates; the provider's coverage dates
 must use that convention. Rows are filtered to the exact symbol and
 interval, sorted by instant, and duplicate target timestamps are conflicts. No target
-rows is a gap. `rows_verification` reports verified target rows or their absence,
+rows is a gap. For missing fields, `field_gaps` identifies individual bars by UTC instant
+and `missing_days` lists each affected provider trading date once.
+`rows_verification` reports verified target rows or their absence,
 or `unknown` if an error prevents inspection;
 `interval_completeness: unknown` does not promise a complete trading interval, and
 `point_in_time: unverified` does not establish availability. This reader does not infer
 trading calendars, stitch providers, or support arbitrary frequencies. Batch-declared
 cross-asset demands remain with Batch preflight.
 
-Listing imports installed provider modules. A read imports the selected entry
+Listing and capability suggestions import installed provider modules. An explicit
+example module limits discovery to that module. A supported read imports the selected entry
 point's module. Only matching batch registrations for published-only file
 providers without a required external pin are eligible. Neither command
 constructs a provider. For an offline audit use a network-isolated environment
