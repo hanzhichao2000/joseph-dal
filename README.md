@@ -71,6 +71,31 @@ select a prepared root. An empty cache reports a gap and never triggers acquisit
   For `conflict`, verify overlapping revisions. Failures exit nonzero without
   partial rows.
 
+Repeat `--require-field FIELD` to require non-null values on every target row. A
+provider-less `daily --preflight` recommends only providers with all exact rows and
+fields; repeat `--provider-priority ID` to order candidates before authentication
+readiness. An explicit provider is never replaced. All JSON-compatible row keys are
+preserved, and a field gap returns no partial rows.
+
+For prepared five-minute contract bars, use explicit timezone-aware inclusive bounds:
+
+```sh
+joseph-dal bars --capability contract-bars-5m --provider "$PROVIDER" \
+  --product A --symbol X.A1 --start 2024-01-02T09:00:00+00:00 \
+  --end 2024-01-02T11:00:00+00:00 --require-field close
+```
+
+Both bounds must use the same provider-compatible offset. They expand to their supplied local
+calendar dates for cache coverage and may span at most 367 dates; the provider's coverage dates
+must use that convention. Rows are filtered to the exact symbol and
+interval, sorted by instant, and duplicate target timestamps are conflicts. No target
+rows is a gap. `rows_verification` reports verified target rows or their absence,
+or `unknown` if an error prevents inspection;
+`interval_completeness: unknown` does not promise a complete trading interval, and
+`point_in_time: unverified` does not establish availability. This reader does not infer
+trading calendars, stitch providers, or support arbitrary frequencies. Batch-declared
+cross-asset demands remain with Batch preflight.
+
 Listing imports installed provider modules. A read imports the selected entry
 point's module. Only matching batch registrations for published-only file
 providers without a required external pin are eligible. Neither command

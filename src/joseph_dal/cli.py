@@ -20,12 +20,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="joseph-dal")
     commands = parser.add_subparsers(dest="command", required=True)
     daily.add_arguments(commands.add_parser("daily", help="Inspect and read cached contract days"))
+    daily.add_bars_arguments(commands.add_parser("bars", help="Read cached five-minute bars"))
     auth = commands.add_parser("auth")
     actions = auth.add_subparsers(dest="action", required=True)
     status = actions.add_parser("status")
     status.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    if args.command == "daily":
+    if args.command in ("daily", "bars"):
         return daily.run(args)
 
     try:
