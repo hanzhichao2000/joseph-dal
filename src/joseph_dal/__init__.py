@@ -8,6 +8,8 @@ from joseph_dal.batch import (
     select_preflight,
 )
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.daily_inputs import DailyObservation, DailyReport, prepare_daily
+from joseph_dal.demand import DailyInput, DailyPlan, DailyWindow, MarketException, plan_daily
 from joseph_dal.exceptions import (
     DalHostError,
     LiveTransportRefused,
@@ -15,6 +17,7 @@ from joseph_dal.exceptions import (
     RevisionVerificationError,
     UnsupportedDemand,
 )
+from joseph_dal.function_source import LocalResult, LocalSource, local, replay_local
 from joseph_dal.host import admit, discover_providers, locate
 from joseph_dal.protocols import (
     PROVIDER_ENTRY_POINT_GROUP,
@@ -56,11 +59,19 @@ __all__ = [
     "CapabilityDeclaration",
     "ContractRow",
     "CoverageCell",
+    "DailyInput",
+    "DailyObservation",
+    "DailyPlan",
+    "DailyReport",
+    "DailyWindow",
     "DalHostError",
     "DataProvider",
     "Decision",
     "Gap",
     "LiveTransportRefused",
+    "LocalResult",
+    "LocalSource",
+    "MarketException",
     "Observation",
     "Preflight",
     "ProviderDiscoveryError",
@@ -82,8 +93,12 @@ __all__ = [
     "discover_batch_providers",
     "discover_providers",
     "effective",
+    "local",
     "locate",
+    "plan_daily",
+    "prepare_daily",
     "publish_revision",
+    "replay_local",
     "resolve",
     "resolve_cache_root",
     "select_preflight",
