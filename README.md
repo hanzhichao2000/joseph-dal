@@ -34,46 +34,50 @@ does not imply completeness.
 
 ## Query daily contract data from a prepared cache
 
-Use [daily_query.py](examples/daily_query.py) from a source checkout with the DAL and a
-trusted batch plugin installed. Set `MODULE` to the plugin's Python module exporting
-`DAL_PROVIDERS` and `CACHE_DIR` to the prepared DAL cache root. Only import trusted modules.
-For an offline audit use a network-isolated environment without credentials.
+Start in an environment with trusted plugins installed. Run this command to find
+eligible provider IDs, their sources and schemas, the cache root and the fields
+the reader can project. Some revisions omit fields or carry nulls.
+`installed_capabilities` lists matching batch registrations by provider. Only
+the IDs in `providers` can be used for this daily query.
 
 ```sh
-python examples/daily_query.py --module "$MODULE" --list
+joseph-dal daily --list
 ```
 
-Choose a listed provider ID for `PROVIDER`. The list includes only `contract-day`
-registrations with file transport, `published_only=True` and no required external pin.
-The example expects product-day coverage and JSON-compatible events with `product`,
-an exact `symbol` and an ISO `day`. Replace the illustrative identifiers and explicit
-trading dates with values from your plugin and cache. Pass the exact symbol emitted
-by the provider. For example, a source may store `PRODUCT1.EX` while the provider
-emits `EX.PRODUCT1`. In that case use `--symbol EX.PRODUCT1`. The example performs
-no alias conversion.
+Choose a listed ID for `PROVIDER`. Replace the illustrative product, exact
+provider symbol and trading dates. Run the check first or go straight to the read.
 
 ```sh
-python examples/daily_query.py --module "$MODULE" --provider "$PROVIDER" \
-  --product A --symbol X.A1 --days 2024-01-02 2024-01-03 --cache-dir "$CACHE_DIR"
+joseph-dal daily --provider "$PROVIDER" --product A --symbol X.A1 \
+  --days 2024-01-02 2024-01-03 --preflight
+joseph-dal daily --provider "$PROVIDER" --product A --symbol X.A1 \
+  --days 2024-01-02 2024-01-03
 ```
 
-Read JSON on stdout. The host selects verified revisions automatically without an
-acquisition or provider fallback. The example checks exact symbols in the local
-stream before returning rows. A `complete` result means one row per requested date.
-Inspect `receipts` for sources, revision IDs and file digests. Check individual fields
-and clocks separately. The example preserves supplied OHLC prices, `settle`, volume,
-open interest, missing values and availability metadata. It never fills a missing
-settlement from the close. Repeat the command to check warm reuse.
+Both commands verify cached revisions and decode exact contract rows. Preflight
+omits prices from the JSON response. The default root is `joseph-dal` under an
+absolute `XDG_CACHE_HOME`, otherwise `~/.cache/joseph-dal`. Use `--cache-dir` to
+select a prepared root. An empty cache reports a gap and never triggers acquisition.
 
-A nonzero exit with `gap` includes `missing_days` and `coverage_level`.
+- `complete` means one row per requested date. Compare `receipts` (including
+  revision IDs and file digests) on repeat reads. Automatic selection can change
+  if the cache changes. `point_in_time: unverified` means the query does not
+  establish when each value became available. Inspect field clocks separately.
+- `gap` reports exact `covered_days`, `product_missing_days` and
+  `contract_missing_days`. Check the symbol first for contract gaps. A provider
+  may emit `EX.PRODUCT1` while the original source uses `PRODUCT1.EX`. The reader
+  never guesses aliases or substitutes a close for a missing settlement.
+- For `unsupported`, check `--list` and the capability name (`contract-day`).
+  For `conflict`, verify overlapping revisions. Failures exit nonzero without
+  partial rows.
 
-- `product` means product-day coverage is missing. Check the product and dates,
-  then publish the missing verified inputs.
-- `contract` means product coverage exists but the exact symbol was absent.
-  Check the emitted symbol spelling and retry before publishing more data.
-
-For `conflict`, verify overlapping revisions and use a prepared cache with
-unambiguous data. Failures return no partial rows.
+Listing imports installed provider modules. A read imports the selected entry
+point's module. Only matching batch registrations for published-only file
+providers without a required external pin are eligible. Neither command
+constructs a provider. For an offline audit use a network-isolated environment
+without credentials. To select a trusted batch module explicitly, the checkout
+[example](examples/daily_query.py) accepts the same arguments plus `--module`
+with the matching host version installed.
 
 ## Universe filter prototype
 

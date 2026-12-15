@@ -1,10 +1,11 @@
-"""Exercise the example against real DAL selection and synthetic published files."""
+"""Exercise the daily CLI and example against DAL selection and synthetic files."""
 
 import json
 import runpy
 import sys
 from datetime import UTC, date, datetime
 from hashlib import sha256
+from importlib.metadata import EntryPoint
 from pathlib import Path
 from types import ModuleType
 
@@ -12,6 +13,7 @@ import pytest
 from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal import CapabilityDeclaration, CoverageCell
+from joseph_dal.cli import main
 from joseph_dal.coverage import Coverage
 
 CAP = "contract-day"
@@ -32,6 +34,10 @@ class Published:
 
     def __init__(self):
         pytest.fail("queried provider must not activate")
+
+    @staticmethod
+    def acquire(*args, **kwargs):
+        pytest.fail("cache reads and gap diagnostics must never contact upstream")
 
     @staticmethod
     def compatible(revision):
@@ -92,13 +98,19 @@ def publish(cache, name, *rows):
 
 
 @pytest.fixture
-def query(tmp_path, monkeypatch, capsys):
+def plugin(monkeypatch):
     module = ModuleType("sample_plugin")
+    module.Published = Published
     module.DAL_PROVIDERS = {"sample": Published}
     monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
+
+
+@pytest.fixture
+def query(tmp_path, monkeypatch, capsys, plugin):
 
     def run(*days, product="A", symbol="X.A1", listing=False):
-        args = [str(SCRIPT), "--module", module.__name__]
+        args = [str(SCRIPT), "--module", plugin.__name__]
         args.extend(
             ["--list"]
             if listing
@@ -123,6 +135,98 @@ def query(tmp_path, monkeypatch, capsys):
         return data
 
     return run
+
+
+@pytest.fixture
+def daily(plugin, monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+    def installed(group):
+        assert group == "joseph_dal.providers"
+        return [EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)]
+
+    monkeypatch.setattr("joseph_dal.daily._entry_points", installed)
+
+    def run(*args, exit_code=0):
+        status = main(["daily", *args])
+        output = capsys.readouterr()
+        assert status == exit_code, output
+        return json.loads(output.out)
+
+    return run
+
+
+REQUEST = ("--provider", "sample", "--product", "A", "--symbol", "X.A1", "--days", DAY, NEXT)
+
+
+def test_daily_discovery_and_default_cache(daily, tmp_path):
+    cache = tmp_path / "joseph-dal"
+    listing = daily("--list")
+    assert listing["capability"] == CAP
+    assert listing["installed_capabilities"] == {"sample": [CAP]}
+    assert listing["providers"]["sample"]["schema"] == "1"
+    assert listing["providers"]["sample"]["source"] == "example"
+    assert isinstance(listing["fields"], list)
+    assert {"day", "symbol", "close", "settle", "volume"} <= set(listing["fields"])
+    assert listing["cache_dir"] == str(cache)
+    assert not cache.exists()
+
+    miss = daily(*REQUEST, exit_code=1)
+    assert miss["status"] == "gap"
+    assert miss["product_missing_days"] == [DAY, NEXT]
+    assert "rows" not in miss
+
+    publish(cache, "one", row(), row(NEXT))
+    first = daily(*REQUEST)
+    assert first["status"] == "complete"
+    assert first["rows"] == [row(), row(NEXT)]
+    assert first["receipts"][0]["revision_id"] == "one"
+    assert daily(*REQUEST) == first
+
+
+def test_daily_preflight_verifies_contract_and_receipt(daily, tmp_path):
+    publish(tmp_path, "one", row(), row(NEXT))
+    args = ("--cache-dir", str(tmp_path), *REQUEST)
+    result = daily("--preflight", *args)
+    assert result["covered_days"] == [DAY, NEXT]
+    assert "rows" not in result
+    assert result["receipts"] == daily(*args)["receipts"]
+
+
+@pytest.mark.parametrize("mode", [(), ("--preflight",)])
+def test_daily_combined_product_and_contract_gaps(daily, tmp_path, mode):
+    publish(tmp_path, "one", row(), row(NEXT, symbol="X.A2"))
+    third = "2024-01-04"
+    result = daily(*mode, "--cache-dir", str(tmp_path), *REQUEST, third, exit_code=1)
+    assert result["status"] == "gap"
+    assert result["covered_days"] == [DAY]
+    assert result["contract_missing_days"] == [NEXT]
+    assert result["product_missing_days"] == [third]
+    assert result["next_step"]
+    assert "rows" not in result
+
+
+@pytest.mark.parametrize("request_args", [(), REQUEST])
+def test_daily_bad_capability_guides_retry(daily, request_args):
+    result = daily("--capability", "contract-days", *request_args, exit_code=1)
+    assert result["status"] == "unsupported"
+    assert CAP in result["next_step"]
+    assert "rows" not in result
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"),
+    [("published_only", False), ("requires_expected_record", True)],
+)
+def test_daily_ineligible_installed_provider_is_not_queried(
+    daily, monkeypatch, tmp_path, attribute, value
+):
+    publish(tmp_path, "one", row(), row(NEXT))
+    monkeypatch.setattr(Published, attribute, value, raising=False)
+    assert "sample" not in daily("--list")["providers"]
+    result = daily("--cache-dir", str(tmp_path), *REQUEST, exit_code=1)
+    assert result["status"] == "unsupported"
+    assert "rows" not in result
 
 
 def test_lookup_and_repeat_on_another_contract(tmp_path, query):
@@ -193,3 +297,25 @@ def test_suffix_miss_recommends_emitted_symbol_before_republication(tmp_path, qu
     product_gap = query(NEXT)
     assert product_gap["coverage_level"] == "product"
     assert "EX.PRODUCT1" not in product_gap["next_step"]
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_daily_refuses_ambiguous_or_mismatched_entry_point(daily, plugin, monkeypatch, duplicate):
+    def installed(group):
+        entry = EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)
+        return [entry, entry] if duplicate else [entry]
+
+    if not duplicate:
+        monkeypatch.setattr(plugin, "Published", object)
+    monkeypatch.setattr("joseph_dal.daily._entry_points", installed)
+    result = daily(*REQUEST, exit_code=1)
+    assert result["status"] == "error"
+    assert "rows" not in result
+
+
+def test_daily_refuses_ambiguous_cache_on_preflight(daily, tmp_path):
+    publish(tmp_path, "one", row(), row(NEXT))
+    publish(tmp_path, "two", dict(row(), close=19))
+    result = daily("--preflight", "--cache-dir", str(tmp_path), *REQUEST, exit_code=1)
+    assert result["status"] == "conflict"
+    assert "rows" not in result
