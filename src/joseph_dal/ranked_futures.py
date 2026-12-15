@@ -1,0 +1,343 @@
+"""Pure turnover ranks and price windows from verified, dated futures inputs.
+
+Supply an independent complete listing roster for each session. The caller verifies
+the source pins, units and calendar. No provider or Universe selector is invoked.
+"""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from math import isfinite
+from re import compile
+
+_DIGEST = compile("[0-9a-f]{64}")
+_BarValues = tuple[float, float, float, float, float, float]
+
+
+@dataclass(frozen=True)
+class Contract:
+    """Inclusive first and last trading dates from the listing source."""
+
+    symbol: str
+    listed: date
+    expiry: date
+
+
+@dataclass(frozen=True)
+class ContractBar:
+    """One physical daily observation. Amount is the reported turnover."""
+
+    symbol: str
+    day: date
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    amount: float
+    known_at: datetime | None
+    source_digest: str
+
+
+@dataclass(frozen=True)
+class MarketDay:
+    product: str
+    day: date
+    cutoff: datetime
+    roster: tuple[Contract, ...]
+    roster_known_at: datetime | None
+    roster_digest: str
+    bars: tuple[ContractBar, ...]
+
+
+@dataclass(frozen=True)
+class Decision:
+    product: str
+    day: date
+    cutoff: datetime
+    rank: int
+    symbol: str
+    expiry: date
+    bar: ContractBar
+    roster_digest: str
+    roster_known_at: datetime
+    roster: tuple[Contract, ...]
+    evidence: tuple[ContractBar, ...]
+    rule: str = "reported_turnover_v1"
+
+
+@dataclass(frozen=True)
+class Roll:
+    """The ratio applies only to prices before the switch day."""
+
+    day: date
+    overlap_day: date | None
+    old_bar: ContractBar
+    new_bar: ContractBar
+    ratio: float
+    expiry_overlap: bool
+    main_bridge: bool = False
+    main_previous: ContractBar | None = None
+    main_current: ContractBar | None = None
+
+
+@dataclass(frozen=True)
+class ContinuousWindow:
+    """Chronological OHLC, raw volume and raw amount with physical evidence."""
+
+    values: tuple[_BarValues, ...]
+    decisions: tuple[Decision, ...]
+    rolls: tuple[Roll, ...]
+
+
+class RankedFuturesError(ValueError):
+    """A rejected daily selection or broken window link."""
+
+    def __init__(self, day: date, reason: str, symbol: str = "", field: str = "") -> None:
+        self.day = day
+        self.reason = reason
+        self.symbol = symbol
+        self.field = field
+        super().__init__(f"{day}: {reason} {symbol} {field}".rstrip())
+
+
+def _check_source(
+    market: MarketDay, digest: str, known_at: datetime | None, symbol: str = ""
+) -> datetime:
+    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        raise RankedFuturesError(
+            market.day, "invalid_digest", symbol, "source_digest" if symbol else "roster_digest"
+        )
+    field = "known_at" if symbol else "roster_known_at"
+    if not isinstance(known_at, datetime) or known_at.utcoffset() is None:
+        raise RankedFuturesError(market.day, "unverified", symbol, field)
+    if known_at.astimezone(UTC) > market.cutoff.astimezone(UTC):
+        raise RankedFuturesError(market.day, "late", symbol, field)
+    return known_at
+
+
+def _check_value(bar: ContractBar, field: str) -> None:
+    value = getattr(bar, field)
+    if value is None:
+        raise RankedFuturesError(bar.day, "missing_field", bar.symbol, field)
+    if (
+        type(value) not in (int, float)
+        or not isfinite(value)
+        or (field in ("volume", "amount") and value < 0)
+    ):
+        raise RankedFuturesError(bar.day, "invalid_field", bar.symbol, field)
+
+
+def _roster(market: MarketDay) -> dict[str, Contract]:
+    roster = {}
+    for contract in market.roster:
+        symbol = contract.symbol
+        if (
+            not symbol
+            or symbol.strip() != symbol
+            or type(contract.listed) is not date
+            or type(contract.expiry) is not date
+            or not contract.listed <= market.day <= contract.expiry
+        ):
+            raise RankedFuturesError(market.day, "invalid_listing", symbol)
+        if symbol in roster:
+            raise RankedFuturesError(market.day, "duplicate_contract", symbol)
+        roster[symbol] = contract
+    return roster
+
+
+def rank_turnover(market: MarketDay, rank: int) -> Decision:
+    """Select rank 1 or 2 by descending reported amount, without a tie-break."""
+
+    day = market.day
+    if type(rank) is not int or rank not in (1, 2):
+        raise RankedFuturesError(day, "invalid_rank")
+    if not market.product or market.product.strip() != market.product:
+        raise RankedFuturesError(day, "invalid_product")
+    if (
+        not isinstance(market.cutoff, datetime)
+        or market.cutoff.utcoffset() is None
+        or market.cutoff.date() != day
+    ):
+        raise RankedFuturesError(day, "invalid_cutoff")
+    roster_known_at = _check_source(market, market.roster_digest, market.roster_known_at)
+    roster = _roster(market)
+    bars = {}
+    for bar in market.bars:
+        if bar.day != day:
+            raise RankedFuturesError(day, "wrong_day", bar.symbol)
+        if bar.symbol not in roster:
+            raise RankedFuturesError(day, "unexpected_bar", bar.symbol)
+        if bar.symbol in bars:
+            raise RankedFuturesError(day, "duplicate_bar", bar.symbol)
+        _check_source(market, bar.source_digest, bar.known_at, bar.symbol)
+        _check_value(bar, "amount")
+        bars[bar.symbol] = bar
+    missing = roster.keys() - bars.keys()
+    if missing:
+        raise RankedFuturesError(day, "missing_bar", min(missing))
+    if len(bars) < rank:
+        raise RankedFuturesError(day, "missing_rank")
+
+    selected = sorted(bars.values(), key=lambda b: b.amount, reverse=True)[rank - 1]
+    if sum(bar.amount == selected.amount for bar in bars.values()) > 1:
+        raise RankedFuturesError(day, "tied_rank", field="amount")
+    for field in ("open", "high", "low", "close", "volume"):
+        _check_value(selected, field)
+    return Decision(
+        market.product,
+        day,
+        market.cutoff,
+        rank,
+        selected.symbol,
+        roster[selected.symbol].expiry,
+        selected,
+        market.roster_digest,
+        roster_known_at,
+        tuple(roster[symbol] for symbol in sorted(roster)),
+        tuple(bars[symbol] for symbol in sorted(bars)),
+    )
+
+
+def _check_close(bar: ContractBar, *, traded: bool) -> None:
+    _check_value(bar, "close")
+    if bar.close <= 0:
+        raise RankedFuturesError(bar.day, "invalid_close", bar.symbol, "close")
+    if traded:
+        _check_value(bar, "volume")
+        if bar.volume <= 0:
+            raise RankedFuturesError(bar.day, "untraded_overlap", bar.symbol, "volume")
+
+
+def _main_bridge(previous: Decision, current: Decision) -> Roll:
+    # A unique second rank guarantees exactly one candidate with a higher amount.
+    prior_main = max(previous.evidence, key=lambda bar: bar.amount)
+    today_main = max(current.evidence, key=lambda bar: bar.amount)
+    if prior_main.symbol != today_main.symbol:
+        raise RankedFuturesError(current.day, "missing_overlap", current.symbol, "main_symbol")
+    old, new = previous.bar, current.bar
+    for bar in (old, prior_main, today_main, new):
+        _check_close(bar, traded=True)
+    ratio = (new.close / today_main.close) * (prior_main.close / old.close)
+    if not isfinite(ratio) or ratio <= 0:
+        raise RankedFuturesError(current.day, "invalid_ratio")
+    return Roll(
+        day=current.day,
+        overlap_day=None,
+        old_bar=old,
+        new_bar=new,
+        ratio=ratio,
+        expiry_overlap=False,
+        main_bridge=True,
+        main_previous=prior_main,
+        main_current=today_main,
+    )
+
+
+def _roll(
+    previous: Decision, current: Decision, allow_expiry_overlap: bool, allow_main_bridge: bool
+) -> Roll:
+    expired = previous.expiry < current.day
+    if expired and allow_expiry_overlap is not True:
+        raise RankedFuturesError(current.day, "missing_overlap", previous.symbol)
+    overlap = previous if expired else current
+    quotes = {bar.symbol: bar for bar in overlap.evidence}
+    if (
+        expired
+        and current.symbol not in quotes
+        and allow_main_bridge is True
+        and current.rank == 2
+        and previous.expiry == previous.day
+        and any(c.symbol == current.symbol and c.listed == current.day for c in current.roster)
+    ):
+        return _main_bridge(previous, current)
+    for symbol in (previous.symbol, current.symbol):
+        if symbol not in quotes:
+            raise RankedFuturesError(current.day, "missing_overlap", symbol)
+        _check_close(quotes[symbol], traded=expired)
+    old, new = quotes[previous.symbol], quotes[current.symbol]
+    ratio = new.close / old.close
+    if not isfinite(ratio) or ratio <= 0:
+        raise RankedFuturesError(current.day, "invalid_ratio")
+    return Roll(current.day, overlap.day, old, new, ratio, expired)
+
+
+def validate_listings(previous: Decision, current: Decision) -> None:
+    """Check consecutive same-product rosters without requiring overlap prices.
+
+    Pass decisions from rank_turnover for adjacent trading sessions as determined
+    by the caller's calendar. Compare the inclusive listing and expiry dates.
+    """
+    if previous.product != current.product:
+        raise RankedFuturesError(current.day, "mixed_products")
+    if previous.day >= current.day or previous.cutoff.astimezone(UTC) >= current.cutoff.astimezone(
+        UTC
+    ):
+        raise RankedFuturesError(current.day, "broken_sessions")
+    prior = {contract.symbol: contract for contract in previous.roster}
+    today = {contract.symbol: contract for contract in current.roster}
+    for symbol, contract in prior.items():
+        if symbol in today and today[symbol] != contract:
+            raise RankedFuturesError(current.day, "conflicting_listing", symbol)
+        if symbol not in today and contract.expiry >= current.day:
+            raise RankedFuturesError(current.day, "incomplete_roster", symbol)
+    for symbol, contract in today.items():
+        if symbol not in prior and contract.listed <= previous.day:
+            raise RankedFuturesError(previous.day, "incomplete_roster", symbol)
+
+
+def _prices(decision: Decision, factor: float) -> _BarValues:
+    bar = decision.bar
+    prices = (bar.open * factor, bar.high * factor, bar.low * factor, bar.close * factor)
+    if factor <= 0 or not all(map(isfinite, prices)):
+        raise RankedFuturesError(decision.day, "invalid_adjustment", decision.symbol)
+    return (*prices, bar.volume, bar.amount)
+
+
+def continuous_window(
+    sessions: Sequence[date],
+    markets: Mapping[date, MarketDay],
+    rank: int,
+    *,
+    allow_expiry_overlap: bool = False,
+    allow_main_bridge: bool = False,
+) -> ContinuousWindow:
+    """Build a window for the exact ordered trading sessions supplied.
+
+    Use the switch day's close ratio. An explicitly enabled expiry exception
+    uses the preceding session with two traded closes. Also enabling the main
+    bridge allows rank 2 to link an expiry and new listing across these sessions
+    using the unchanged first-ranked contract when direct overlap is impossible.
+    """
+    if not sessions:
+        raise ValueError("empty session calendar")
+    requested = set(sessions)
+    for day in markets:
+        if sessions[0] < day < sessions[-1] and day not in requested:
+            raise RankedFuturesError(day, "broken_sessions")
+    decisions: list[Decision] = []
+    rolls: dict[date, Roll] = {}
+    for day in sessions:
+        if decisions and day <= decisions[-1].day:
+            raise RankedFuturesError(day, "broken_sessions")
+        market = markets.get(day)
+        if market is None:
+            raise RankedFuturesError(day, "missing_session")
+        if market.day != day:
+            raise RankedFuturesError(day, "wrong_day")
+        current = rank_turnover(market, rank)
+        if decisions:
+            previous = decisions[-1]
+            if previous.product == current.product and previous.symbol != current.symbol:
+                rolls[day] = _roll(previous, current, allow_expiry_overlap, allow_main_bridge)
+            validate_listings(previous, current)
+        decisions.append(current)
+
+    # Traverse once backwards so no switch adjusts its own bar.
+    factor = 1.0
+    values = []
+    for decision in reversed(decisions):
+        values.append(_prices(decision, factor))
+        if decision.day in rolls:
+            factor *= rolls[decision.day].ratio
+    return ContinuousWindow(tuple(reversed(values)), tuple(decisions), tuple(rolls.values()))

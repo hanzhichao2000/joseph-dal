@@ -1,0 +1,416 @@
+"""Synthetic checks for the opt-in reported-turnover and window operations."""
+
+import json
+from dataclasses import asdict, replace
+from datetime import UTC, date, datetime, time, timedelta, timezone
+
+import pytest
+
+from joseph_dal.ranked_futures import (
+    Contract,
+    ContractBar,
+    MarketDay,
+    RankedFuturesError,
+    continuous_window,
+    rank_turnover,
+    validate_listings,
+)
+
+FRI, MON, TUE = date(2024, 1, 5), date(2024, 1, 8), date(2024, 1, 9)
+NEAR = Contract("A1", date(2023, 12, 1), date(2024, 1, 31))
+FAR = Contract("A2", NEAR.listed, date(2024, 2, 29))
+THIRD = Contract("A3", NEAR.listed, date(2024, 3, 31))
+
+
+def market(day=FRI, amounts=(300, 200), closes=(100, 150), roster=(NEAR, FAR)):
+    cutoff = datetime.combine(day, time(18), timezone(timedelta(hours=2)))
+    bars = tuple(
+        ContractBar(
+            contract.symbol,
+            day,
+            close - 1,
+            close + 1,
+            close - 2,
+            close,
+            10,
+            amount,
+            cutoff.astimezone(UTC),
+            str(i) * 64,
+        )
+        for i, (contract, amount, close) in enumerate(zip(roster, amounts, closes, strict=True))
+    )
+    return MarketDay("A", day, cutoff, roster, cutoff, "a" * 64, bars)
+
+
+def edit_bar(data, index, **changes):
+    bars = list(data.bars)
+    bars[index] = replace(bars[index], **changes)
+    return replace(data, bars=tuple(bars))
+
+
+def test_reported_amount_beats_price_times_volume_and_maturity():
+    data = market()
+    assert data.bars[0].close * data.bars[0].volume < data.bars[1].close * data.bars[1].volume
+    first = rank_turnover(data, 1)
+    assert first.symbol == "A1" and first.bar == data.bars[0]
+    assert first.product == "A" and first.day == FRI and first.cutoff == data.cutoff
+    assert first.rank == 1 and first.rule == "reported_turnover_v1"
+    assert first.expiry == NEAR.expiry and first.roster_digest == data.roster_digest
+    assert first.roster_known_at == data.roster_known_at
+    assert first.evidence == data.bars
+    swapped = market(amounts=(200, 300))
+    assert rank_turnover(swapped, 1).symbol == "A2"
+    assert rank_turnover(swapped, 2).symbol == "A1"
+
+
+def test_tie_is_local_to_the_requested_rank():
+    data = market(amounts=(300, 200, 200), closes=(100, 150, 110), roster=(NEAR, FAR, THIRD))
+    assert rank_turnover(data, 1).symbol == "A1"
+    with pytest.raises(RankedFuturesError, match="tied_rank"):
+        rank_turnover(data, 2)
+    for rank in (1, 2):
+        with pytest.raises(RankedFuturesError, match="tied_rank"):
+            rank_turnover(market(amounts=(200, 200)), rank)
+
+
+@pytest.mark.parametrize("rank", [0, 3, 1.0, True])
+def test_invalid_rank(rank):
+    with pytest.raises(RankedFuturesError, match="invalid_rank"):
+        rank_turnover(market(), rank)
+
+
+@pytest.mark.parametrize(
+    "transform,reason",
+    [
+        (lambda m: replace(m, bars=m.bars[:1]), "missing_bar"),
+        (lambda m: replace(m, bars=m.bars * 2), "duplicate_bar"),
+        (lambda m: replace(m, roster=m.roster * 2), "duplicate_contract"),
+        (lambda m: replace(m, roster=m.roster[:1]), "unexpected_bar"),
+        (lambda m: replace(m, roster=(NEAR, replace(FAR, listed=MON))), "invalid_listing"),
+        (lambda m: replace(m, roster=(NEAR, replace(FAR, expiry=None))), "invalid_listing"),
+        (lambda m: replace(m, roster=(NEAR, replace(FAR, expiry=FAR.listed))), "invalid_listing"),
+        (lambda m: replace(m, roster_digest="missing"), "invalid_digest"),
+        (lambda m: replace(m, cutoff=m.cutoff.replace(tzinfo=None)), "invalid_cutoff"),
+        (lambda m: replace(m, cutoff=m.cutoff + timedelta(days=1)), "invalid_cutoff"),
+        (lambda m: replace(m, roster_known_at=None), "unverified"),
+        (lambda m: replace(m, roster_known_at=m.cutoff + timedelta(seconds=1)), "late"),
+        (lambda m: edit_bar(m, 1, known_at=m.cutoff.replace(tzinfo=None)), "unverified"),
+        (lambda m: edit_bar(m, 1, known_at=None), "unverified"),
+        (lambda m: edit_bar(m, 1, known_at=m.cutoff + timedelta(microseconds=1)), "late"),
+        (lambda m: edit_bar(m, 1, source_digest="x" * 64), "invalid_digest"),
+        (lambda m: edit_bar(m, 1, day=MON), "wrong_day"),
+        (lambda m: edit_bar(m, 1, amount=None), "missing_field"),
+        (lambda m: edit_bar(m, 1, amount=float("inf")), "invalid_field"),
+        (lambda m: edit_bar(m, 1, amount=-1), "invalid_field"),
+        (lambda m: edit_bar(m, 0, low=float("nan")), "invalid_field"),
+        (lambda m: edit_bar(m, 0, volume=False), "invalid_field"),
+    ],
+)
+def test_ambiguous_input_fails_with_dated_reason(transform, reason):
+    with pytest.raises(RankedFuturesError) as exc:
+        rank_turnover(transform(market()), 1)
+    assert exc.value.day == FRI and exc.value.reason == reason
+    assert FRI.isoformat() in str(exc.value)
+
+
+def test_missing_second_contract_is_not_an_alias_for_the_first():
+    data = market(amounts=(300,), closes=(100,), roster=(NEAR,))
+    with pytest.raises(RankedFuturesError, match="missing_rank"):
+        rank_turnover(data, 2)
+
+
+def test_switches_compose_only_inside_window_keep_raw_activity_and_independent_ranks():
+    days = {
+        FRI: market(),
+        MON: market(MON, (301, 400), (110, 220)),
+        TUE: market(TUE, (302, 200), (120, 240)),
+    }
+    before = continuous_window((FRI, MON), days, 1)
+    assert before.values == ((198, 202, 196, 200, 10, 300), (219, 221, 218, 220, 10, 400))
+    assert [decision.symbol for decision in before.decisions] == ["A1", "A2"]
+    (roll,) = before.rolls
+    assert roll.day == roll.overlap_day == MON and not roll.expiry_overlap
+    assert roll.ratio == 2
+    assert roll.old_bar == days[MON].bars[0] and roll.new_bar == days[MON].bars[1]
+    second = continuous_window((FRI, MON), days, 2)
+    assert second.values[0] == (74.5, 75.5, 74, 75, 10, 200)
+    assert second.rolls[0].ratio == 0.5
+    later = continuous_window((FRI, MON, TUE), days, 1)
+    assert later.values[0] == (99, 101, 98, 100, 10, 300)
+    assert later.values[1] == (109.5, 110.5, 109, 110, 10, 400)
+    assert [r.ratio for r in later.rolls] == [2, 0.5]
+    days[TUE] = edit_bar(days[TUE], 0, amount=None)
+    assert continuous_window((FRI, MON), days, 1) == before
+
+
+def expiry_days():
+    return {
+        FRI: market(roster=(replace(NEAR, expiry=FRI), FAR)),
+        MON: market(MON, amounts=(400,), closes=(160,), roster=(FAR,)),
+    }
+
+
+def test_expiry_fallback_requires_opt_in_and_uses_immediate_session_only():
+    days = expiry_days()
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        continuous_window((FRI, MON), days, 1)
+    result = continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
+    (roll,) = result.rolls
+    assert roll.day == MON and roll.overlap_day == FRI and roll.expiry_overlap
+    assert roll.ratio == 1.5 and result.values[0][3:] == (150, 10, 300)
+    assert result.decisions[0].expiry == FRI
+    assert roll.old_bar == days[FRI].bars[0] and roll.new_bar == days[FRI].bars[1]
+
+
+def test_expiry_fallback_never_covers_a_missing_live_quote_or_unproven_expiry():
+    days = expiry_days()
+    days[FRI] = market()
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
+    days[MON] = edit_bar(market(MON, (100, 200)), 0, close=0)
+    with pytest.raises(RankedFuturesError, match="invalid_close"):
+        continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("field", ["volume", "close"])
+def test_previous_overlap_requires_two_traded_positive_closes(index, field):
+    days = expiry_days()
+    days[FRI] = edit_bar(days[FRI], index, **{field: 0})
+    with pytest.raises(RankedFuturesError, match="invalid_close|untraded_overlap"):
+        continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
+
+
+def test_newly_listed_successor_lacks_previous_overlap():
+    days = expiry_days()
+    days[MON] = market(MON, (400,), (160,), (replace(THIRD, listed=MON),))
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
+
+
+@pytest.mark.parametrize(
+    "sessions,days,reason",
+    [
+        ((FRI, MON, TUE), {FRI: market(), TUE: market(TUE)}, "missing_session"),
+        ((FRI, FRI), {FRI: market()}, "broken_sessions"),
+        ((MON, FRI), {FRI: market(), MON: market(MON)}, "broken_sessions"),
+        ((MON,), {MON: market()}, "wrong_day"),
+        ((FRI, MON), {FRI: market(), MON: replace(market(MON), product="B")}, "mixed_products"),
+    ],
+)
+def test_invalid_calendar_or_market(sessions, days, reason):
+    with pytest.raises(RankedFuturesError, match=reason):
+        continuous_window(sessions, days, 1, allow_expiry_overlap=True)
+
+
+def test_empty_calendar():
+    with pytest.raises(ValueError, match="empty"):
+        continuous_window((), {}, 1)
+
+
+def test_nonfinite_adjustments_are_rejected():
+    days = {FRI: market(), MON: market(MON, (100, 200), (1e-308, 1e308))}
+    with pytest.raises(RankedFuturesError, match="invalid_ratio"):
+        continuous_window((FRI, MON), days, 1)
+    days[MON] = market(MON, (100, 200), (1, 1e308))
+    with pytest.raises(RankedFuturesError, match="invalid_adjustment"):
+        continuous_window((FRI, MON), days, 1)
+
+
+def test_skipping_a_market_session_cannot_create_an_expiry_overlap():
+    days = expiry_days()
+    days[TUE] = market(TUE, (400,), (160,), (FAR,))
+    with pytest.raises(RankedFuturesError, match="broken_sessions") as exc:
+        continuous_window((FRI, TUE), days, 1, allow_expiry_overlap=True)
+    assert exc.value.day == MON
+
+
+def test_conflicting_expiry_cannot_enable_previous_session_overlap():
+    days = expiry_days()
+    days[MON] = market(MON, amounts=(100, 200))
+    with pytest.raises(RankedFuturesError, match="conflicting_listing"):
+        continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
+
+
+def test_known_active_candidate_cannot_disappear_from_next_roster():
+    days = {FRI: market(), MON: market(MON, (300,), (110,), (NEAR,))}
+    with pytest.raises(RankedFuturesError, match="incomplete_roster") as exc:
+        continuous_window((FRI, MON), days, 1)
+    assert exc.value.day == MON and exc.value.symbol == "A2"
+
+
+def test_expiry_overlap_needs_explicit_permission():
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        continuous_window((FRI, MON), expiry_days(), 1, allow_expiry_overlap="no")
+
+
+@pytest.mark.parametrize("missing_day", [FRI, MON])
+def test_validate_listings_reports_which_roster_omitted_a_live_contract(missing_day):
+    days = {FRI: market(), MON: market(MON)}
+    days[missing_day] = market(missing_day, (300,), (110,), (NEAR,))
+    with pytest.raises(RankedFuturesError, match="incomplete_roster") as exc:
+        validate_listings(rank_turnover(days[FRI], 1), rank_turnover(days[MON], 1))
+    assert exc.value.day == missing_day and exc.value.symbol == FAR.symbol
+
+
+def test_validate_listings_rejects_conflicting_expiry_even_without_a_switch():
+    prior = rank_turnover(market(), 1)
+    current = rank_turnover(market(MON, roster=(NEAR, replace(FAR, expiry=TUE))), 1)
+    with pytest.raises(RankedFuturesError, match="conflicting_listing") as exc:
+        validate_listings(prior, current)
+    assert exc.value.day == MON and exc.value.symbol == FAR.symbol
+
+
+def test_validate_listings_needs_no_adjustment_or_overlap_price():
+    days = expiry_days()
+    days[MON] = market(MON, (400, 200), (160, 150), (replace(THIRD, listed=MON), FAR))
+    assert validate_listings(rank_turnover(days[FRI], 1), rank_turnover(days[MON], 1)) is None
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
+
+
+def test_validate_listings_requires_ordered_sessions_of_one_product():
+    prior = rank_turnover(market(), 1)
+    current = rank_turnover(market(MON), 1)
+    with pytest.raises(RankedFuturesError, match="mixed_products"):
+        validate_listings(prior, replace(current, product="B"))
+    with pytest.raises(RankedFuturesError, match="broken_sessions"):
+        validate_listings(current, prior)
+
+
+def bridge_days():
+    return {
+        FRI: market(FRI, (200, 400), (100, 125), (replace(NEAR, expiry=FRI), FAR)),
+        MON: market(MON, (500, 300), (150, 180), (FAR, replace(THIRD, listed=MON))),
+    }
+
+
+def bridged(days):
+    return continuous_window((FRI, MON), days, 2, allow_expiry_overlap=True, allow_main_bridge=True)
+
+
+def test_second_rank_can_bridge_exact_expiry_and_listing_via_unchanged_first():
+    days = bridge_days()
+    result = bridged(days)
+    (roll,) = result.rolls
+    assert roll.day == MON and roll.overlap_day is None
+    assert roll.main_bridge and not roll.expiry_overlap
+    assert roll.main_previous == days[FRI].bars[1]
+    assert roll.main_current == days[MON].bars[0]
+    assert roll.old_bar == days[FRI].bars[0] and roll.new_bar == days[MON].bars[1]
+    assert roll.ratio == (180 / 150) * (125 / 100)
+    assert result.values == ((148.5, 151.5, 147, 150, 10, 200), (179, 181, 178, 180, 10, 300))
+    days[TUE] = market(TUE)
+    assert bridged(days) == result
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"allow_expiry_overlap": True},
+        {"allow_main_bridge": True},
+        {"allow_expiry_overlap": True, "allow_main_bridge": "yes"},
+    ],
+)
+def test_bridge_requires_both_explicit_permissions(options):
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        continuous_window((FRI, MON), bridge_days(), 2, **options)
+
+
+def test_bridge_never_applies_to_rank_one():
+    days = bridge_days()
+    days[FRI] = edit_bar(days[FRI], 0, amount=600)
+    days[MON] = edit_bar(days[MON], 1, amount=700)
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True, allow_main_bridge=True)
+
+
+def test_bridge_rejects_a_different_first_contract():
+    days = bridge_days()
+    fourth = replace(FAR, symbol="A4")
+    days[FRI] = market(FRI, (200, 400, 100), (100, 125, 120), (*days[FRI].roster, fourth))
+    days[MON] = market(MON, (100, 300, 500), (150, 180, 200), (*days[MON].roster, fourth))
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        bridged(days)
+
+
+@pytest.mark.parametrize("side", ["expiry", "listing"])
+def test_bridge_requires_exact_session_dates(side):
+    days = bridge_days()
+    if side == "expiry":
+        days[FRI] = replace(days[FRI], roster=(replace(NEAR, expiry=FRI + timedelta(days=1)), FAR))
+    else:
+        days[MON] = replace(days[MON], roster=(FAR, replace(THIRD, listed=MON - timedelta(days=1))))
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        bridged(days)
+
+
+@pytest.mark.parametrize("day,index", [(FRI, 0), (FRI, 1), (MON, 0), (MON, 1)])
+@pytest.mark.parametrize(
+    "field,reason", [("close", "invalid_close"), ("volume", "untraded_overlap")]
+)
+def test_bridge_requires_four_positive_traded_closes(day, index, field, reason):
+    days = bridge_days()
+    days[day] = edit_bar(days[day], index, **{field: 0})
+    with pytest.raises(RankedFuturesError, match=reason) as exc:
+        bridged(days)
+    assert exc.value.day == day and exc.value.symbol == days[day].bars[index].symbol
+
+
+def test_bridge_cannot_replace_prior_overlap_or_a_missing_live_quote():
+    days = bridge_days()
+    days[MON] = replace(days[MON], roster=(FAR, THIRD))
+    days[FRI] = market(FRI, (200, 400, 100), (100, 125, 130), (*days[FRI].roster, THIRD))
+    (roll,) = bridged(days).rolls
+    assert roll.expiry_overlap and roll.overlap_day == FRI and roll.ratio == 1.3
+    assert not roll.main_bridge and roll.main_previous is roll.main_current is None
+    days[FRI] = edit_bar(days[FRI], 2, volume=0)
+    with pytest.raises(RankedFuturesError, match="untraded_overlap"):
+        bridged(days)
+    days[FRI] = market(FRI, (200, 400), (100, 125))
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        bridged(days)
+
+
+def test_serialized_bridge_evidence_reproduces_adjustment():
+    (roll,) = bridged(bridge_days()).rolls
+    record = json.loads(json.dumps(asdict(roll), default=lambda clock: clock.isoformat()))
+    assert record["main_bridge"] and record["overlap_day"] is None
+    old, prior, today, new = (
+        record[name] for name in ("old_bar", "main_previous", "main_current", "new_bar")
+    )
+    assert prior["symbol"] == today["symbol"] == "A2"
+    assert old["day"] == prior["day"] == FRI.isoformat()
+    assert today["day"] == new["day"] == record["day"] == MON.isoformat()
+    for bar in (old, prior, today, new):
+        assert len(bar["source_digest"]) == 64
+        assert datetime.fromisoformat(bar["known_at"]).tzinfo is not None
+    assert record["ratio"] == (new["close"] / today["close"]) * (prior["close"] / old["close"])
+
+
+@pytest.mark.parametrize("day,index", [(FRI, 1), (MON, 0)])
+def test_bridge_rejects_late_first_rank_quotes(day, index):
+    days = bridge_days()
+    days[day] = edit_bar(days[day], index, known_at=days[day].cutoff + timedelta(seconds=1))
+    with pytest.raises(RankedFuturesError, match="late") as exc:
+        bridged(days)
+    assert exc.value.day == day and exc.value.symbol == FAR.symbol
+
+
+def test_bridge_rejects_ambiguous_main_or_inconsistent_listing():
+    days = bridge_days()
+    days[FRI] = edit_bar(days[FRI], 1, amount=200)
+    with pytest.raises(RankedFuturesError, match="tied_rank"):
+        bridged(days)
+    days = bridge_days()
+    days[MON] = replace(days[MON], roster=(replace(FAR, expiry=TUE), days[MON].roster[1]))
+    with pytest.raises(RankedFuturesError, match="conflicting_listing"):
+        bridged(days)
+
+
+def test_bridge_rejects_nonfinite_ratio():
+    days = bridge_days()
+    days[FRI] = edit_bar(days[FRI], 0, close=1e-308)
+    with pytest.raises(RankedFuturesError, match="invalid_ratio"):
+        bridged(days)
