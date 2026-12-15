@@ -1,10 +1,11 @@
-"""Exercise the example against real DAL selection and synthetic published files."""
+"""Exercise the daily CLI and example against DAL selection and synthetic files."""
 
 import json
 import runpy
 import sys
 from datetime import UTC, date, datetime
 from hashlib import sha256
+from importlib.metadata import EntryPoint
 from pathlib import Path
 from types import ModuleType
 
@@ -12,6 +13,7 @@ import pytest
 from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal import CapabilityDeclaration, CoverageCell
+from joseph_dal.cli import main
 from joseph_dal.coverage import Coverage
 
 CAP = "contract-day"
@@ -32,6 +34,10 @@ class Published:
 
     def __init__(self):
         pytest.fail("queried provider must not activate")
+
+    @staticmethod
+    def acquire(*args, **kwargs):
+        pytest.fail("cache reads and gap diagnostics must never contact upstream")
 
     @staticmethod
     def compatible(revision):
@@ -92,13 +98,19 @@ def publish(cache, name, *rows):
 
 
 @pytest.fixture
-def query(tmp_path, monkeypatch, capsys):
+def plugin(monkeypatch):
     module = ModuleType("sample_plugin")
+    module.Published = Published
     module.DAL_PROVIDERS = {"sample": Published}
     monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
+
+
+@pytest.fixture
+def query(tmp_path, monkeypatch, capsys, plugin):
 
     def run(*days, product="A", symbol="X.A1", listing=False):
-        args = [str(SCRIPT), "--module", module.__name__]
+        args = [str(SCRIPT), "--module", plugin.__name__]
         args.extend(
             ["--list"]
             if listing
@@ -123,6 +135,552 @@ def query(tmp_path, monkeypatch, capsys):
         return data
 
     return run
+
+
+@pytest.fixture
+def daily(plugin, monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+    def installed(group):
+        assert group == "joseph_dal.providers"
+        return [EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)]
+
+    monkeypatch.setattr("joseph_dal.daily._entry_points", installed)
+
+    def run(*args, exit_code=0):
+        status = main(["daily", *args])
+        output = capsys.readouterr()
+        assert status == exit_code, output
+        return json.loads(output.out)
+
+    return run
+
+
+REQUEST = ("--provider", "sample", "--product", "A", "--symbol", "X.A1", "--days", DAY, NEXT)
+
+
+def test_daily_discovery_and_default_cache(daily, tmp_path):
+    cache = tmp_path / "joseph-dal"
+    listing = daily("--list")
+    assert listing["capability"] == CAP
+    assert listing["installed_capabilities"] == {"sample": [CAP]}
+    assert listing["providers"]["sample"]["schema"] == "1"
+    assert listing["providers"]["sample"]["source"] == "example"
+    assert isinstance(listing["fields"], list)
+    assert {"day", "symbol", "close", "settle", "volume"} <= set(listing["fields"])
+    assert listing["cache_dir"] == str(cache)
+    assert not cache.exists()
+
+    miss = daily(*REQUEST, exit_code=1)
+    assert miss["status"] == "gap"
+    assert miss["product_missing_days"] == [DAY, NEXT]
+    assert "rows" not in miss
+
+    publish(cache, "one", row(), row(NEXT))
+    first = daily(*REQUEST)
+    assert first["status"] == "complete"
+    assert first["rows"] == [row(), row(NEXT)]
+    assert first["receipts"][0]["revision_id"] == "one"
+    assert daily(*REQUEST) == first
+
+
+@pytest.mark.parametrize("value", [None, "missing"])
+def test_daily_required_fields_fail_without_partial_rows(daily, tmp_path, value):
+    first = row()
+    second = row(NEXT)
+    if value == "missing":
+        del second["open_interest"]
+    publish(tmp_path, "one", first, second)
+    result = daily(
+        "--cache-dir", str(tmp_path), *REQUEST, "--require-field", "open_interest", exit_code=1
+    )
+    assert result["status"] == "gap"
+    assert result["field_gaps"] == {DAY: ["open_interest"], NEXT: ["open_interest"]}
+    assert "rows" not in result
+
+
+def test_daily_preserves_extra_fields(daily, tmp_path):
+    sample = row()
+    sample["extra_metadata"] = {"value": None}
+    publish(tmp_path, "one", sample)
+    result = daily(
+        "--cache-dir",
+        str(tmp_path),
+        "--provider",
+        "sample",
+        "--product",
+        "A",
+        "--symbol",
+        "X.A1",
+        "--days",
+        DAY,
+    )
+    assert result["rows"] == [sample]
+
+
+def test_daily_preflight_recommends_only_exact_provider(daily, plugin, monkeypatch, tmp_path):
+    class Other(Published):
+        provider_id = "other"
+
+    plugin.Other = Other
+    plugin.DAL_PROVIDERS["other"] = Other
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group),
+            EntryPoint(name="other", value=f"{plugin.__name__}:Other", group=group),
+        ],
+    )
+    publish(tmp_path, "wrong", row(symbol="X.A2"))
+    root = tmp_path / ("provider-" + sha256(b"other").hexdigest())
+    root.mkdir()
+    publish(tmp_path, "right", row())
+    (tmp_path / ("provider-" + sha256(b"sample").hexdigest()) / "right").rename(root / "right")
+    result = daily(
+        "--preflight",
+        "--cache-dir",
+        str(tmp_path),
+        "--product",
+        "A",
+        "--symbol",
+        "X.A1",
+        "--days",
+        DAY,
+    )
+    assert result["recommendations"] == ["other"]
+    assert result["candidates"]["sample"]["contract_missing_days"] == [DAY]
+
+
+def test_preflight_auth_breaks_ties_after_priority(daily, plugin, monkeypatch, tmp_path):
+    from joseph_api import AuthDeclaration
+
+    class Ready(Published):
+        provider_id = "zready"
+        auth = AuthDeclaration("zready", ("token",), allow_environment=True)
+
+    plugin.Ready = Ready
+    plugin.DAL_PROVIDERS["zready"] = Ready
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("JOSEPH_ZREADY_TOKEN", "secret-canary")
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name=n, value=f"{plugin.__name__}:{c}", group=group)
+            for n, c in [("sample", "Published"), ("zready", "Ready")]
+        ],
+    )
+    publish(tmp_path, "one", row())
+    import shutil
+
+    shutil.copytree(
+        tmp_path / ("provider-" + sha256(b"sample").hexdigest()),
+        tmp_path / ("provider-" + sha256(b"zready").hexdigest()),
+    )
+    args = (
+        "--preflight",
+        "--cache-dir",
+        str(tmp_path),
+        "--product",
+        "A",
+        "--symbol",
+        "X.A1",
+        "--days",
+        DAY,
+    )
+    result = daily(*args)
+    assert result["recommendations"] == ["zready", "sample"]
+    assert "secret-canary" not in json.dumps(result)
+    assert daily(*args, "--provider-priority", "sample")["recommendations"] == ["sample", "zready"]
+
+
+def test_complete_cache_beats_credentialed_empty_cache(daily, plugin, monkeypatch, tmp_path):
+    from joseph_api import AuthDeclaration
+
+    class Ready(Published):
+        provider_id = "ready"
+        auth = AuthDeclaration("ready", ("token",), allow_environment=True)
+
+    plugin.Ready = Ready
+    plugin.DAL_PROVIDERS["ready"] = Ready
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("JOSEPH_READY_TOKEN", "secret-canary")
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name=n, value=f"{plugin.__name__}:{c}", group=group)
+            for n, c in [("sample", "Published"), ("ready", "Ready")]
+        ],
+    )
+    publish(tmp_path, "one", row())
+    result = daily(
+        "--preflight",
+        "--provider-priority",
+        "ready",
+        "--cache-dir",
+        str(tmp_path),
+        "--product",
+        "A",
+        "--symbol",
+        "X.A1",
+        "--days",
+        DAY,
+    )
+    assert result["recommendations"] == ["sample"]
+    assert result["candidates"]["ready"]["status"] == "gap"
+    assert "secret-canary" not in json.dumps(result)
+
+
+def test_preflight_isolates_provider_failure(daily, plugin, monkeypatch, tmp_path):
+    class Broken(Published):
+        provider_id = "broken"
+
+    plugin.Broken = Broken
+    plugin.DAL_PROVIDERS["broken"] = Broken
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name=n, value=f"{plugin.__name__}:{c}", group=group)
+            for n, c in [("sample", "Published"), ("broken", "Broken")]
+        ],
+    )
+    publish(tmp_path, "one", row())
+    import joseph_dal.daily as module
+
+    original = module.select_preflight
+
+    def select(demand, providers, registrations, **kwargs):
+        if providers == ["broken"]:
+            raise RuntimeError("sensitive error")
+        return original(demand, providers, registrations, **kwargs)
+
+    monkeypatch.setattr(module, "select_preflight", select)
+    result = daily(
+        "--preflight",
+        "--cache-dir",
+        str(tmp_path),
+        "--product",
+        "A",
+        "--symbol",
+        "X.A1",
+        "--days",
+        DAY,
+    )
+    assert result["recommendations"] == ["sample"]
+    assert result["candidates"]["broken"]["status"] == "error"
+    assert "sensitive error" not in json.dumps(result)
+
+
+@pytest.fixture
+def bars_query(plugin, monkeypatch, capsys, tmp_path):
+    class Bars(Published):
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="contract-bars-5m",
+                schema_version="1",
+                source="example",
+                history_mode="by_date",
+            ),
+        )
+
+        @classmethod
+        def coverage(cls, revision):
+            return Coverage(
+                "example",
+                "1",
+                frozenset(cell for cell, _, _ in cls.iter_events(revision, "contract-bars-5m")),
+                True,
+            )
+
+    plugin.Published = Bars
+    plugin.DAL_PROVIDERS["sample"] = Bars
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)
+        ],
+    )
+
+    def run(items, start, end, *extra):
+        publish(tmp_path, "one", *items)
+        receipt = next(tmp_path.glob("*/one/receipt.json"))
+        record = RevisionRecord.from_json(receipt.read_text())
+        replacement = RevisionRecord(
+            capability_id="contract-bars-5m",
+            schema_version="1",
+            source="example",
+            revision_id="one",
+            files=record.files,
+            content_digest=RevisionRecord.compute_content_digest(
+                "contract-bars-5m", "1", "example", record.files
+            ),
+        )
+        receipt.write_text(replacement.to_json())
+        code = main(
+            [
+                "bars",
+                "--capability",
+                "contract-bars-5m",
+                "--provider",
+                "sample",
+                "--product",
+                "A",
+                "--symbol",
+                "X.A1",
+                "--start",
+                start,
+                "--end",
+                end,
+                "--cache-dir",
+                str(tmp_path),
+                *extra,
+            ]
+        )
+        return code, json.loads(capsys.readouterr().out)
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "timestamps"),
+    [
+        (
+            "2024-01-02T06:00:00+08:00",
+            "2024-01-02T07:00:00+08:00",
+            ["2024-01-02T06:00:00+08:00", "2024-01-02T07:00:00+08:00"],
+        ),
+        (
+            "2024-01-02T07:55:00+08:00",
+            "2024-01-02T08:05:00+08:00",
+            ["2024-01-02T07:55:00+08:00", "2024-01-02T08:05:00+08:00"],
+        ),
+    ],
+)
+def test_bars_coverage_uses_local_dates(bars_query, start, end, timestamps):
+    items = [dict(row(), timestamp=timestamp) for timestamp in timestamps]
+    code, result = bars_query(items, start, end)
+    assert code == 0, result
+    assert result["days"] == [DAY]
+    assert result["rows"] == items
+
+
+def test_bars_rejects_mixed_offsets_before_cache_access(bars_query, monkeypatch):
+    def refuse(*args, **kwargs):
+        pytest.fail("mixed offsets must be rejected before cache access")
+
+    monkeypatch.setattr("joseph_dal.daily.resolve_cache_root", refuse)
+    code, result = bars_query(
+        [dict(row(), timestamp="2024-01-02T10:00:00Z")],
+        "2024-01-02T18:00:00+08:00",
+        "2024-01-03T05:00:00-05:00",
+    )
+    assert code == 1
+    assert result["status"] == "error"
+    assert result["rows_verification"] == "unknown"
+    assert "rows" not in result
+
+
+def test_bars_sort_and_repeated_required_fields(bars_query):
+    later = dict(row(), timestamp="2024-01-02T10:30:00Z", open_interest=4)
+    earlier = dict(row(), timestamp="2024-01-02T10:00:00Z", open_interest=5)
+    code, result = bars_query(
+        [later, earlier],
+        "2024-01-02T09:00:00Z",
+        "2024-01-02T11:00:00Z",
+        "--require-field",
+        "close",
+        "--require-field",
+        "open_interest",
+    )
+    assert code == 0
+    assert result["rows"] == [earlier, later]
+
+
+def test_bars_repeated_required_fields_fail_closed(bars_query):
+    sample = dict(row(), timestamp="2024-01-02T10:00:00Z")
+    del sample["close"]
+    code, result = bars_query(
+        [sample],
+        "2024-01-02T09:00:00Z",
+        "2024-01-02T11:00:00Z",
+        "--require-field",
+        "close",
+        "--require-field",
+        "open_interest",
+    )
+    assert code == 1
+    assert result["status"] == "gap"
+    assert list(result["field_gaps"].values()) == [["close", "open_interest"]]
+    assert "rows" not in result
+
+
+def test_bars_preflight_error_does_not_claim_rows_absent(bars_query, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("private-canary")
+
+    monkeypatch.setattr("joseph_dal.daily.select_preflight", fail)
+    code, result = bars_query(
+        [dict(row(), timestamp="2024-01-02T10:00:00Z")],
+        "2024-01-02T09:00:00Z",
+        "2024-01-02T11:00:00Z",
+    )
+    assert code == 1
+    assert result["status"] == "error"
+    assert result["rows_verification"] == "unknown"
+    assert result["interval_completeness"] == "unknown"
+    assert result["point_in_time"] == "unverified"
+    assert "rows" not in result and "private-canary" not in json.dumps(result)
+
+
+def test_explicit_preflight_failure_is_safe_and_never_falls_back(daily, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("private-canary")
+
+    monkeypatch.setattr("joseph_dal.daily.select_preflight", fail)
+    result = daily("--preflight", *REQUEST, exit_code=1)
+    assert result["status"] == "error"
+    assert result["provider"] == "sample"
+    assert "rows" not in result and "recommendations" not in result
+    assert "private-canary" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("case", ["present", "absent", "duplicate", "field", "filter"])
+def test_bars_reads_verified_rows_with_independent_states(
+    plugin, monkeypatch, capsys, tmp_path, case
+):
+    class Bars(Published):
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="contract-bars-5m",
+                schema_version="1",
+                source="example",
+                history_mode="by_date",
+            ),
+        )
+
+    @classmethod
+    def coverage(cls, revision):
+        cells = frozenset(cell for cell, _, _ in cls.iter_events(revision, "contract-bars-5m"))
+        return Coverage("example", "1", cells, True)
+
+    Bars.coverage = coverage
+    plugin.Published = Bars
+    plugin.DAL_PROVIDERS["sample"] = Bars
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)
+        ],
+    )
+    sample = dict(row(), timestamp="2024-01-02T10:00:00+00:00")
+    items = [sample, dict(sample)] if case == "duplicate" else [sample]
+    if case == "absent":
+        items = [dict(sample, timestamp="2024-01-02T12:00:00+00:00")]
+    if case == "filter":
+        items = [dict(sample, timestamp="2024-01-02T12:00:00+00:00"), sample]
+    publish(tmp_path, "one", *items)
+    receipt = next(tmp_path.glob("*/one/receipt.json"))
+    record = RevisionRecord.from_json(receipt.read_text())
+    replacement = RevisionRecord(
+        capability_id="contract-bars-5m",
+        schema_version="1",
+        source="example",
+        revision_id="one",
+        files=record.files,
+        content_digest=RevisionRecord.compute_content_digest(
+            "contract-bars-5m", "1", "example", record.files
+        ),
+    )
+    receipt.write_text(replacement.to_json())
+    status = main(
+        [
+            "bars",
+            "--capability",
+            "contract-bars-5m",
+            "--provider",
+            "sample",
+            "--product",
+            "A",
+            "--symbol",
+            "X.A1",
+            "--start",
+            "2024-01-02T09:00:00+00:00",
+            "--end",
+            "2024-01-02T11:00:00+00:00",
+            "--cache-dir",
+            str(tmp_path),
+        ]
+        + (["--require-field", "open_interest"] if case == "field" else [])
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert status == (0 if case in ("present", "filter") else 1)
+    assert (
+        result["status"]
+        == {
+            "present": "complete",
+            "filter": "complete",
+            "absent": "gap",
+            "field": "gap",
+            "duplicate": "conflict",
+        }[case]
+    )
+    if case in ("present", "filter"):
+        assert result["rows"] == [sample]
+    else:
+        assert "rows" not in result
+    if case == "absent":
+        advice = result["next_step"]
+        assert "exact symbol" in advice and "time interval" in advice
+        assert advice.index("time interval") < advice.index("Publish")
+    assert (
+        result["rows_verification"],
+        result["interval_completeness"],
+        result["point_in_time"],
+    ) == ("absent" if case == "absent" else "verified", "unknown", "unverified")
+
+
+def test_daily_preflight_verifies_contract_and_receipt(daily, tmp_path):
+    publish(tmp_path, "one", row(), row(NEXT))
+    args = ("--cache-dir", str(tmp_path), *REQUEST)
+    result = daily("--preflight", *args)
+    assert result["covered_days"] == [DAY, NEXT]
+    assert "rows" not in result
+    assert result["receipts"] == daily(*args)["receipts"]
+
+
+@pytest.mark.parametrize("mode", [(), ("--preflight",)])
+def test_daily_combined_product_and_contract_gaps(daily, tmp_path, mode):
+    publish(tmp_path, "one", row(), row(NEXT, symbol="X.A2"))
+    third = "2024-01-04"
+    result = daily(*mode, "--cache-dir", str(tmp_path), *REQUEST, third, exit_code=1)
+    assert result["status"] == "gap"
+    assert result["covered_days"] == [DAY]
+    assert result["contract_missing_days"] == [NEXT]
+    assert result["product_missing_days"] == [third]
+    assert result["next_step"]
+    assert "rows" not in result
+
+
+@pytest.mark.parametrize("request_args", [(), REQUEST])
+def test_daily_bad_capability_guides_retry(daily, request_args):
+    result = daily("--capability", "contract-days", *request_args, exit_code=1)
+    assert result["status"] == "unsupported"
+    assert CAP in result["next_step"]
+    assert "rows" not in result
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"),
+    [("published_only", False), ("requires_expected_record", True)],
+)
+def test_daily_ineligible_installed_provider_is_not_queried(
+    daily, monkeypatch, tmp_path, attribute, value
+):
+    publish(tmp_path, "one", row(), row(NEXT))
+    monkeypatch.setattr(Published, attribute, value, raising=False)
+    assert "sample" not in daily("--list")["providers"]
+    result = daily("--cache-dir", str(tmp_path), *REQUEST, exit_code=1)
+    assert result["status"] == "unsupported"
+    assert "rows" not in result
 
 
 def test_lookup_and_repeat_on_another_contract(tmp_path, query):
@@ -193,3 +751,25 @@ def test_suffix_miss_recommends_emitted_symbol_before_republication(tmp_path, qu
     product_gap = query(NEXT)
     assert product_gap["coverage_level"] == "product"
     assert "EX.PRODUCT1" not in product_gap["next_step"]
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_daily_refuses_ambiguous_or_mismatched_entry_point(daily, plugin, monkeypatch, duplicate):
+    def installed(group):
+        entry = EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)
+        return [entry, entry] if duplicate else [entry]
+
+    if not duplicate:
+        monkeypatch.setattr(plugin, "Published", object)
+    monkeypatch.setattr("joseph_dal.daily._entry_points", installed)
+    result = daily(*REQUEST, exit_code=1)
+    assert result["status"] == "error"
+    assert "rows" not in result
+
+
+def test_daily_refuses_ambiguous_cache_on_preflight(daily, tmp_path):
+    publish(tmp_path, "one", row(), row(NEXT))
+    publish(tmp_path, "two", dict(row(), close=19))
+    result = daily("--preflight", "--cache-dir", str(tmp_path), *REQUEST, exit_code=1)
+    assert result["status"] == "conflict"
+    assert "rows" not in result
