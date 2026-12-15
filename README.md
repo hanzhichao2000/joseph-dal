@@ -133,6 +133,72 @@ call for two consumers, a warm read, window expansion and a late observation.
   weeks at acquisition time (UTC weeks start on Monday). Keep the manifest and cache files for exact offline
   replay with `dal.replay_local(manifest)`, including the current week.
 
+## Rank physical futures and build price windows
+
+Use the opt-in functions in `joseph_dal.ranked_futures` on verified local data.
+They do no I/O and leave existing Universe selectors unchanged.
+
+For each product and trading session, build a `MarketDay` with the following inputs.
+
+- Supply a complete, independently verified roster of `Contract(symbol, listed, expiry)`
+  with inclusive first and last trading dates. Do not infer the roster from returned quotes.
+- Supply one `ContractBar(symbol, day, open, high, low, close, volume, amount,
+  known_at, source_digest)` per listed symbol. Use the day's reported turnover in
+  consistent units for `amount`. Supply finite values, with nonnegative volume and amount.
+- Set the offset-aware `cutoff` on the session date. Use the latest availability
+  of the relevant fields for each bar and of the complete listing for `roster_known_at`.
+  Unknown, naive and post-cutoff availability disqualify the evidence. Equality is allowed.
+- Provide the verified lowercase SHA-256 content digests of the roster and bars.
+  The caller verifies revision contents, coverage, units and clocks before construction.
+  These functions check the supplied digest format and retain the source identities.
+
+Given a mapping of session dates to those snapshots for one product and an ordered
+slice of its verified trading calendar, request either rank independently.
+
+```python
+from joseph_dal.ranked_futures import continuous_window, rank_turnover
+
+first = rank_turnover(markets[sessions[-1]], rank=1)
+second = continuous_window(sessions, markets, rank=2, allow_expiry_overlap=True)
+print(first.symbol, first.rule, first.roster_digest)
+print(second.decisions[-1].symbol, second.values[-1], second.rolls)
+```
+
+Rank 2 is the second highest reported amount regardless of maturity. A tie affecting
+the requested rank, missing session, inconsistent listing or unusable quote raises a
+`RankedFuturesError` with `day`, `reason` and, when applicable, `symbol` and `field`.
+Supply all consecutive trading sessions without gaps. Each decision retains the
+physical bar, complete roster, candidate evidence and cutoff.
+
+To audit two rosters independently of price adjustment, pass the results of
+`rank_turnover` for consecutive sessions of one product to
+`validate_listings(previous, current)`. It returns `None` on success and raises
+`RankedFuturesError` if a live contract disappears, a previously listed contract
+is missing from the earlier roster, or listing dates conflict. The caller supplies
+calendar adjacency. This check uses no overlap quotes and does not establish
+whether the window can be adjusted.
+
+At a switch from A to B, multiply only earlier OHLC by the switch day's positive
+close ratio B/A. Volume and amount stay raw. If A already expired,
+`allow_expiry_overlap=True` permits the immediately preceding session only,
+with positive closes and traded volume for both contracts. The default rejects
+that link. Each roll records both bars, the switch and overlap dates, ratio and
+whether the expiry exception was used. Later sessions cannot change the window.
+
+For rank 2 only, `allow_expiry_overlap=True, allow_main_bridge=True` also permits a
+switch without any shared session when A expires on the preceding trading session
+p and B first lists on the switch day d. Both days must have the same first-ranked
+contract H. Require positive closes and traded volume for A(p), H(p), H(d) and
+B(d), each known by that day's cutoff. Multiply earlier OHLC by
+`(B(d) / H(d)) * (H(p) / A(p))` using closes. This assigns H's return to the gap,
+which can differ from the unobservable second-rank return. It changes no physical
+selections or activity. A missing live quote still raises an error.
+
+For this exception the roll has `main_bridge=True`, `expiry_overlap=False` and
+`overlap_day=None`. Its `old_bar`, `main_previous`, `main_current` and `new_bar`
+retain all four dates, quotes, availability times and source digests. The bridge
+is disabled by default. Direct overlaps retain their original calculation.
+
 ## Universe filter prototype
 
 The separate futures filter entry point must be explicitly activated. Its `expand` accepts actual
