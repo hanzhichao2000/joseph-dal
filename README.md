@@ -75,6 +75,35 @@ A nonzero exit with `gap` includes `missing_days` and `coverage_level`.
 For `conflict`, verify overlapping revisions and use a prepared cache with
 unambiguous data. Failures return no partial rows.
 
+## Share daily inputs from one local function
+
+Run [the offline sentiment example](examples/daily_inputs.py) with
+`python examples/daily_inputs.py`. It shows a missing cache, one authorized
+call for two consumers, a warm read, window expansion and a late observation.
+
+- Import `from joseph_dal import local` and register a trusted `fn(symbols, days)` with `feed = local(fn)`. Return
+  one mapping per available pair with `symbol`, `day`, JSON data fields and,
+  when known, an offset-aware `known_at`. Discovery never calls the function.
+  Unresolved field annotations stay unknown until rows arrive.
+- Declare each consumer's fields and symbols with `DailyInput`. Nest
+  `DailyWindow(price, 2)` inside a window of 20 for 20 daily returns.
+  Supply ordered trading sessions including warmup and explicit decision
+  cutoffs. For a changing universe pass dated constituent cells from the DAL
+  reader via `memberships`. Check `plan.issues` and replan after missing
+  snapshots arrive. An allocation rule with no data needs can declare `[]`.
+- Call `prepare_daily(plan, [feed])` offline. Only `allow_acquire=True`
+  authorizes filling missing keys. Inspect `report.entries` for gaps,
+  unknown times, late observations or missing fields. Use
+  `report.rows_for(consumer, day)` for a complete decision window.
+  Raw replay and Batch coverage alone do not check decision eligibility.
+- Registration is isolated by default. For reuse across sessions set both
+  `source` and `version`, pass result-affecting JSON arguments as `params`
+  and change the version when code or hidden inputs change. Keep credentials
+  outside arguments, rows and identifiers. Use distinct source/version pairs
+  for distinct feeds in a plan. Automatic reuse covers only dates already in closed
+  weeks at acquisition time (UTC weeks start on Monday). Keep the manifest and cache files for exact offline
+  replay with `dal.replay_local(manifest)`, including the current week.
+
 ## Universe filter prototype
 
 The separate futures filter entry point must be explicitly activated. Its `expand` accepts actual
