@@ -80,3 +80,8 @@ For a standard DAL export with a plan permitting retention, call
 `provider.configure_export(mapping, days, enable_persistent_cache=True)`, then pass the
 configured provider, a `Window`, and destination to DAL `publish_revision`. Without explicit
 configuration the export fails before any request or file write.
+
+For in-memory analysis, use `provider.daily(mapping, days, include_actions=True)`.
+Each row's `extra` includes the cash dividend per share (`dividend`) and the
+split multiplier (`split`). Missing or invalid action fields raise ValueError.
+Default reads, exports and persistent cache formats stay unchanged.

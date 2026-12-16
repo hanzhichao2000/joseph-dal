@@ -89,10 +89,17 @@ class TiingoProvider:
         self._export_config = (mapping, frozenset(days), interval)
 
     def daily(
-        self, mapping: InstrumentMapping, days: set[date], *, interval: float = 1.0
+        self,
+        mapping: InstrumentMapping,
+        days: set[date],
+        *,
+        interval: float = 1.0,
+        include_actions: bool = False,
     ) -> list[dict[str, object]]:
         """Fetch explicit trading dates into memory; caller must verify the mapping and dates."""
-        return self._daily(mapping, days, interval=interval, warn_no_cache=True)
+        return self._daily(
+            mapping, days, interval=interval, warn_no_cache=True, include_actions=include_actions
+        )
 
     def _daily(
         self,
@@ -101,6 +108,7 @@ class TiingoProvider:
         *,
         interval: float = 1.0,
         warn_no_cache: bool,
+        include_actions: bool = False,
     ) -> list[dict[str, object]]:
         if not isinstance(mapping, InstrumentMapping):
             raise TypeError("an explicit instrument mapping is required")
@@ -178,6 +186,19 @@ class TiingoProvider:
                 adj = math.nan
             elif type(adj) not in (int, float) or not math.isfinite(adj) or adj < 0:
                 raise ValueError("invalid Tiingo adjusted close")
+            extra = {}
+            if include_actions:
+                dividend, split = item.get("divCash"), item.get("splitFactor")
+                if (
+                    any(
+                        type(v) not in (int, float) or not math.isfinite(v)
+                        for v in (dividend, split)
+                    )
+                    or dividend < 0
+                    or split <= 0
+                ):
+                    raise ValueError("invalid Tiingo corporate actions")
+                extra = {"dividend": dividend, "split": split}
             result[day] = {
                 "symbol": mapping.symbol,
                 "date": day.isoformat(),
@@ -185,7 +206,7 @@ class TiingoProvider:
                 "price_basis": "unadjusted",
                 "adj_close": adj,
                 "open_interest": math.nan,
-                "extra": {},
+                "extra": extra,
                 **values,
             }
         if set(result) != days:

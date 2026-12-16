@@ -135,3 +135,21 @@ def test_http_error_has_no_secret_or_retry():
         TiingoProvider(credentials()).daily(mapping(), {date(2024, 1, 2)}, interval=0)
     assert calls == [1]
     assert str(error.value) == "Tiingo request failed with HTTP 429"
+
+
+def test_daily_actions_are_opt_in():
+    item = {"date": "2024-01-02", "open": 10, "high": 12, "low": 9, "close": 11, "volume": 100}
+    opener = SimpleNamespace(open=lambda *a, **kw: io.BytesIO(json.dumps([item]).encode()))
+    provider = TiingoProvider(credentials())
+    days = {date(2024, 1, 2)}
+    with patch("joseph_dal_tiingo.build_opener", return_value=opener):
+        for fields in ({}, {"divCash": -1, "splitFactor": 1}, {"divCash": 0, "splitFactor": 0}):
+            item.update(fields)
+            with pytest.warns(UserWarning), pytest.raises(ValueError, match="corporate actions"):
+                provider.daily(mapping(), days, interval=0, include_actions=True)
+        item.update(divCash=0.25, splitFactor=2)
+        with pytest.warns(UserWarning):
+            assert provider.daily(mapping(), days, interval=0)[0]["extra"] == {}
+        with pytest.warns(UserWarning):
+            row = provider.daily(mapping(), days, interval=0, include_actions=True)[0]
+        assert row["extra"] == {"dividend": 0.25, "split": 2}
