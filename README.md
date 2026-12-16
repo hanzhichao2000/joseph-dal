@@ -754,3 +754,25 @@ class FileProvider:
 
 Expose the class through the `joseph_dal.providers` entry-point group. The host constructs it
 without storage arguments; strict-local discovery also requires a trusted file-only registration.
+
+### Daily ETF research
+
+Both providers accept explicit trading dates, so the caller controls exchange
+holidays and the warm-up period. Supply verified instrument mappings for Tiingo
+and CNE symbols for the local lake.
+
+```python
+china = cne.daily(symbols=local_symbols, days=sessions, cache_dir=cache, excluded=known_gaps)
+usa = tiingo.daily(symbols=mappings, days=us_sessions, include_actions=True)
+```
+
+Each result contains symbol, ISO date, raw close and volume. Tiingo retains its
+single-mapping API and returns adjusted prices and optional actions in memory.
+CNE reads the current catalog via `cne storage inspect`, isolates cached exports
+by lake root, revision and source version, and uses DAL preflight to acquire
+missing session ranges via local export. Only verified rows count as coverage.
+Provide a dedicated private cache directory and only documented (symbol, date)
+exclusions such as pre-listing sessions and suspensions. Other gaps fail.
+The current week is refreshed. CNE returns the lake revision ID with each row.
+CNE exports can include other symbols in the same lake, so use an authorized
+dedicated lake. No remote backfill is triggered.

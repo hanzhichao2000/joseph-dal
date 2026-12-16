@@ -90,13 +90,32 @@ class TiingoProvider:
 
     def daily(
         self,
-        mapping: InstrumentMapping,
-        days: set[date],
+        mapping: InstrumentMapping | None = None,
+        days: set[date] | None = None,
         *,
+        symbols: list[InstrumentMapping] | None = None,
         interval: float = 1.0,
         include_actions: bool = False,
     ) -> list[dict[str, object]]:
         """Fetch explicit trading dates into memory; caller must verify the mapping and dates."""
+        if days is None:
+            raise ValueError("Explicit trading dates required")
+        if symbols is not None:
+            if (
+                mapping is not None
+                or not symbols
+                or len({m.symbol for m in symbols}) != len(symbols)
+            ):
+                raise ValueError("Expected distinct mappings or a single mapping")
+            return [
+                row
+                for m in symbols
+                for row in self._daily(
+                    m, days, interval=interval, warn_no_cache=True, include_actions=include_actions
+                )
+            ]
+        if mapping is None:
+            raise ValueError("Explicit instrument mapping required")
         return self._daily(
             mapping, days, interval=interval, warn_no_cache=True, include_actions=include_actions
         )
