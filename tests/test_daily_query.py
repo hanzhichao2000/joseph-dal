@@ -164,6 +164,8 @@ def test_daily_discovery_and_default_cache(daily, tmp_path):
     listing = daily("--list")
     assert listing["capability"] == CAP
     assert listing["installed_capabilities"] == {"sample": [CAP]}
+    assert listing["symbol_example"] == "X.A1"
+    assert listing["capability_details"]["sample"][CAP] == {"schema": "1", "query": "daily"}
     assert listing["providers"]["sample"]["schema"] == "1"
     assert listing["providers"]["sample"]["source"] == "example"
     assert isinstance(listing["fields"], list)
@@ -373,6 +375,16 @@ def test_preflight_isolates_provider_failure(daily, plugin, monkeypatch, tmp_pat
 @pytest.fixture
 def bars_query(plugin, monkeypatch, capsys, tmp_path):
     class Bars(Published):
+        @staticmethod
+        def iter_events(revision, capability):
+            for item in json.loads(revision.read_bytes("data")):
+                product = item.get("product", item.get("subject"))
+                yield (
+                    CoverageCell(capability, date.fromisoformat(item["day"]), product),
+                    datetime.fromisoformat(item["known_at"]),
+                    item,
+                )
+
         capabilities = (
             CapabilityDeclaration(
                 capability_id="contract-bars-5m",
@@ -477,6 +489,19 @@ def test_bars_rejects_mixed_offsets_before_cache_access(bars_query, monkeypatch)
     assert result["status"] == "error"
     assert result["rows_verification"] == "unknown"
     assert "rows" not in result
+
+
+@pytest.mark.parametrize("conflicting", [True, False])
+def test_bars_accept_subject_only_and_reject_ambiguous_product(bars_query, conflicting):
+    stamp = DAY + "T09:35:00+08:00"
+    item = dict(row(), timestamp=stamp, subject="B" if conflicting else "A")
+    if not conflicting:
+        del item["product"]
+    code, result = bars_query([item], stamp, stamp)
+    if conflicting:
+        assert code == 1 and "rows" not in result
+    else:
+        assert code == 0 and result["rows"] == [item]
 
 
 def test_bars_sort_and_repeated_required_fields(bars_query):
@@ -677,7 +702,9 @@ def test_daily_ineligible_installed_provider_is_not_queried(
 ):
     publish(tmp_path, "one", row(), row(NEXT))
     monkeypatch.setattr(Published, attribute, value, raising=False)
-    assert "sample" not in daily("--list")["providers"]
+    listing = daily("--list")
+    assert "sample" not in listing["providers"]
+    assert listing["capability_details"]["sample"][CAP]["query"] is None
     result = daily("--cache-dir", str(tmp_path), *REQUEST, exit_code=1)
     assert result["status"] == "unsupported"
     assert "rows" not in result
@@ -719,6 +746,8 @@ def test_conflicts_fail_closed(tmp_path, query, in_one_revision):
         publish(tmp_path, "two", other)
     result = query(DAY)
     assert result["status"] == "conflict"
+    if in_one_revision:
+        assert "multiple rows" in result["next_step"]
     assert "rows" not in result
 
 
@@ -773,3 +802,59 @@ def test_daily_refuses_ambiguous_cache_on_preflight(daily, tmp_path):
     result = daily("--preflight", "--cache-dir", str(tmp_path), *REQUEST, exit_code=1)
     assert result["status"] == "conflict"
     assert "rows" not in result
+
+
+def test_bars_missing_days_keep_local_coverage_not_utc_instants(bars_query):
+    rows = [dict(row(), timestamp=f"{DAY}T06:{minute}:00+08:00") for minute in (35, 40)]
+    code, result = bars_query(
+        rows, f"{DAY}T06:30:00+08:00", f"{DAY}T07:30:00+08:00", "--require-field", "open_interest"
+    )
+    assert code == 1
+    assert result["field_gaps"] == {
+        "2024-01-01T22:35:00+00:00": ["open_interest"],
+        "2024-01-01T22:40:00+00:00": ["open_interest"],
+    }
+    assert result["missing_days"] == [DAY]
+    assert "rows" not in result
+
+
+@pytest.mark.parametrize("extra", [("--provider", "unknown"), ("--capability", "contract-bar-5m")])
+def test_bars_unsupported_guides_to_discovery(bars_query, extra):
+    code, result = bars_query([row()], f"{DAY}T09:00:00Z", f"{DAY}T10:00:00Z", *extra)
+    assert code == 1
+    assert result["status"] == "unsupported"
+    assert "joseph-dal daily --list" in result["next_step"]
+    assert "installed_capabilities" in result["next_step"]
+    assert "contract-bars-5m" in result["next_step"]
+
+
+def test_capability_suggestions_use_installed_declarations_without_cache(daily, monkeypatch):
+    name = "other-series"
+    declaration = CapabilityDeclaration(
+        capability_id=name, schema_version="1", source="example", history_mode="by_date"
+    )
+    monkeypatch.setattr(Published, "capabilities", (*Published.capabilities, declaration))
+    monkeypatch.setattr("joseph_dal.daily.select_preflight", lambda *a, **kw: pytest.fail("cache"))
+    unknown = daily("--capability", "other-serie", *REQUEST, exit_code=1)
+    assert unknown["status"] == "unsupported"
+    assert unknown["reason"] == "unregistered_capability"
+    assert unknown["suggestions"] == [name]
+    registered = daily("--capability", name, *REQUEST, exit_code=1)
+    assert registered["status"] == "unsupported"
+    assert registered["reason"] == "unsupported_capability"
+    assert "suggestions" not in registered
+
+
+def test_example_capability_hint_uses_explicit_module(plugin, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points", lambda group: pytest.fail("unrelated discovery")
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(SCRIPT), "--module", plugin.__name__, "--list", "--capability", "contract-da"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    assert exc.value.code == 1
+    assert json.loads(capsys.readouterr().out)["suggestions"] == [CAP]
