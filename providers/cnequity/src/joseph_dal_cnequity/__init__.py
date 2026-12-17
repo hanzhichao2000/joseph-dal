@@ -114,6 +114,45 @@ class CnequityProvider:
         self._source_version = source_version
         self._etf_bundle = etf_bundle
 
+    def daily(
+        self,
+        *,
+        symbols: list[str],
+        days: set[date],
+        cache_dir: Path,
+        excluded: set[tuple[str, date]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read exact sessions. Exclude only caller-verified listing gaps and halts."""
+        from joseph_dal.coverage import CoverageCell
+        from joseph_dal.preflight_cache import cached_preflight
+
+        from .daily import DailySource
+
+        if (
+            not symbols
+            or len(set(symbols)) != len(symbols)
+            or not days
+            or any(type(d) is not date for d in days)
+        ):
+            raise ValueError("Expected distinct symbols and explicit trading dates")
+        demand = {
+            CoverageCell("daily_bars", day, symbol)
+            for symbol in symbols
+            for day in days
+            if not excluded or (symbol, day) not in excluded
+        }
+        if not demand:
+            raise ValueError("Empty daily demand")
+        reader = DailySource(self, Path(cache_dir), self._cne_bin, days)
+        result = cached_preflight(demand, reader, reader.revisions)
+        rows = [
+            row
+            for part in result.revisions
+            for cell, row in reader.rows(part.revision)
+            if cell in part.scope
+        ]
+        return sorted(rows, key=lambda row: (row["symbol"], row["date"]))
+
     def _version(self) -> str:
         if self._source_version is None:
             out = subprocess.run(

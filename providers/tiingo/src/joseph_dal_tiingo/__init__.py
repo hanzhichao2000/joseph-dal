@@ -47,6 +47,15 @@ class InstrumentMapping:
             raise ValueError("invalid mapping interval")
 
 
+def _check_days(mapping: InstrumentMapping, days: set[date]) -> None:
+    if not isinstance(mapping, InstrumentMapping):
+        raise TypeError("an explicit instrument mapping is required")
+    if not days or any(
+        type(day) is not date or not mapping.start <= day <= mapping.end for day in days
+    ):
+        raise ValueError("requested dates must be within the mapping interval")
+
+
 class TiingoProvider:
     provider_id = "tiingo"
     auth = AuthDeclaration(provider="tiingo", fields=("token",), allow_environment=True)
@@ -89,10 +98,42 @@ class TiingoProvider:
         self._export_config = (mapping, frozenset(days), interval)
 
     def daily(
-        self, mapping: InstrumentMapping, days: set[date], *, interval: float = 1.0
+        self,
+        mapping: InstrumentMapping | None = None,
+        days: set[date] | None = None,
+        *,
+        symbols: list[InstrumentMapping] | None = None,
+        interval: float = 1.0,
+        include_actions: bool = False,
     ) -> list[dict[str, object]]:
         """Fetch explicit trading dates into memory; caller must verify the mapping and dates."""
-        return self._daily(mapping, days, interval=interval, warn_no_cache=True)
+        if days is None:
+            raise ValueError("Explicit trading dates required")
+        if symbols is not None:
+            if mapping is not None or not symbols:
+                raise ValueError("Expected distinct mappings or a single mapping")
+            # Validate the entire batch before the first quota-consuming request.
+            seen_symbols: set[str] = set()
+            seen_tickers: set[str] = set()
+            for m in symbols:
+                _check_days(m, days)
+                ticker = m.ticker.upper()
+                if m.symbol in seen_symbols or ticker in seen_tickers:
+                    raise ValueError("Expected distinct mappings or a single mapping")
+                seen_symbols.add(m.symbol)
+                seen_tickers.add(ticker)
+            return [
+                row
+                for m in symbols
+                for row in self._daily(
+                    m, days, interval=interval, warn_no_cache=True, include_actions=include_actions
+                )
+            ]
+        if mapping is None:
+            raise ValueError("Explicit instrument mapping required")
+        return self._daily(
+            mapping, days, interval=interval, warn_no_cache=True, include_actions=include_actions
+        )
 
     def _daily(
         self,
@@ -101,13 +142,9 @@ class TiingoProvider:
         *,
         interval: float = 1.0,
         warn_no_cache: bool,
+        include_actions: bool = False,
     ) -> list[dict[str, object]]:
-        if not isinstance(mapping, InstrumentMapping):
-            raise TypeError("an explicit instrument mapping is required")
-        if not days or any(
-            type(day) is not date or not mapping.start <= day <= mapping.end for day in days
-        ):
-            raise ValueError("requested dates must be within the mapping interval")
+        _check_days(mapping, days)
         if type(interval) not in (int, float) or not math.isfinite(interval) or interval < 0:
             raise ValueError("interval must be finite and nonnegative")
         token = self._credentials.field("token")
@@ -170,7 +207,7 @@ class TiingoProvider:
                 <= min(values["open"], values["close"])
                 <= max(values["open"], values["close"])
                 <= values["high"]
-                or values["high"] == 0
+                or values["low"] == 0
             ):
                 raise ValueError("invalid Tiingo price range")
             adj = item.get("adjClose")
@@ -178,6 +215,19 @@ class TiingoProvider:
                 adj = math.nan
             elif type(adj) not in (int, float) or not math.isfinite(adj) or adj < 0:
                 raise ValueError("invalid Tiingo adjusted close")
+            extra = {}
+            if include_actions:
+                dividend, split = item.get("divCash"), item.get("splitFactor")
+                if (
+                    any(
+                        type(v) not in (int, float) or not math.isfinite(v)
+                        for v in (dividend, split)
+                    )
+                    or dividend < 0
+                    or split <= 0
+                ):
+                    raise ValueError("invalid Tiingo corporate actions")
+                extra = {"dividend": dividend, "split": split}
             result[day] = {
                 "symbol": mapping.symbol,
                 "date": day.isoformat(),
@@ -185,7 +235,7 @@ class TiingoProvider:
                 "price_basis": "unadjusted",
                 "adj_close": adj,
                 "open_interest": math.nan,
-                "extra": {},
+                "extra": extra,
                 **values,
             }
         if set(result) != days:
