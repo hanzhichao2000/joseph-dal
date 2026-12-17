@@ -85,3 +85,9 @@ For in-memory analysis, use `provider.daily(mapping, days, include_actions=True)
 Each row's `extra` includes the cash dividend per share (`dividend`) and the
 split multiplier (`split`). Missing or invalid action fields raise ValueError.
 Default reads, exports and persistent cache formats stay unchanged.
+
+For multiple instruments use `provider.daily(symbols=mappings, days=days)`.
+Every mapping must cover all requested sessions. The provider checks the
+entire batch, including symbol and case-insensitive ticker uniqueness, before
+the first request. A date on a price or distribution is not evidence of its
+historical publication time.

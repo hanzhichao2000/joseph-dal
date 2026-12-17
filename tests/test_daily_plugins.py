@@ -86,3 +86,34 @@ def test_daily_mappings(monkeypatch):
         rows = provider.daily(symbols=symbols, days={DAYS[0]}, include_actions=True, interval=0)
     assert [row["symbol"] for row in rows] == ["NYSE.A", "NYSE.B"]
     assert rows[0]["extra"] == {"dividend": 0, "split": 1}
+
+
+@pytest.mark.parametrize(
+    "close,volume",
+    [(None, 1), (float("nan"), 1), (0, 1), (-1, 1), (1, None), (1, float("inf")), (1, -1)],
+)
+def test_bad_daily_values_never_cover_demand(tmp_path, monkeypatch, close, volume):
+    provider = CnequityProvider(source_version="0.25.0")
+    current = {"dataset": "daily_bars", "current": True, "revision_id": "one"}
+    catalog = json.dumps({"meta_root": "local", "objects": [current]})
+    monkeypatch.setattr(
+        "joseph_dal_cnequity.daily.subprocess.run", lambda *a, **kw: SimpleNamespace(stdout=catalog)
+    )
+
+    def export(root, window, datasets):
+        folder = root / "daily_bars"
+        folder.mkdir()
+        rows = [
+            {"symbol": "A", "trade_date": DAYS[0], "close": 10.0, "volume": 1.0},
+            {"symbol": "B", "trade_date": DAYS[0], "close": close, "volume": volume},
+        ]
+        pq.write_table(pa.Table.from_pylist(rows), folder / "bars.parquet")
+        return {"exported": [current]}
+
+    monkeypatch.setattr(provider, "_export_raw", export)
+    request = {"days": {DAYS[0]}, "cache_dir": tmp_path}
+    assert len(provider.daily(symbols=["A"], **request)) == 1
+    excluded = {("B", DAYS[0])}
+    assert len(provider.daily(symbols=["A", "B"], excluded=excluded, **request)) == 1
+    with pytest.raises(GapError):
+        provider.daily(symbols=["A", "B"], **request)

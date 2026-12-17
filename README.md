@@ -771,8 +771,16 @@ single-mapping API and returns adjusted prices and optional actions in memory.
 CNE reads the current catalog via `cne storage inspect`, isolates cached exports
 by lake root, revision and source version, and uses DAL preflight to acquire
 missing session ranges via local export. Only verified rows count as coverage.
+For CNE a close must be finite and positive, and volume finite and nonnegative.
+Invalid values leave a gap for that requested cell, including on a warm read.
+Unrequested and explicitly excluded cells do not need valid prices or volumes.
 Provide a dedicated private cache directory and only documented (symbol, date)
 exclusions such as pre-listing sessions and suspensions. Other gaps fail.
 The current week is refreshed. CNE returns the lake revision ID with each row.
 CNE exports can include other symbols in the same lake, so use an authorized
 dedicated lake. No remote backfill is triggered.
+
+Tiingo checks all mappings and requested dates before sending the first request.
+Use distinct symbols and distinct provider tickers in a batch. Both providers
+return retrospective data. A session date, including the CNE cache comparison
+key at midnight UTC, does not establish when the close or an action was known.

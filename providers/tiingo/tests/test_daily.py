@@ -153,3 +153,21 @@ def test_daily_actions_are_opt_in():
         with pytest.warns(UserWarning):
             row = provider.daily(mapping(), days, interval=0, include_actions=True)[0]
         assert row["extra"] == {"dividend": 0.25, "split": 2}
+
+
+@pytest.mark.parametrize(
+    "second,error",
+    [
+        (object(), TypeError),
+        (mapping(), ValueError),
+        (InstrumentMapping("NYSE.OTHER", "OTHER", date(2024, 1, 3), date(2024, 1, 5)), ValueError),
+        (InstrumentMapping("NYSE.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 5)), ValueError),
+    ],
+)
+def test_batch_rejects_invalid_later_mapping_before_any_request(second, error):
+    provider = TiingoProvider(credentials())
+    with patch("joseph_dal_tiingo.build_opener") as opener:
+        opener.side_effect = AssertionError("unexpected request before validation")
+        with pytest.raises(error):
+            provider.daily(symbols=[mapping(), second], days={date(2024, 1, 2)}, interval=0)
+        opener.assert_not_called()

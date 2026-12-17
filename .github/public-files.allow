@@ -24,6 +24,7 @@ providers/cnequity/pyproject.toml
 providers/cnequity/src/joseph_dal_cnequity/__init__.py
 providers/cnequity/src/joseph_dal_cnequity/acquisition.py
 providers/cnequity/src/joseph_dal_cnequity/coverage.py
+providers/cnequity/src/joseph_dal_cnequity/daily.py
 providers/cnequity/src/joseph_dal_cnequity/etf.py
 providers/cnequity/src/joseph_dal_cnequity/etf_inventory.py
 providers/cnequity/src/joseph_dal_cnequity/etf_replay.py
@@ -105,6 +106,7 @@ tests/test_cnequity_publish.py
 tests/test_configured_offline_session.py
 tests/test_consumer_smoke.py
 tests/test_daily_inputs.py
+tests/test_daily_plugins.py
 tests/test_daily_query.py
 tests/test_demand.py
 tests/test_exact_coverage.py

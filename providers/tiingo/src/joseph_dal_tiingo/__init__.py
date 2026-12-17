@@ -47,6 +47,15 @@ class InstrumentMapping:
             raise ValueError("invalid mapping interval")
 
 
+def _check_days(mapping: InstrumentMapping, days: set[date]) -> None:
+    if not isinstance(mapping, InstrumentMapping):
+        raise TypeError("an explicit instrument mapping is required")
+    if not days or any(
+        type(day) is not date or not mapping.start <= day <= mapping.end for day in days
+    ):
+        raise ValueError("requested dates must be within the mapping interval")
+
+
 class TiingoProvider:
     provider_id = "tiingo"
     auth = AuthDeclaration(provider="tiingo", fields=("token",), allow_environment=True)
@@ -101,12 +110,18 @@ class TiingoProvider:
         if days is None:
             raise ValueError("Explicit trading dates required")
         if symbols is not None:
-            if (
-                mapping is not None
-                or not symbols
-                or len({m.symbol for m in symbols}) != len(symbols)
-            ):
+            if mapping is not None or not symbols:
                 raise ValueError("Expected distinct mappings or a single mapping")
+            # Validate the entire batch before the first quota-consuming request.
+            seen_symbols: set[str] = set()
+            seen_tickers: set[str] = set()
+            for m in symbols:
+                _check_days(m, days)
+                ticker = m.ticker.upper()
+                if m.symbol in seen_symbols or ticker in seen_tickers:
+                    raise ValueError("Expected distinct mappings or a single mapping")
+                seen_symbols.add(m.symbol)
+                seen_tickers.add(ticker)
             return [
                 row
                 for m in symbols
@@ -129,12 +144,7 @@ class TiingoProvider:
         warn_no_cache: bool,
         include_actions: bool = False,
     ) -> list[dict[str, object]]:
-        if not isinstance(mapping, InstrumentMapping):
-            raise TypeError("an explicit instrument mapping is required")
-        if not days or any(
-            type(day) is not date or not mapping.start <= day <= mapping.end for day in days
-        ):
-            raise ValueError("requested dates must be within the mapping interval")
+        _check_days(mapping, days)
         if type(interval) not in (int, float) or not math.isfinite(interval) or interval < 0:
             raise ValueError("interval must be finite and nonnegative")
         token = self._credentials.field("token")

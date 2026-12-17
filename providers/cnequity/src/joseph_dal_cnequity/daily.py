@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import subprocess
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
@@ -68,6 +69,18 @@ class DailySource:
                         if type(day) is not date or cell in seen:
                             raise ValueError("Invalid or duplicate CNE daily row")
                         seen.add(cell)
+                        close, volume = row["close"], row["volume"]
+                        if (
+                            type(close) not in (int, float)
+                            or not math.isfinite(close)
+                            or close <= 0
+                            or type(volume) not in (int, float)
+                            or not math.isfinite(volume)
+                            or volume < 0
+                        ):
+                            # A lake export may also contain unrelated or excluded cells.
+                            # Only a requested cell missing from coverage creates a gap.
+                            continue
                         row["date"] = day.isoformat()
                         row["revision_id"] = self.revision_id
                         yield cell, row
@@ -75,6 +88,7 @@ class DailySource:
     def iter_events(
         self, revision: AdmittedRevision, capability: str
     ) -> Iterator[tuple[CoverageCell, datetime, dict[str, Any]]]:
+        """Use a date key for cache overlap comparisons, never a publication timestamp."""
         for cell, row in self.rows(revision):
             if cell.day is not None:
                 yield cell, datetime.combine(cell.day, datetime.min.time(), UTC), row
