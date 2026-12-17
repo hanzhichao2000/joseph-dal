@@ -102,6 +102,8 @@ def test_discovery_and_missing_credentials(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "rows",
     [
+        [{"date": "2024-01-02", "open": 1, "high": 1, "low": 0, "close": 0, "volume": 1}],
+        [{"date": "2024-01-02", "open": 1, "high": 1, "low": 0, "close": 1, "volume": 1}],
         [{"date": "2024-01-02", "open": 2, "high": 1, "low": 1, "close": 2, "volume": 1}],
         [
             {"date": "2024-01-02", "open": 1, "high": 2, "low": 1, "close": 2, "volume": 1},

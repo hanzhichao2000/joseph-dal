@@ -207,7 +207,7 @@ class TiingoProvider:
                 <= min(values["open"], values["close"])
                 <= max(values["open"], values["close"])
                 <= values["high"]
-                or values["high"] == 0
+                or values["low"] == 0
             ):
                 raise ValueError("invalid Tiingo price range")
             adj = item.get("adjClose")
