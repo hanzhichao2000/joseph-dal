@@ -625,6 +625,17 @@ def _preflight(
                     eligible = frozenset(
                         c for c in cells & requested if c.day is not None and c.day < boundary
                     )
+                    # A single revision cannot be assembled from a retained
+                    # fragment and a second acquisition. For a full request,
+                    # reacquire it as a unit if only some dates are closed.
+                    if (
+                        getattr(provider, "single_revision", False) is True
+                        and spec.on_gap == "dispatch"
+                        and not allow_partial
+                        and requested <= cells
+                        and eligible != requested
+                    ):
+                        continue
                     if eligible:
                         if not retain_cache_overlaps:
                             for _, previous, previous_cells in candidates:

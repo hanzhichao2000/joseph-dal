@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 from joseph_api import Bar
 from joseph_dal_cnequity import CnequityProvider
-from joseph_dal_cnequity.futures import CnequityFuturesReader
+from joseph_dal_cnequity.futures import CnequityFuturesReader, futures_module
 
 from joseph_dal.batch import discover_batch_providers, select_preflight
 from joseph_dal.coverage import CoverageCell
@@ -17,6 +17,7 @@ from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.preflight import SourceSpec, preflight
 from joseph_dal.protocols import Window
 from joseph_dal.streaming import open_stream
+from joseph_dal.verify import admit_receipt_file
 
 
 def _label(day: date) -> tuple[datetime, datetime]:
@@ -69,14 +70,55 @@ def _revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, days=(2, 3)) -> P
     return root
 
 
-def test_futures_batch_cold_and_warm_cache(tmp_path, monkeypatch):
+def _module(root: Path):
+    return futures_module(admit_receipt_file(root, CnequityFuturesReader.receipt_name))
+
+
+def test_futures_requires_admission_and_freezes_times(tmp_path, monkeypatch):
     import joseph_dal_cnequity as plugin
 
+    from joseph_dal.exceptions import DalHostError
+
+    root = _revision(tmp_path, monkeypatch)
+    config = {
+        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+        "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+    }
+    name = "cnequity_futures"
+    unbound = discover_batch_providers([plugin], offline_config=config)
+    assert {field.name for field in unbound[name].provider.offline_declarations} == set(config)
+    with pytest.raises(TypeError, match="admitted revision"):
+        futures_module(root)
+    with pytest.raises(DalHostError, match="failed offline configuration"):
+        select_preflight(
+            [CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")],
+            [name],
+            unbound,
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+        )
+    bound = discover_batch_providers([_module(root)], offline_config=config)
+    session = bound[name].provider.offline_session(config)
+    day = date(2024, 1, 2)
+    with pytest.raises(TypeError):
+        session.times[day] = _label(day)
+    assert session.times[day][1] == datetime(2024, 1, 2, 7, tzinfo=UTC)
+    (root / "futures_bars" / "data.parquet").write_bytes(b"changed")
+    with pytest.raises(DalHostError, match=r"failed acquisition \(RevisionVerificationError\)"):
+        select_preflight(
+            [CoverageCell("futures_bars", day, "CFFEX.IC2401")],
+            [name],
+            bound,
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+        )
+
+
+def test_futures_batch_cold_and_warm_cache(tmp_path, monkeypatch):
     root = _revision(tmp_path, monkeypatch)
     providers = discover_batch_providers(
-        [plugin],
+        [_module(root)],
         offline_config={
-            "CNEQUITY_FUTURES_ROOT": str(root),
             "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
             "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
         },
@@ -163,40 +205,47 @@ def test_stream_rejects_changed_revision(tmp_path, monkeypatch):
 
 
 def test_futures_batch_rejects_wrong_identity(tmp_path, monkeypatch):
-    import joseph_dal_cnequity as plugin
-
-    from joseph_dal.exceptions import DalHostError
-
     root = _revision(tmp_path, monkeypatch)
     receipt = root / "futures_bars.revision.json"
     receipt.write_text(receipt.read_text().replace("cnequity@0.25.0", "cnequity@0.24.0"))
+    with pytest.raises(RevisionVerificationError):
+        _module(root)
+
+
+def test_futures_batch_does_not_mix_closed_and_open_days(tmp_path, monkeypatch):
+    import json
+
+    root = _revision(tmp_path, monkeypatch)
+    times = {
+        f"2024-01-0{day}": [f"2024-01-0{day}T01:00:00+00:00", f"2024-01-0{day}T07:00:00+00:00"]
+        for day in (2, 3)
+    }
     providers = discover_batch_providers(
-        [plugin],
+        [_module(root)],
         offline_config={
-            "CNEQUITY_FUTURES_ROOT": str(root),
-            "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-            "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+            "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-03",
+            "CNEQUITY_FUTURES_BAR_TIMES": json.dumps(times),
         },
     )
-    cell = CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")
-    with pytest.raises(DalHostError):
-        select_preflight(
-            [cell],
+    cells = [CoverageCell("futures_bars", date(2024, 1, day), "CFFEX.IC2401") for day in (2, 3)]
+    for demand, dispatches in ((cells, 1), (cells, 1), (cells[:1], 0)):
+        _, result = select_preflight(
+            demand,
             ["cnequity_futures"],
             providers,
             work_dir=tmp_path / "work",
             cache_dir=tmp_path / "cache",
         )
+        assert result.manifest["host_counters"]["dispatch_attempts"] == dispatches
+        assert len(result.revisions) == 1
+        assert result.revisions[0].scope == frozenset(demand)
 
 
 def test_futures_batch_closed_week_boundary(tmp_path, monkeypatch):
-    import joseph_dal_cnequity as plugin
-
     root = _revision(tmp_path, monkeypatch)
     providers = discover_batch_providers(
-        [plugin],
+        [_module(root)],
         offline_config={
-            "CNEQUITY_FUTURES_ROOT": str(root),
             "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-03",
             "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-03":["2024-01-03T01:00:00+00:00","2024-01-03T07:00:00+00:00"]}',
         },
@@ -218,14 +267,11 @@ def test_futures_batch_closed_week_boundary(tmp_path, monkeypatch):
 def test_futures_batch_uses_caller_times_for_bar_and_peek(tmp_path, monkeypatch):
     import json
 
-    import joseph_dal_cnequity as plugin
-
     root = _revision(tmp_path, monkeypatch)
     times = {"2024-01-02": ["2024-01-02T01:00:00+00:00", "2024-01-02T07:00:00+00:00"]}
     providers = discover_batch_providers(
-        [plugin],
+        [_module(root)],
         offline_config={
-            "CNEQUITY_FUTURES_ROOT": str(root),
             "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
             "CNEQUITY_FUTURES_BAR_TIMES": json.dumps(times),
         },
@@ -249,8 +295,6 @@ def test_futures_batch_uses_caller_times_for_bar_and_peek(tmp_path, monkeypatch)
 def test_futures_batch_partial_cache_overlap(tmp_path, monkeypatch):
     import json
 
-    import joseph_dal_cnequity as plugin
-
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()
@@ -266,9 +310,8 @@ def test_futures_batch_partial_cache_overlap(tmp_path, monkeypatch):
 
     def providers(root):
         return discover_batch_providers(
-            [plugin],
+            [_module(root)],
             offline_config={
-                "CNEQUITY_FUTURES_ROOT": str(root),
                 "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
                 "CNEQUITY_FUTURES_BAR_TIMES": times,
             },
@@ -290,7 +333,6 @@ def test_futures_batch_partial_cache_overlap(tmp_path, monkeypatch):
     )
     assert result.manifest["host_counters"]["dispatch_attempts"] == 1
     assert len(result.revisions) == 1
-    from joseph_dal.verify import admit_receipt_file
 
     assert (
         result.revisions[0].revision.record
@@ -307,10 +349,6 @@ def test_futures_batch_partial_cache_overlap(tmp_path, monkeypatch):
 def test_futures_cache_distinguishes_records_with_same_content(tmp_path, monkeypatch):
     import shutil
 
-    import joseph_dal_cnequity as plugin
-
-    from joseph_dal.verify import admit_receipt_file
-
     root_a = _revision(tmp_path, monkeypatch)
     root_b = tmp_path / "revision-b"
     shutil.copytree(root_a, root_b)
@@ -323,9 +361,8 @@ def test_futures_cache_distinguishes_records_with_same_content(tmp_path, monkeyp
 
     def run(root):
         providers = discover_batch_providers(
-            [plugin],
+            [_module(root)],
             offline_config={
-                "CNEQUITY_FUTURES_ROOT": str(root),
                 "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
                 "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
             },
@@ -352,10 +389,6 @@ def test_futures_cache_distinguishes_records_with_same_content(tmp_path, monkeyp
 def test_futures_expected_record_selects_original_root(tmp_path, monkeypatch):
     import json
 
-    import joseph_dal_cnequity as plugin
-
-    from joseph_dal.verify import admit_receipt_file
-
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()
@@ -372,9 +405,8 @@ def test_futures_expected_record_selects_original_root(tmp_path, monkeypatch):
 
     def providers(root):
         return discover_batch_providers(
-            [plugin],
+            [_module(root)],
             offline_config={
-                "CNEQUITY_FUTURES_ROOT": str(root),
                 "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
                 "CNEQUITY_FUTURES_BAR_TIMES": times,
             },
@@ -410,21 +442,16 @@ def test_futures_expected_record_selects_original_root(tmp_path, monkeypatch):
     [("source", "cnequity@0.24.0"), ("schema_version", "wrong"), ("capability_id", "other")],
 )
 def test_futures_rejects_each_record_identity(tmp_path, monkeypatch, field, value):
-    import joseph_dal_cnequity as plugin
     from joseph_api import RevisionRecord
 
     from joseph_dal.exceptions import DalHostError
-    from joseph_dal.verify import admit_receipt_file
 
     root = _revision(tmp_path, monkeypatch)
-    providers = discover_batch_providers(
-        [plugin],
-        offline_config={
-            "CNEQUITY_FUTURES_ROOT": str(root),
-            "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-            "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
-        },
-    )
+    config = {
+        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+        "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+    }
+    providers = discover_batch_providers([_module(root)], offline_config=config)
     cell = CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")
     select_preflight(
         [cell],
@@ -442,6 +469,7 @@ def test_futures_rejects_each_record_identity(tmp_path, monkeypatch, field, valu
     changed = RevisionRecord.model_validate(fields)
     (root / "futures_bars.revision.json").write_text(changed.to_json())
     assert admit_receipt_file(root, "futures_bars.revision.json").record == changed
+    providers = discover_batch_providers([_module(root)], offline_config=config)
     with pytest.raises(DalHostError, match=r"failed acquisition \(ValueError\)"):
         select_preflight(
             [cell],
@@ -462,18 +490,15 @@ def test_futures_rejects_each_record_identity(tmp_path, monkeypatch, field, valu
     ],
 )
 def test_futures_requires_valid_caller_times(tmp_path, monkeypatch, times):
-    import joseph_dal_cnequity as plugin
-
     from joseph_dal.exceptions import DalHostError
 
     root = _revision(tmp_path, monkeypatch)
     config = {
-        "CNEQUITY_FUTURES_ROOT": str(root),
         "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
     }
     if times is not None:
         config["CNEQUITY_FUTURES_BAR_TIMES"] = times
-    providers = discover_batch_providers([plugin], offline_config=config)
+    providers = discover_batch_providers([_module(root)], offline_config=config)
     cell = CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")
     with pytest.raises(DalHostError):
         _, result = select_preflight(

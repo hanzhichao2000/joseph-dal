@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType, ModuleType
 from typing import Any
 
 import pyarrow.parquet as pq
-from joseph_api import Bar
+from joseph_api import Bar, RevisionRecord
 from joseph_api.env import Declaration
 from joseph_api.symbol_utils import exchange_from_code, format_internal_symbol
 
@@ -20,7 +21,7 @@ from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.preflight import GapError
 from joseph_dal.protocols import CapabilityDeclaration, Window
 from joseph_dal.publish import publish_revision
-from joseph_dal.verify import AdmittedRevision, admit_receipt_file
+from joseph_dal.verify import AdmittedRevision
 
 _CAPABILITY = "futures_bars"
 _SCHEMA = "cne-contract-0.25.0"
@@ -133,7 +134,8 @@ def _day_key(day: date) -> tuple[datetime, datetime]:
 
 @dataclass(frozen=True)
 class _FuturesSession:
-    root: Path
+    record: RevisionRecord
+    _source: Callable[[], AdmittedRevision]
     boundary: date
     times: Mapping[date, tuple[datetime, datetime]]
 
@@ -145,7 +147,7 @@ class _FuturesSession:
             _SCHEMA,
         ):
             return False
-        return r == admit_receipt_file(self.root, CnequityFuturesReader.receipt_name).record
+        return r == self.record
 
     def closed_week_before(self) -> date:
         return self.boundary
@@ -170,7 +172,7 @@ class _FuturesSession:
         )
 
     def acquire(self, demand: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
-        revision = admit_receipt_file(self.root, CnequityFuturesReader.receipt_name)
+        revision = self._source()
         if not self.compatible(revision):
             raise ValueError("incompatible futures revision")
         missing = demand - self.coverage(revision).cells
@@ -204,24 +206,26 @@ class _FuturesSession:
 
 
 class CnequityFuturesBatchProvider:
-    """Bind the offline session to the complete identity of its configured root.
+    """Use futures_module(revision) to bind an admitted source before discovery.
 
-    A shared cache may contain many revisions, but only the configured root's exact
+    A shared cache may contain many revisions, but only the admitted source's exact
     record is eligible. Supply UTC bar boundaries per requested date using the
     required JSON mapping CNEQUITY_FUTURES_BAR_TIMES; no market clock is inferred.
     Use select_preflight(expected_record=...) to additionally pin that record.
 
-    Configure all three offline values: CNEQUITY_FUTURES_ROOT points to the
-    revision directory, CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE is an ISO date,
+    CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE is an ISO date,
     and CNEQUITY_FUTURES_BAR_TIMES maps each requested ISO date to its UTC
     start and end, for example::
 
         {"2024-01-02": ["2024-01-02T01:00:00+00:00", "2024-01-02T07:00:00+00:00"]}
 
     These timestamps are supplied by the caller, not inferred market hours;
-    stream peek returns the supplied end boundary.
+    stream peek returns the supplied end boundary. A request spanning the
+    closed-week boundary reacquires the entire local revision. Requests
+    confined to closed days can reuse the cache.
     """
 
+    single_revision = True
     provider_id = "cnequity_futures"
     transports = ("file",)
     receipt_name = CnequityFuturesReader.receipt_name
@@ -234,21 +238,38 @@ class CnequityFuturesBatchProvider:
         ),
     )
     offline_declarations = (
-        Declaration(owner=provider_id, name="CNEQUITY_FUTURES_ROOT", required=True),
         Declaration(owner=provider_id, name="CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE", required=True),
         Declaration(owner=provider_id, name="CNEQUITY_FUTURES_BAR_TIMES", required=True),
     )
 
     @staticmethod
     def offline_session(values: Mapping[str, str]) -> _FuturesSession:
-        return _FuturesSession(
-            Path(values["CNEQUITY_FUTURES_ROOT"]),
-            date.fromisoformat(values["CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE"]),
-            {
+        raise ValueError("bind an admitted revision with futures_module before discovery")
+
+
+def futures_module(revision: AdmittedRevision) -> ModuleType:
+    """Return a discoverable batch module bound to one caller-admitted revision."""
+    if not isinstance(revision, AdmittedRevision):
+        raise TypeError("expected an admitted revision")
+    record = revision.record
+
+    class BoundProvider(CnequityFuturesBatchProvider):
+        @staticmethod
+        def offline_session(values: Mapping[str, str]) -> _FuturesSession:
+            times = {
                 date.fromisoformat(day): (
                     datetime.fromisoformat(pair[0]),
                     datetime.fromisoformat(pair[1]),
                 )
                 for day, pair in json.loads(values["CNEQUITY_FUTURES_BAR_TIMES"]).items()
-            },
-        )
+            }
+            return _FuturesSession(
+                record,
+                lambda: revision,
+                date.fromisoformat(values["CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE"]),
+                MappingProxyType(times),
+            )
+
+    module = ModuleType(__name__)
+    vars(module)["DAL_PROVIDERS"] = {BoundProvider.provider_id: BoundProvider}
+    return module
