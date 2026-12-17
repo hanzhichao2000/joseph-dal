@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
 import pyarrow.parquet as pq
 from joseph_api import Bar
+from joseph_api.env import Declaration
 from joseph_api.symbol_utils import exchange_from_code, format_internal_symbol
 
 from joseph_dal.coverage import Coverage, CoverageCell
-from joseph_dal.verify import AdmittedRevision
+from joseph_dal.preflight import GapError
+from joseph_dal.protocols import CapabilityDeclaration, Window
+from joseph_dal.publish import publish_revision
+from joseph_dal.verify import AdmittedRevision, admit_receipt_file
 
 _CAPABILITY = "futures_bars"
 _SCHEMA = "cne-contract-0.25.0"
@@ -107,4 +113,95 @@ class CnequityFuturesReader:
             self.schema_version,
             frozenset(cell for cell, _, _ in self.iter_events(revision, _CAPABILITY)),
             True,
+        )
+
+
+def _day_key(day: date) -> tuple[datetime, datetime]:
+    """Label a trading date for sorting, not as a session or availability time."""
+    stamp = datetime.combine(day, datetime.min.time(), UTC)
+    return stamp, stamp
+
+
+@dataclass(frozen=True)
+class _FuturesSession:
+    root: Path
+    boundary: date
+
+    def compatible(self, revision: AdmittedRevision) -> bool:
+        r = revision.record
+        return (r.capability_id, r.source, r.schema_version) == (
+            _CAPABILITY,
+            "cnequity@0.25.0",
+            _SCHEMA,
+        )
+
+    def closed_week_before(self) -> date:
+        return self.boundary
+
+    def coverage(self, revision: AdmittedRevision) -> Coverage:
+        if not self.compatible(revision):
+            raise ValueError("incompatible futures revision")
+        return CnequityFuturesReader("cnequity@0.25.0", _day_key).coverage(revision)
+
+    def iter_events(
+        self, revision: AdmittedRevision, capability: str
+    ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
+        return CnequityFuturesReader("cnequity@0.25.0", _day_key).iter_events(revision, capability)
+
+    def acquire(self, demand: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
+        revision = admit_receipt_file(self.root, CnequityFuturesReader.receipt_name)
+        if not self.compatible(revision):
+            raise ValueError("incompatible futures revision")
+        missing = demand - self.coverage(revision).cells
+        if missing:
+            raise GapError(missing)
+        record = revision.record
+
+        class Export:
+            def export(self, capability: str, window: Window | None, out_dir: Path) -> Any:
+                for item in record.files:
+                    destination = out_dir / item.path
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    with revision.open_verified(item.path) as source:
+                        destination.write_bytes(source.read())
+                return record
+
+        destination = target_dir / record.content_digest
+        window = (
+            None
+            if record.window is None
+            else Window(start=record.window.start, end=record.window.end)
+        )
+        publish_revision(
+            Export(),
+            _CAPABILITY,
+            window,
+            destination,
+            receipt_name=CnequityFuturesReader.receipt_name,
+        )
+        yield destination
+
+
+class CnequityFuturesBatchProvider:
+    provider_id = "cnequity_futures"
+    transports = ("file",)
+    receipt_name = CnequityFuturesReader.receipt_name
+    capabilities = (
+        CapabilityDeclaration(
+            capability_id=_CAPABILITY,
+            source="cnequity@0.25.0",
+            schema_version=_SCHEMA,
+            history_mode="by_date",
+        ),
+    )
+    offline_declarations = (
+        Declaration(owner=provider_id, name="CNEQUITY_FUTURES_ROOT", required=True),
+        Declaration(owner=provider_id, name="CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE", required=True),
+    )
+
+    @staticmethod
+    def offline_session(values: Mapping[str, str]) -> _FuturesSession:
+        return _FuturesSession(
+            Path(values["CNEQUITY_FUTURES_ROOT"]),
+            date.fromisoformat(values["CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE"]),
         )
