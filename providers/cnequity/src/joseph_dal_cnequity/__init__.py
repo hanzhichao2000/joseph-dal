@@ -32,6 +32,7 @@ from joseph_dal.verify import admit_receipt_file
 
 from .etf import ETF_CAPABILITY, ETF_SCHEMA, EtfBundleConfig, stage_etf_bundle
 from .etf_replay import CnequityEtfDecoder
+from .futures import CnequityFuturesBatchProvider
 from .index_constituents import CnequityIndexConstituentsProvider
 
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
@@ -94,6 +95,7 @@ class CnequityEtfBatchProvider(CnequityEtfDecoder):
 
 DAL_PROVIDERS = {
     "cnequity_etf": CnequityEtfBatchProvider,
+    "cnequity_futures": CnequityFuturesBatchProvider,
     "cnequity_index_constituents": CnequityIndexConstituentsProvider,
 }
 

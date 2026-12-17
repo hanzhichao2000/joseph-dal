@@ -372,6 +372,25 @@ before reading configuration values or credentials or activating providers. Omit
 unmarked settings; migration must remove those provider-specific paths and their declarations.
 The caller is responsible for resolving configuration and protecting trusted provider code.
 
+For cnequity futures, `root` is the caller's revision directory. Admit the revision
+before discovery. The unbound provider is discoverable but refuses preflight.
+Only the exact admitted record is eligible
+for automatic cache reuse. Bind a new module to switch revisions.
+
+```python
+from joseph_dal.batch import discover_batch_providers
+from joseph_dal.verify import admit_receipt_file
+from joseph_dal_cnequity.futures import futures_module
+
+revision = admit_receipt_file(root, "futures_bars.revision.json")
+providers = discover_batch_providers(
+    [futures_module(revision)],
+    offline_config={
+        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+        "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+    },
+)
+```
 
 ## Preflight API status
 
