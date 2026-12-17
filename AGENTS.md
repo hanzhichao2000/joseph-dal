@@ -11,7 +11,7 @@ Run from the repository root with Python 3.11 or newer. The development checks m
 
 ```sh
 check_dir=$(mktemp -d)
-joseph-dev check-keywords keywords/public-boundary.txt .
+python3 -I .github/check_public.py
 uv lock --check
 UV_PROJECT_ENVIRONMENT="$check_dir/dev" uv sync --locked --all-packages --extra dev
 "$check_dir/dev/bin/ruff" check src tests providers
@@ -20,12 +20,11 @@ UV_PROJECT_ENVIRONMENT="$check_dir/dev" uv sync --locked --all-packages --extra 
 "$check_dir/dev/bin/pytest" -q tests providers/tiingo/tests providers/universe-futures/tests
 ```
 
-The public keyword check uses the installed `joseph-dev` and the publishable wordlist. The public list only catches listed literals, not arbitrary bare vendor names or every
-internal hostname. Review for uncovered private material separately.
-
-Run the checker from a clean checkout to reproduce CI. It reads paths from the
-Git index and content from the working tree. A run with local changes cannot
-verify the staged snapshot.
+Run `pre-commit run --all-files` and `pre-commit run --hook-stage pre-push --all-files`
+as in CI. The public file check reads the Git index using Python 3 and Git. Update
+`.github/public-files.allow` with file additions and removals. Keep files within 3,000
+lines. Include the nonempty public wordlist. Review unpublished material separately.
+Keep internal roadmap and tracker details out of public documentation and examples.
 
 Build the host and provider wheels, then install and check them in a separate, fresh
 environment outside the source tree.
