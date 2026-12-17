@@ -304,6 +304,51 @@ def test_futures_batch_partial_cache_overlap(tmp_path, monkeypatch):
     stream.close()
 
 
+def test_futures_cache_distinguishes_records_with_same_content(tmp_path, monkeypatch):
+    import shutil
+
+    import joseph_dal_cnequity as plugin
+
+    from joseph_dal.verify import admit_receipt_file
+
+    root_a = _revision(tmp_path, monkeypatch)
+    root_b = tmp_path / "revision-b"
+    shutil.copytree(root_a, root_b)
+    record_a = admit_receipt_file(root_a, "futures_bars.revision.json").record
+    record_b = record_a.model_copy(update={"revision_id": "futures_bars@lake:other"})
+    (root_b / "futures_bars.revision.json").write_text(record_b.to_json())
+    assert admit_receipt_file(root_b, "futures_bars.revision.json").record == record_b
+    assert record_a != record_b and record_a.content_digest == record_b.content_digest
+    cell = CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")
+
+    def run(root):
+        providers = discover_batch_providers(
+            [plugin],
+            offline_config={
+                "CNEQUITY_FUTURES_ROOT": str(root),
+                "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+                "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+            },
+        )
+        return select_preflight(
+            [cell],
+            ["cnequity_futures"],
+            providers,
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+        )[1]
+
+    a, b, warm = run(root_a), run(root_b), run(root_b)
+    assert a.revisions[0].revision.record == record_a
+    assert len(b.revisions) == len(warm.revisions) == 1
+    assert b.revisions[0].revision.record == warm.revisions[0].revision.record == record_b
+    assert [r.manifest["host_counters"]["dispatch_attempts"] for r in (a, b, warm)] == [1, 1, 0]
+    stream = open_stream(warm.revisions, "futures_bars")
+    assert stream.peek() == datetime(2024, 1, 2, 7, tzinfo=UTC)
+    assert stream.next().start == datetime(2024, 1, 2, 1, tzinfo=UTC)
+    stream.close()
+
+
 def test_futures_expected_record_selects_original_root(tmp_path, monkeypatch):
     import json
 

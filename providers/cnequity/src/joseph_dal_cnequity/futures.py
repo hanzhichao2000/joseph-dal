@@ -7,6 +7,7 @@ import math
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -186,7 +187,7 @@ class _FuturesSession:
                         destination.write_bytes(source.read())
                 return record
 
-        destination = target_dir / record.content_digest
+        destination = target_dir / sha256(record.to_json().encode()).hexdigest()
         window = (
             None
             if record.window is None
