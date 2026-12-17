@@ -7,12 +7,29 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  public-files:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -I .github/check_public.py
+      - run: python3 -m pip install -q pre-commit
+      - run: pre-commit run --all-files
+      - run: pre-commit run --hook-stage pre-push --all-files
   check:
+    needs: public-files
     # Same self-hosted runner family as the frozen monolith. A self-hosted runner never executes a fork PR.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: always() && (needs.public-files.result != 'success' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Require publication checks
+        if: needs.public-files.result != 'success'
+        run: exit 1
       - uses: actions/checkout@v4
       # No setup-python: the self-hosted runner ships Python 3.12 and its tool cache is per runner.
       # The system Python is externally managed (PEP 668); uv builds the workspace .venv from uv.lock.
@@ -22,7 +39,6 @@ jobs:
       - run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
       - run: uv lock --check
       - run: uv sync --locked --all-packages --extra dev
-      - run: .venv/bin/pre-commit run --all-files
       - run: .venv/bin/ruff check src tests providers
       - run: .venv/bin/ruff format --check src tests providers
       - run: .venv/bin/mypy
