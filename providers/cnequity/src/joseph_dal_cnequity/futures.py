@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -47,6 +48,11 @@ class CnequityFuturesReader:
     def iter_events(
         self, revision: AdmittedRevision, capability: str
     ) -> Iterator[tuple[CoverageCell, datetime, Bar]]:
+        yield from self._iter_events(revision, capability, None)
+
+    def _iter_events(
+        self, revision: AdmittedRevision, capability: str, cells: frozenset[CoverageCell] | None
+    ) -> Iterator[tuple[CoverageCell, datetime, Bar]]:
         record = revision.record
         if (capability, record.capability_id, record.schema_version, record.source) != (
             _CAPABILITY,
@@ -67,6 +73,11 @@ class CnequityFuturesReader:
                         day = row["trade_date"]
                         if type(day) is not date:
                             raise ValueError("invalid trade date")
+                        exchange = exchange_from_code(row["exchange"])
+                        symbol = format_internal_symbol(exchange, row["exchange_code"])
+                        cell = CoverageCell(_CAPABILITY, day, symbol)
+                        if cells is not None and cell not in cells:
+                            continue
                         start, end = self._bar_times(day)
                         if (
                             not isinstance(start, datetime)
@@ -76,9 +87,6 @@ class CnequityFuturesReader:
                             or end < start
                         ):
                             raise ValueError("bar boundaries must be ordered UTC datetimes")
-                        exchange = exchange_from_code(row["exchange"])
-                        symbol = format_internal_symbol(exchange, row["exchange_code"])
-                        cell = CoverageCell(_CAPABILITY, day, symbol)
                         if cell in seen:
                             raise ValueError("duplicate futures bar")
                         seen.add(cell)
@@ -126,14 +134,17 @@ def _day_key(day: date) -> tuple[datetime, datetime]:
 class _FuturesSession:
     root: Path
     boundary: date
+    times: Mapping[date, tuple[datetime, datetime]]
 
     def compatible(self, revision: AdmittedRevision) -> bool:
         r = revision.record
-        return (r.capability_id, r.source, r.schema_version) == (
+        if (r.capability_id, r.source, r.schema_version) != (
             _CAPABILITY,
             "cnequity@0.25.0",
             _SCHEMA,
-        )
+        ):
+            return False
+        return r == admit_receipt_file(self.root, CnequityFuturesReader.receipt_name).record
 
     def closed_week_before(self) -> date:
         return self.boundary
@@ -146,7 +157,16 @@ class _FuturesSession:
     def iter_events(
         self, revision: AdmittedRevision, capability: str
     ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
-        return CnequityFuturesReader("cnequity@0.25.0", _day_key).iter_events(revision, capability)
+        return CnequityFuturesReader("cnequity@0.25.0", self.times.__getitem__).iter_events(
+            revision, capability
+        )
+
+    def iter_events_scoped(
+        self, revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
+    ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
+        return CnequityFuturesReader("cnequity@0.25.0", self.times.__getitem__)._iter_events(
+            revision, capability, cells
+        )
 
     def acquire(self, demand: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
         revision = admit_receipt_file(self.root, CnequityFuturesReader.receipt_name)
@@ -183,6 +203,24 @@ class _FuturesSession:
 
 
 class CnequityFuturesBatchProvider:
+    """Bind the offline session to the complete identity of its configured root.
+
+    A shared cache may contain many revisions, but only the configured root's exact
+    record is eligible. Supply UTC bar boundaries per requested date using the
+    required JSON mapping CNEQUITY_FUTURES_BAR_TIMES; no market clock is inferred.
+    Use select_preflight(expected_record=...) to additionally pin that record.
+
+    Configure all three offline values: CNEQUITY_FUTURES_ROOT points to the
+    revision directory, CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE is an ISO date,
+    and CNEQUITY_FUTURES_BAR_TIMES maps each requested ISO date to its UTC
+    start and end, for example::
+
+        {"2024-01-02": ["2024-01-02T01:00:00+00:00", "2024-01-02T07:00:00+00:00"]}
+
+    These timestamps are supplied by the caller, not inferred market hours;
+    stream peek returns the supplied end boundary.
+    """
+
     provider_id = "cnequity_futures"
     transports = ("file",)
     receipt_name = CnequityFuturesReader.receipt_name
@@ -197,6 +235,7 @@ class CnequityFuturesBatchProvider:
     offline_declarations = (
         Declaration(owner=provider_id, name="CNEQUITY_FUTURES_ROOT", required=True),
         Declaration(owner=provider_id, name="CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE", required=True),
+        Declaration(owner=provider_id, name="CNEQUITY_FUTURES_BAR_TIMES", required=True),
     )
 
     @staticmethod
@@ -204,4 +243,11 @@ class CnequityFuturesBatchProvider:
         return _FuturesSession(
             Path(values["CNEQUITY_FUTURES_ROOT"]),
             date.fromisoformat(values["CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE"]),
+            {
+                date.fromisoformat(day): (
+                    datetime.fromisoformat(pair[0]),
+                    datetime.fromisoformat(pair[1]),
+                )
+                for day, pair in json.loads(values["CNEQUITY_FUTURES_BAR_TIMES"]).items()
+            },
         )
