@@ -41,6 +41,8 @@ def resolve(tmp_path):
         ]
         complete = options.get("complete", True)
         inputs = {"catalog": admitted(tmp_path, catalog, complete), "cutoff": CUTOFF}
+        if "calendar" in options:
+            inputs["calendar"] = options["calendar"]
         if current:
             inputs["observations"] = observations_for_rows(tmp_path, rows)
         if options.get("missing_catalog"):
@@ -83,6 +85,11 @@ def test_filter_inclusive_and_expiry_strict(resolve):
         {"min_volume": "five"},
         {"min_open_interest": -1},
         {"min_days_before_expiry": 1.5},
+        {"min_sessions_before_expiry": True},
+        {"turnover": "guess"},
+        {"target_days": 365},
+        {"tolerance_days": 90},
+        {"min_gap_days": 60},
     ],
 )
 def test_invalid_configuration_is_a_data_error(resolve, config):
@@ -140,3 +147,112 @@ def test_expand_demands_catalog_for_explicit_previous_sessions():
 
     demand = FuturesUniverseFilter().expand(["CFFEX.IF%1"], [PREVIOUS], {})
     assert demand.items == frozenset({CoverageCell("contract-catalog", PREVIOUS, "CFFEX.IF")})
+
+
+@pytest.mark.parametrize(("rule", "expected"), [("%2", "C"), ("@2", "B"), ("$2", "A"), ("*2", "B")])
+def test_ranked_selector_uses_stable_order(resolve, rule, expected):
+    rows = [
+        row("A", date(2024, 2, 1), 1, 10),
+        row("B", date(2024, 3, 1), 10, 6),
+        row("C", date(2024, 4, 1), 3, 5, 3),
+    ]
+    result = resolve(rule, rows)
+    assert isinstance(result, Resolved)
+    assert result.contract == expected
+    assert result.receipt.rule == rule
+
+
+def test_nth_expansion_keeps_product_case_and_fixed_demand_separate():
+    from joseph_dal_universe_futures import FuturesUniverseFilter
+
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.universe_filter import require_filter
+
+    plugin = FuturesUniverseFilter()
+    assert require_filter({"futures": plugin}, "SHFE.rb@12") is plugin
+    demand = plugin.expand(["SHFE.rb*1", "SHFE.rb*2", "SHFE.rb@12", "DCE.m2305"], [PREVIOUS], {})
+    assert demand.items == frozenset({CoverageCell("contract-catalog", PREVIOUS, "SHFE.rb")})
+    for selector in ("SHFE.rb*0", "SHFE.rb@01", "SHFE.rb%X", "SHFE.rb*1@2"):
+        with pytest.raises(ValueError):
+            require_filter({"futures": plugin}, selector)
+
+
+@pytest.mark.parametrize(("turnover", "expected"), [("reported", "A"), ("close_volume", "B")])
+def test_turnover_metric_is_explicit(resolve, turnover, expected):
+    a = dict(row("A", date(2024, 2, 1), 10, 1, 2), amount=50)
+    b = dict(row("B", date(2024, 3, 1), 10, 5, 2), amount=20)
+    result = resolve("$1", [a, b], turnover=turnover)
+    assert result.contract == expected
+    assert ("turnover", turnover) in result.receipt.filters
+
+
+def test_missing_reported_amount_must_not_fall_back_to_proxy(resolve):
+    result = resolve("*1", [row("A", date(2024, 2, 1), 10, 1)], turnover="reported")
+    assert isinstance(result, DataError)
+    assert "amount" in result.cause
+
+
+def test_tied_rank_two_is_deterministic(resolve):
+    rows = [row("B", date(2024, 2, 1), 1, 1), row("A", date(2024, 2, 1), 1, 1)]
+    assert resolve("*2", rows).contract == "B"
+
+
+def test_missing_second_rank_is_not_first_rank(resolve):
+    assert isinstance(resolve("*2", [row("A", date(2024, 2, 1), 1, 1)]), NormalNull)
+
+
+def test_target_maturity_uses_nearest_eligible_distant_month(resolve):
+    rows = [
+        row("Near", date(2024, 2, 1), 10, 1),
+        row("Second", date(2024, 3, 1), 10, 1),
+        row("TooThin", date(2025, 1, 2), 10, 0),
+        row("Far", date(2025, 1, 10), 10, 1),
+    ]
+    result = resolve("@2", rows, target_days=365, tolerance_days=90, min_gap_days=60, min_volume=1)
+    assert result.contract == "Far"
+    assert ("target_days", "365") in result.receipt.filters
+
+
+def test_missing_target_maturity_is_not_substituted(resolve):
+    rows = [row("Near", date(2024, 2, 1), 10, 1), row("Second", date(2024, 3, 1), 10, 1)]
+    result = resolve("@2", rows, target_days=365, tolerance_days=90)
+    assert isinstance(result, NormalNull)
+
+
+def test_target_maturity_rejects_too_small_gap(resolve):
+    rows = [row("Near", date(2025, 1, 1), 10, 1), row("Second", date(2025, 2, 1), 10, 1)]
+    result = resolve("@2", rows, target_days=365, tolerance_days=90, min_gap_days=60)
+    assert isinstance(result, NormalNull)
+
+
+def test_session_filter_can_prove_empty_when_calendar_covers_expiry(resolve):
+    rows = [row("A", date(2024, 1, 5), 10, 1)]
+    calendar = [T, date(2024, 1, 5)]
+    result = resolve("%1", rows, min_sessions_before_expiry=2, inputs={"calendar": calendar})
+    assert isinstance(result, NormalNull)
+
+
+def test_session_filter_excludes_boundary_but_not_later_expiry(resolve):
+    rows = [
+        row("Early", date(2024, 1, 8), 100, 1),
+        row("Later", date(2024, 1, 9), 10, 1),
+    ]
+    calendar = [T, date(2024, 1, 5), date(2024, 1, 8), date(2024, 1, 9)]
+    result = resolve("%1", rows, min_sessions_before_expiry=2, inputs={"calendar": calendar})
+    assert result.contract == "Later"
+
+
+@pytest.mark.parametrize("calendar", [None, [T], [T, T], [date(2024, 1, 5), T]])
+def test_unproven_session_count_blocks_selection(resolve, calendar):
+    rows = [row("A", date(2024, 1, 8), 100, 1)]
+    result = resolve("%1", rows, min_sessions_before_expiry=2, inputs={"calendar": calendar})
+    assert isinstance(result, DataError)
+
+
+@pytest.mark.parametrize("rule", ["%1", "%2", "@1", "@2"])
+def test_distinct_aliases_cannot_fill_two_ranks(resolve, rule):
+    rows = [
+        row(code, date(2024, 2, 1), k, k)
+        for k, code in enumerate(("IF2401.CFE", "CFFEX.IF2401"), 1)
+    ]
+    assert isinstance(resolve(rule, rows), DataError)

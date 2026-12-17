@@ -266,11 +266,14 @@ def activate_filters(names: list[str]) -> dict[str, Any]:
 
 
 def require_filter(plugins: dict[str, Any], selector: str) -> Any:
-    matches = [
-        plugin
-        for plugin in plugins.values()
-        if any(selector.endswith(form) for form in plugin.selectors)
-    ]
+    matches = []
+    for plugin in plugins.values():
+        matcher = getattr(plugin, "matches_selector", None)
+        owns = (
+            matcher(selector) if matcher is not None else selector.endswith(tuple(plugin.selectors))
+        )
+        if owns:
+            matches.append(plugin)
     if len(matches) != 1:
         raise ValueError(f"selector {selector!r} requires an activated Universe plugin")
     return matches[0]

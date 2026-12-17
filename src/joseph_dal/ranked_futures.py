@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from math import isfinite
 from re import compile
+from typing import Literal
 
 _DIGEST = compile("[0-9a-f]{64}")
 _BarValues = tuple[float, float, float, float, float, float]
+_RollBasis = Literal["switch_close", "previous_close"]
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,7 @@ class ContinuousWindow:
     values: tuple[_BarValues, ...]
     decisions: tuple[Decision, ...]
     rolls: tuple[Roll, ...]
+    roll_basis: _RollBasis = "switch_close"
 
 
 class RankedFuturesError(ValueError):
@@ -235,12 +238,17 @@ def _main_bridge(previous: Decision, current: Decision) -> Roll:
 
 
 def _roll(
-    previous: Decision, current: Decision, allow_expiry_overlap: bool, allow_main_bridge: bool
+    previous: Decision,
+    current: Decision,
+    allow_expiry_overlap: bool,
+    allow_main_bridge: bool,
+    roll_basis: _RollBasis,
 ) -> Roll:
     expired = previous.expiry < current.day
-    if expired and allow_expiry_overlap is not True:
+    use_previous = roll_basis == "previous_close"
+    if expired and not use_previous and allow_expiry_overlap is not True:
         raise RankedFuturesError(current.day, "missing_overlap", previous.symbol)
-    overlap = previous if expired else current
+    overlap = previous if expired or use_previous else current
     quotes = {bar.symbol: bar for bar in overlap.evidence}
     if (
         expired
@@ -254,12 +262,12 @@ def _roll(
     for symbol in (previous.symbol, current.symbol):
         if symbol not in quotes:
             raise RankedFuturesError(current.day, "missing_overlap", symbol)
-        _check_close(quotes[symbol], traded=expired)
+        _check_close(quotes[symbol], traded=expired or use_previous)
     old, new = quotes[previous.symbol], quotes[current.symbol]
     ratio = new.close / old.close
     if not isfinite(ratio) or ratio <= 0:
         raise RankedFuturesError(current.day, "invalid_ratio")
-    return Roll(current.day, overlap.day, old, new, ratio, expired)
+    return Roll(current.day, overlap.day, old, new, ratio, expired and not use_previous)
 
 
 def validate_listings(previous: Decision, current: Decision) -> None:
@@ -301,14 +309,21 @@ def continuous_window(
     *,
     allow_expiry_overlap: bool = False,
     allow_main_bridge: bool = False,
+    roll_basis: _RollBasis = "switch_close",
 ) -> ContinuousWindow:
     """Build a window for the exact ordered trading sessions supplied.
 
-    Use the switch day's close ratio. An explicitly enabled expiry exception
+    By default use the switch day's close ratio. An explicitly enabled expiry exception
     uses the preceding session with two traded closes. Also enabling the main
     bridge allows rank 2 to link an expiry and new listing across these sessions
     using the unchanged first-ranked contract when direct overlap is impossible.
+    The alternate previous_close basis always requires both preceding traded closes
+    and accepts neither exception.
     """
+    if roll_basis not in ("switch_close", "previous_close"):
+        raise ValueError("unknown roll_basis")
+    if roll_basis == "previous_close" and (allow_expiry_overlap or allow_main_bridge):
+        raise ValueError("previous_close requires direct overlap without exceptions")
     if not sessions:
         raise ValueError("empty session calendar")
     requested = set(sessions)
@@ -329,7 +344,9 @@ def continuous_window(
         if decisions:
             previous = decisions[-1]
             if previous.product == current.product and previous.symbol != current.symbol:
-                rolls[day] = _roll(previous, current, allow_expiry_overlap, allow_main_bridge)
+                rolls[day] = _roll(
+                    previous, current, allow_expiry_overlap, allow_main_bridge, roll_basis
+                )
             validate_listings(previous, current)
         decisions.append(current)
 
@@ -340,4 +357,6 @@ def continuous_window(
         values.append(_prices(decision, factor))
         if decision.day in rolls:
             factor *= rolls[decision.day].ratio
-    return ContinuousWindow(tuple(reversed(values)), tuple(decisions), tuple(rolls.values()))
+    return ContinuousWindow(
+        tuple(reversed(values)), tuple(decisions), tuple(rolls.values()), roll_basis
+    )

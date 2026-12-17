@@ -33,6 +33,21 @@ def test_full_selector_routes_to_activated_plugin():
     assert seam.require_filter({"futures": plugin}, "CFFEX.IF%1") is plugin
 
 
+def test_ambiguous_pattern_and_literal_selector_are_rejected():
+    seam = import_module("joseph_dal.universe_filter")
+
+    class Literal:
+        selectors = ("%2",)
+
+    class Ranked:
+        @staticmethod
+        def matches_selector(value):
+            return value.endswith(("%1", "%2"))
+
+    with pytest.raises(ValueError, match="activated Universe plugin"):
+        seam.require_filter({"literal": Literal(), "ranked": Ranked()}, "Demo%2")
+
+
 def test_duplicate_selector_ownership_is_rejected(monkeypatch):
     seam = import_module("joseph_dal.universe_filter")
 

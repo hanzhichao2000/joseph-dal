@@ -143,6 +143,44 @@ def test_switches_compose_only_inside_window_keep_raw_activity_and_independent_r
     assert continuous_window((FRI, MON), days, 1) == before
 
 
+def test_previous_close_roll_is_explicit_and_preserves_raw_activity():
+    days = {
+        FRI: market(closes=(100, 105)),
+        MON: market(MON, amounts=(80, 300), closes=(90, 107)),
+    }
+    previous = continuous_window((FRI, MON), days, 1, roll_basis="previous_close")
+    current = continuous_window((FRI, MON), days, 1)
+    assert previous.roll_basis == "previous_close"
+    assert current.roll_basis == "switch_close"
+    assert previous.decisions == current.decisions
+    assert previous.rolls[0].overlap_day == FRI
+    assert not previous.rolls[0].expiry_overlap
+    assert previous.rolls[0].ratio == 105 / 100
+    assert current.rolls[0].ratio == 107 / 90
+    assert previous.values[1][3] / previous.values[0][3] - 1 == pytest.approx(107 / 105 - 1)
+    assert previous.values[0][4:] == (10, 300)
+    assert previous.values[1] == (106, 108, 105, 107, 10, 300)
+
+
+def test_previous_close_roll_does_not_substitute_current_close_or_bridge():
+    days = {
+        FRI: market(amounts=(300,), closes=(100,), roster=(NEAR,)),
+        MON: market(MON, amounts=(80, 300), roster=(NEAR, replace(FAR, listed=MON))),
+    }
+    with pytest.raises(RankedFuturesError, match="missing_overlap"):
+        continuous_window((FRI, MON), days, 1, roll_basis="previous_close")
+    with pytest.raises(ValueError, match="roll_basis"):
+        continuous_window((FRI, MON), days, 1, roll_basis="unknown")
+    for option in ("allow_main_bridge", "allow_expiry_overlap"):
+        with pytest.raises(ValueError, match="previous_close"):
+            continuous_window((FRI, MON), days, 1, roll_basis="previous_close", **{option: True})
+    days = expiry_days()
+    assert continuous_window((FRI, MON), days, 1, roll_basis="previous_close").rolls[0].ratio == 1.5
+    days[FRI] = edit_bar(days[FRI], 1, volume=0)
+    with pytest.raises(RankedFuturesError, match="untraded_overlap"):
+        continuous_window((FRI, MON), days, 1, roll_basis="previous_close")
+
+
 def expiry_days():
     return {
         FRI: market(roster=(replace(NEAR, expiry=FRI), FAR)),
