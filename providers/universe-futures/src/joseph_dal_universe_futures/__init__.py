@@ -6,6 +6,7 @@ import math
 import re
 from datetime import date, datetime
 from importlib.metadata import version
+from itertools import pairwise
 from statistics import fmean, pstdev
 from typing import Any
 
@@ -37,13 +38,71 @@ def _metadata_clocks_valid(row: dict[str, Any], cutoff: datetime) -> bool:
     return True
 
 
+_SELECTOR = re.compile(r"([^\s%@$*]+)([%@$*][1-9][0-9]*)")
+
+
+def _valid_config(config: dict[str, Any]) -> bool:
+    integer_options = {
+        "min_days_before_expiry",
+        "min_sessions_before_expiry",
+        "target_days",
+        "tolerance_days",
+        "min_gap_days",
+    }
+    if config.keys() - integer_options - {"min_volume", "min_open_interest", "turnover"}:
+        return False
+    if ("target_days" in config) != ("tolerance_days" in config):
+        return False
+    if "min_gap_days" in config and "target_days" not in config:
+        return False
+    for key, value in config.items():
+        if key == "turnover":
+            if value not in ("reported", "close_volume"):
+                return False
+        elif key in integer_options:
+            if type(value) is not int or value < 0:
+                return False
+        elif type(value) not in (int, float) or not 0 <= value < math.inf:
+            return False
+    return True
+
+
+def _ranked(eligible: list[dict[str, Any]], marker: str, turnover: str) -> list[dict[str, Any]]:
+    # Stable sort keeps the maturity and symbol tie break for every selector.
+    if marker == "@":
+        return eligible
+    if marker == "%":
+        return sorted(eligible, key=lambda r: r["open_interest"], reverse=True)
+
+    amounts = [
+        r["amount"] if turnover == "reported" else r["close"] * r["volume"] for r in eligible
+    ]
+    if not all(map(math.isfinite, amounts)):
+        raise ValueError("invalid turnover")
+    scores = amounts
+    if marker == "*":
+        oi = [r["open_interest"] for r in eligible]
+        om, am, os, a_s = fmean(oi), fmean(amounts), pstdev(oi), pstdev(amounts)
+        scores = [
+            (0 if os == 0 else (o - om) / os) + (0 if a_s == 0 else (a - am) / a_s)
+            for o, a in zip(oi, amounts)
+        ]
+    return [eligible[i] for i in sorted(range(len(scores)), key=scores.__getitem__, reverse=True)]
+
+
 class FuturesUniverseFilter:
     selectors = ("%1", "@1", "$1", "*1")
+
+    @staticmethod
+    def matches_selector(selector: str) -> bool:
+        return _SELECTOR.fullmatch(selector) is not None
 
     def expand(
         self, selectors: list[str], sessions: list[date], config: dict[str, Any]
     ) -> DataDemand:
-        products = {selector[:-2] for selector in selectors if selector[-2:] in self.selectors}
+        if not _valid_config(config):
+            raise ValueError("invalid filter configuration")
+        products = {m[1] for selector in selectors if (m := _SELECTOR.fullmatch(selector))}
         return DataDemand(
             frozenset(
                 CoverageCell("contract-catalog", session, product)
@@ -55,20 +114,17 @@ class FuturesUniverseFilter:
     def observation_demand(
         self, day: date, previous_day: date, catalog: Any, cutoff: datetime, selector: str
     ) -> DataDemand:
-        if (
-            selector[-2:] not in self.selectors
-            or not selector[:-2]
-            or previous_day >= day
-            or cutoff.utcoffset() is None
-        ):
+        match = _SELECTOR.fullmatch(selector)
+        if not match or previous_day >= day or cutoff.utcoffset() is None:
             raise ValueError("invalid observation demand")
+        product = match[1]
         rows, _ = admitted_catalog(
-            catalog, CoverageCell("contract-catalog", previous_day, selector[:-2]), cutoff
+            catalog, CoverageCell("contract-catalog", previous_day, product), cutoff
         )
         seen: dict[str, dict[str, Any]] = {}
         cells = set()
         for row in rows:
-            if not isinstance(row, dict) or row.get("product") != selector[:-2]:
+            if not isinstance(row, dict) or row.get("product") != product:
                 raise ValueError("invalid contract metadata")
             symbol, listing, maturity, known = (
                 row.get(k) for k in ("symbol", "listing_date", "maturity_date", "known_at")
@@ -76,8 +132,9 @@ class FuturesUniverseFilter:
             if (
                 not isinstance(symbol, str)
                 or not symbol
-                or not isinstance(listing, date)
-                or not isinstance(maturity, date)
+                or type(listing) is not date
+                or type(maturity) is not date
+                or maturity < listing
                 or not isinstance(known, datetime)
                 or known.utcoffset() is None
                 or known > cutoff
@@ -85,9 +142,10 @@ class FuturesUniverseFilter:
                 raise ValueError("invalid contract metadata")
             if not _metadata_clocks_valid(row, cutoff):
                 raise ValueError("invalid contract field clocks")
-            if symbol in seen and seen[symbol] != row:
+            physical = _consumer_symbol(symbol)
+            if physical in seen and seen[physical] != row:
                 raise ValueError("conflicting contract metadata")
-            seen[symbol] = row
+            seen[physical] = row
             if listing <= previous_day and maturity >= day:
                 cells.add(CoverageCell("contract-observation", previous_day, symbol))
         return DataDemand(frozenset(cells))
@@ -101,45 +159,40 @@ class FuturesUniverseFilter:
         instance: str,
         config: dict[str, Any],
     ) -> Resolved | NormalNull | DataError:
-        rule = selector[-2:]
-
         def error(cause: str) -> DataError:
             return DataError(day, instance, selector, cause)
 
-        if rule not in self.selectors or not selector[:-2]:
+        match = _SELECTOR.fullmatch(selector)
+        if not match:
             return error("invalid selector")
-        allowed = {"min_volume", "min_open_interest", "min_days_before_expiry"}
-        if config.keys() - allowed:
+        product, rule = match.groups()
+        marker = rule[0]
+        if not _valid_config(config):
             return error("invalid filter configuration")
-        for key, value in config.items():
-            if (
-                type(value) not in (int, float)
-                or not math.isfinite(value)
-                or value < 0
-                or (key == "min_days_before_expiry" and type(value) is not int)
-            ):
-                return error("invalid filter configuration")
+        turnover = config.get("turnover", "close_volume")
+        if marker in "$*":
+            config = dict(config, turnover=turnover)
         cutoff = admitted_inputs.get("cutoff")
         if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None or previous_day >= day:
             return error("incomplete admitted evidence")
         try:
             rows, identities = admitted_catalog(
                 admitted_inputs.get("catalog"),
-                CoverageCell("contract-catalog", previous_day, selector[:-2]),
+                CoverageCell("contract-catalog", previous_day, product),
                 cutoff,
             )
         except Exception:  # noqa: BLE001 - provider errors must not leak sensitive details
             return error("incomplete admitted evidence")
         required = set()
-        if rule in ("%1", "*1") or "min_open_interest" in config:
+        if marker in "%*" or "min_open_interest" in config:
             required.add("open_interest")
-        if rule in ("$1", "*1") or "min_volume" in config:
+        if "min_volume" in config:
             required.add("volume")
-        if rule in ("$1", "*1"):
-            required.add("close")
+        if marker in "$*":
+            required.update(("amount",) if turnover == "reported" else ("volume", "close"))
         if any(
             not isinstance(row, dict)
-            or row.get("product") != selector[:-2]
+            or row.get("product") != product
             or not isinstance(row.get("symbol"), str)
             or not row["symbol"]
             for row in rows
@@ -151,17 +204,18 @@ class FuturesUniverseFilter:
             symbol, listing, maturity, known = (
                 row.get(k) for k in ("symbol", "listing_date", "maturity_date", "known_at")
             )
-            if not isinstance(listing, date) or not isinstance(maturity, date):
+            if type(listing) is not date or type(maturity) is not date or maturity < listing:
                 return error("missing contract metadata")
             if not isinstance(known, datetime) or known.utcoffset() is None or known > cutoff:
                 return error("late or missing observation")
             if not _metadata_clocks_valid(row, cutoff):
                 return error("late or missing metadata field")
-            if symbol in seen:
-                if seen[symbol] != row:
+            physical = _consumer_symbol(symbol)
+            if physical in seen:
+                if seen[physical] != row:
                     return error("conflicting contract observations")
                 continue
-            seen[symbol] = row
+            seen[physical] = row
             if listing <= previous_day and maturity >= day:
                 candidates.append(row)
         cells = frozenset(
@@ -181,6 +235,27 @@ class FuturesUniverseFilter:
                     observations[symbol] = obs
             except Exception:  # noqa: BLE001 - provider errors must not leak sensitive details
                 return error("incomplete admitted evidence")
+        session_limit = config.get("min_sessions_before_expiry")
+        if session_limit is not None and candidates:
+            calendar = admitted_inputs.get("calendar")
+            if (
+                not isinstance(calendar, (tuple, list))
+                or any(type(d) is not date for d in calendar)
+                or day not in calendar
+                or any(x >= y for x, y in pairwise(calendar))
+            ):
+                return error("invalid trading calendar")
+            # More than N remaining sessions iff expiry reaches session N+1.
+            index = calendar.index(day) + session_limit + 1
+            if index >= len(calendar):
+                if any(row["maturity_date"] > calendar[-1] for row in candidates):
+                    return error("insufficient trading calendar")
+                candidates = []
+                identities += ("calendar_end:" + calendar[-1].isoformat(),)
+            else:
+                minimum = calendar[index]
+                candidates = [row for row in candidates if row["maturity_date"] >= minimum]
+                identities += ("minimum_expiry:" + minimum.isoformat(),)
         receipt = Receipt(
             "futures",
             rule,
@@ -209,8 +284,7 @@ class FuturesUniverseFilter:
                     or known_at > cutoff
                     or not isinstance(value, (int, float))
                     or isinstance(value, bool)
-                    or not math.isfinite(value)
-                    or value < 0
+                    or not 0 <= value < math.inf
                 ):
                     return error("missing or invalid " + field)
                 row[field] = value
@@ -227,19 +301,28 @@ class FuturesUniverseFilter:
         if not eligible:
             return NormalNull("no eligible contracts", receipt)
         eligible.sort(key=lambda r: (r["maturity_date"], r["symbol"]))
-        if rule == "@1":
-            winner = eligible[0]
-        elif rule == "%1":
-            winner = max(eligible, key=lambda r: r["open_interest"])
-        elif rule == "$1":
-            winner = max(eligible, key=lambda r: r["close"] * r["volume"])
-        else:
-            oi = [r["open_interest"] for r in eligible]
-            amount = [r["close"] * r["volume"] for r in eligible]
-            om, am, os, a_s = fmean(oi), fmean(amount), pstdev(oi), pstdev(amount)
-            scores = [
-                (0 if os == 0 else (o - om) / os) + (0 if a_s == 0 else (a - am) / a_s)
-                for o, a in zip(oi, amount)
+        if rule == "@2" and "target_days" in config:
+            near = eligible[0]["maturity_date"]
+
+            def distance(contract: dict[str, Any]) -> int:
+                maturity: date = contract["maturity_date"]
+                target: int = config["target_days"]
+                return abs((maturity - day).days - target)
+
+            far = [
+                r
+                for r in eligible[1:]
+                if (r["maturity_date"] - near).days >= max(1, config.get("min_gap_days", 1))
+                and distance(r) <= config["tolerance_days"]
             ]
-            winner = eligible[max(range(len(scores)), key=lambda i: scores[i])]
+            if not far:
+                return NormalNull("no contract in target maturity range", receipt)
+            winner = min(far, key=distance)
+        else:
+            if len(rule[1:]) > len(str(len(eligible))) or int(rule[1:]) > len(eligible):
+                return NormalNull("requested rank unavailable", receipt)
+            try:
+                winner = _ranked(eligible, marker, turnover)[int(rule[1:]) - 1]
+            except (ArithmeticError, ValueError):
+                return error("invalid ranking inputs")
         return Resolved(_consumer_symbol(winner["symbol"]), receipt)

@@ -3,6 +3,7 @@ import json
 from datetime import UTC, date, datetime
 from typing import ClassVar
 
+import pytest
 from joseph_api import RevisionFile, RevisionRecord
 from joseph_dal_universe_futures import FuturesUniverseFilter
 from test_admitted_catalog import CUTOFF, DAY, PREV, admitted
@@ -37,8 +38,9 @@ class Observations:
     def iter_events(revision, capability):
         for row in json.loads(revision.read_bytes("data")):
             Observations.decoded_days.append(date.fromisoformat(row["trading_date"]))
-            for field in ("open_interest", "volume", "close"):
-                row[field]["known_at"] = datetime.fromisoformat(row[field]["known_at"])
+            for field in ("open_interest", "volume", "close", "amount"):
+                if field in row:
+                    row[field]["known_at"] = datetime.fromisoformat(row[field]["known_at"])
             yield (
                 CoverageCell(capability, date.fromisoformat(row["trading_date"]), row["symbol"]),
                 CUTOFF,
@@ -55,7 +57,8 @@ def observations_for_rows(tmp_path, rows):
             "trading_date": row.get("trading_date", PREV).isoformat(),
             **{
                 key: {"value": row[key], "known_at": row["known_at"].isoformat()}
-                for key in ("open_interest", "volume", "close")
+                for key in ("open_interest", "volume", "close", "amount")
+                if key in row
             },
         }
         for row in rows
@@ -263,3 +266,20 @@ def test_observation_cell_symbol_must_match_payload(tmp_path, monkeypatch):
         {},
     )
     assert isinstance(result, DataError)
+
+
+def test_observation_demand_rejects_catalog_alias_collision(tmp_path):
+    rows = [
+        {
+            "symbol": code,
+            "product": "CFFEX.IF",
+            "listing_date": "2020-01-01",
+            "maturity_date": "2024-02-01",
+            "known_at": CUTOFF.isoformat(),
+        }
+        for code in ("IF2401.CFE", "CFFEX.IF2401")
+    ]
+    with pytest.raises(ValueError, match="conflicting contract metadata"):
+        FuturesUniverseFilter().observation_demand(
+            DAY, PREV, admitted(tmp_path, rows, True), CUTOFF, "CFFEX.IF%1"
+        )

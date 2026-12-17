@@ -210,6 +210,15 @@ For this exception the roll has `main_bridge=True`, `expiry_overlap=False` and
 retain all four dates, quotes, availability times and source digests. The bridge
 is disabled by default. Direct overlaps retain their original calculation.
 
+For a separate previous-close series, use
+`continuous_window(sessions, markets, rank=1, roll_basis="previous_close")`.
+At each switch this requires positive, traded closes of A and B on the preceding
+session, even if A remains live. With closes 100 and 105, followed by B closing
+at 107, the linked return is 107/105 − 1. Missing overlap fails rather than
+using the switch day's ratio. Do not enable expiry or bridge exceptions with
+this basis. The window records `roll_basis` (default `"switch_close"`), while
+each roll retains the actual overlap day. Only use adjusted prices for analysis.
+
 ## Universe filter prototype
 
 The separate futures filter entry point must be explicitly activated. Its `expand` accepts actual
@@ -229,6 +238,44 @@ each must be no later than the selection cutoff. Overlapping catalog or observat
 requested cell fail closed. Resolved and normal-null receipts include selector, instance, filters,
 plugin distribution version, selection day, previous session, cutoff, and admitted revision identities. Replay pin authenticity
 remains the caller's responsibility.
+
+### Futures selectors
+
+Preserve product case. Supply one-based ranks such as `SHFE.rb*1`, `SHFE.rb*2`
+and `DCE.m@12`. The filter resolves each selector independently, without
+creating trades. Keep auxiliary contracts separate from trading targets.
+Union fixed symbols and carried positions into data demand even when they
+no longer pass the entry filter. Plugin routing uses `matches_selector` when
+provided, otherwise the declared literal suffixes. Exactly one owner must match.
+
+| Selector | Order |
+|---|---|
+| `@N` | Earliest maturity first |
+| `%N` | Descending open interest |
+| `$N` | Descending turnover |
+| `*N` | Descending sum of population z-scores for open interest and turnover, with zero for a constant component |
+
+Ties use earlier maturity then symbol. This differs from the strict
+`rank_turnover` function, which rejects a tie at the requested rank.
+`$N` and `*N` record the effective `turnover` filter. The default
+`close_volume` uses close times volume. Set `turnover: reported` to require
+the previous session's `amount` observation with its own `known_at`.
+Incomplete evidence gives `DataError`. Insufficient eligible contracts
+in a verified complete roster give `NormalNull`, never a lower rank.
+
+Optional filters:
+
+- `min_days_before_expiry` counts calendar days. For trading sessions use
+  `min_sessions_before_expiry` and supply `admitted_inputs["calendar"]`
+  from the verified exchange calendar, strictly increasing and including
+  the trading day. Require more than the threshold after that day, through
+  expiry inclusive. The calendar must reach session N+1 or cover all candidate
+  expiries. Missing evidence is an error. No threshold is implicit.
+- To select a distant leg relative to the first eligible maturity, set
+  `target_days` and `tolerance_days` together, optionally `min_gap_days`.
+  This changes only `@2`. For example 365, 90 and 60 pick the closest expiry
+  within 275–455 calendar days and at least 60 days after the near expiry.
+  If none qualifies, return `NormalNull` without substituting a liquid month.
 
 ## Revision layout and integrity
 
