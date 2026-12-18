@@ -9,6 +9,12 @@ Quickstart is available in the public documentation repository.
 
 Providers ship as separate plugins (e.g. `dal-cnequity`).
 
+The cnequity plugin also registers file-only `derived_daily_bars` and
+`experimental_execution_costs` providers. Both require independently supplied expected revision
+records. The daily cash-universe declaration is limited to `SSE.510050`; these files are derived
+experimental inputs, not a general ETF catalogue. A replay must document its own availability,
+corporate-action and cost assumptions: synthetic execution costs are not historical fee evidence.
+
 The cnequity provider publishes futures exports as revision files without normalizing rows to
 `Bar`. Source fields, including open interest and settlement fields when supplied, remain in
 the exported files.
