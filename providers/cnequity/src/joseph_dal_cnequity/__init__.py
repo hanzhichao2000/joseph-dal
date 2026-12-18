@@ -13,6 +13,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -143,8 +144,21 @@ class CnequityCalendarBatchProvider:
                     for row in pq.read_table(source).to_pylist():
                         day = row["trade_date"]
                         if CoverageCell(capability, day, None) in allowed:
-                            if day in rows and rows[day] != row:
-                                raise ValueError("conflicting calendar rows")
+                            if day in rows:
+                                previous = rows[day]
+                                if previous.keys() != row.keys() or any(
+                                    type(previous[key]) is not type(value)
+                                    or not (
+                                        previous[key] == value
+                                        or (
+                                            isinstance(value, float)
+                                            and math.isnan(value)
+                                            and math.isnan(previous[key])
+                                        )
+                                    )
+                                    for key, value in row.items()
+                                ):
+                                    raise ValueError("conflicting calendar rows")
                             rows[day] = row
         for day, row in sorted(rows.items()):
             timestamp = datetime.combine(day, time.min, UTC)

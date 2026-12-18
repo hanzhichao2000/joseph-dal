@@ -102,6 +102,48 @@ def test_calendar_rejects_conflicting_known_at(tmp_path: Path, reverse: bool) ->
         list(CnequityCalendarBatchProvider.iter_events(rev, "trading_calendar"))
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "values,conflict", [((True, 1), True), ((float("nan"), float("nan")), False)]
+)
+def test_calendar_duplicate_values_across_files(
+    tmp_path: Path, reverse: bool, values: tuple, conflict: bool
+) -> None:
+    from joseph_dal_cnequity import CnequityCalendarBatchProvider
+
+    day = date(2024, 1, 2)
+    if reverse:
+        values = values[::-1]
+    paths = []
+    for index, value in enumerate(values):
+        path = tmp_path / f"calendar-{index}.parquet"
+        pq.write_table(
+            pa.table({"trade_date": [day], "is_trading": [True], "extra": [value]}), path
+        )
+        paths.append(path)
+    files = tuple(
+        RevisionFile(
+            path=p.name, size=p.stat().st_size, digest=hashlib.sha256(p.read_bytes()).hexdigest()
+        )
+        for p in paths
+    )
+    capability, schema, source = "trading_calendar", "cne-contract-0.25.0", "cnequity@0.25.0"
+    record = RevisionRecord(
+        capability_id=capability,
+        schema_version=schema,
+        source=source,
+        revision_id="r1",
+        content_digest=RevisionRecord.compute_content_digest(capability, schema, source, files),
+        files=files,
+    )
+    revision = admit_revision(tmp_path, record.to_json(), record)
+    if conflict:
+        with pytest.raises(ValueError, match="conflicting calendar rows"):
+            list(CnequityCalendarBatchProvider.iter_events(revision, capability))
+    else:
+        assert len(list(CnequityCalendarBatchProvider.iter_events(revision, capability))) == 1
+
+
 def test_calendar_allows_identical_rows(tmp_path: Path) -> None:
     from joseph_dal_cnequity import CnequityCalendarBatchProvider
 
