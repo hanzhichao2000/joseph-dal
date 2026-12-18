@@ -74,6 +74,47 @@ def _module(root: Path):
     return futures_module(admit_receipt_file(root, CnequityFuturesReader.receipt_name))
 
 
+def test_plugin_offline_declarations_register_with_runtime_registry():
+    from joseph_api.env import Registry
+    from joseph_dal_cnequity import DAL_PROVIDERS
+
+    registry = Registry()
+    for provider in DAL_PROVIDERS.values():
+        for declaration in getattr(provider, "offline_declarations", ()):
+            registry.reserve(declaration.owner, f"JOSEPH_{declaration.owner.upper()}_")
+            registry.register(declaration)
+    registry.finalize()
+
+
+@pytest.mark.parametrize(
+    "legacy", ["CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE", "CNEQUITY_FUTURES_BAR_TIMES"]
+)
+@pytest.mark.parametrize("location", ["environment", "offline_config"])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
+def test_futures_rejects_legacy_configuration(
+    tmp_path, monkeypatch, legacy, location, mixed, bound
+):
+    import joseph_dal_cnequity as plugin
+
+    from joseph_dal.exceptions import ProviderDiscoveryError
+
+    config = {}
+    if mixed:
+        config = {
+            "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+            "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": "{}",
+        }
+    module = _module(_revision(tmp_path, monkeypatch)) if bound else plugin
+    if location == "environment":
+        monkeypatch.setenv(legacy, "secret-canary")
+    else:
+        config[legacy] = "secret-canary"
+    with pytest.raises(ProviderDiscoveryError, match=legacy) as exc:
+        discover_batch_providers([module], offline_config=config)
+    assert "secret-canary" not in str(exc.value)
+
+
 def test_futures_requires_admission_and_freezes_times(tmp_path, monkeypatch):
     import joseph_dal_cnequity as plugin
 
@@ -81,8 +122,8 @@ def test_futures_requires_admission_and_freezes_times(tmp_path, monkeypatch):
 
     root = _revision(tmp_path, monkeypatch)
     config = {
-        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-        "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+        "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+        "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
     }
     name = "cnequity_futures"
     unbound = discover_batch_providers([plugin], offline_config=config)
@@ -119,8 +160,8 @@ def test_futures_batch_cold_and_warm_cache(tmp_path, monkeypatch):
     providers = discover_batch_providers(
         [_module(root)],
         offline_config={
-            "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-            "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+            "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+            "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
         },
     )
     name = "cnequity_futures"
@@ -223,8 +264,8 @@ def test_futures_batch_does_not_mix_closed_and_open_days(tmp_path, monkeypatch):
     providers = discover_batch_providers(
         [_module(root)],
         offline_config={
-            "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-03",
-            "CNEQUITY_FUTURES_BAR_TIMES": json.dumps(times),
+            "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-03",
+            "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": json.dumps(times),
         },
     )
     cells = [CoverageCell("futures_bars", date(2024, 1, day), "CFFEX.IC2401") for day in (2, 3)]
@@ -246,8 +287,8 @@ def test_futures_batch_closed_week_boundary(tmp_path, monkeypatch):
     providers = discover_batch_providers(
         [_module(root)],
         offline_config={
-            "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-03",
-            "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-03":["2024-01-03T01:00:00+00:00","2024-01-03T07:00:00+00:00"]}',
+            "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-03",
+            "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-03":["2024-01-03T01:00:00+00:00","2024-01-03T07:00:00+00:00"]}',
         },
     )
     counts = []
@@ -272,8 +313,8 @@ def test_futures_batch_uses_caller_times_for_bar_and_peek(tmp_path, monkeypatch)
     providers = discover_batch_providers(
         [_module(root)],
         offline_config={
-            "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-            "CNEQUITY_FUTURES_BAR_TIMES": json.dumps(times),
+            "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+            "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": json.dumps(times),
         },
     )
     cell = CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")
@@ -312,8 +353,8 @@ def test_futures_batch_partial_cache_overlap(tmp_path, monkeypatch):
         return discover_batch_providers(
             [_module(root)],
             offline_config={
-                "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-                "CNEQUITY_FUTURES_BAR_TIMES": times,
+                "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+                "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": times,
             },
         )
 
@@ -363,8 +404,8 @@ def test_futures_cache_distinguishes_records_with_same_content(tmp_path, monkeyp
         providers = discover_batch_providers(
             [_module(root)],
             offline_config={
-                "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-                "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+                "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+                "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
             },
         )
         return select_preflight(
@@ -407,8 +448,8 @@ def test_futures_expected_record_selects_original_root(tmp_path, monkeypatch):
         return discover_batch_providers(
             [_module(root)],
             offline_config={
-                "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-                "CNEQUITY_FUTURES_BAR_TIMES": times,
+                "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+                "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": times,
             },
         )
 
@@ -448,8 +489,8 @@ def test_futures_rejects_each_record_identity(tmp_path, monkeypatch, field, valu
 
     root = _revision(tmp_path, monkeypatch)
     config = {
-        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-        "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+        "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+        "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
     }
     providers = discover_batch_providers([_module(root)], offline_config=config)
     cell = CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")
@@ -494,10 +535,10 @@ def test_futures_requires_valid_caller_times(tmp_path, monkeypatch, times):
 
     root = _revision(tmp_path, monkeypatch)
     config = {
-        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+        "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
     }
     if times is not None:
-        config["CNEQUITY_FUTURES_BAR_TIMES"] = times
+        config["JOSEPH_CNEQUITY_FUTURES_BAR_TIMES"] = times
     providers = discover_batch_providers([_module(root)], offline_config=config)
     cell = CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")
     with pytest.raises(DalHostError):

@@ -42,6 +42,160 @@ def admitted(tmp_path: Path, capability: str, table: pa.Table, *, prefix: dict |
     return admit_revision(tmp_path, rec.to_json(), rec)
 
 
+def test_calendar_batch_discovery_preflight_scoped_stream_and_pin(tmp_path: Path) -> None:
+    import joseph_dal_cnequity
+
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+
+    d1, d2 = date(2024, 1, 1), date(2024, 1, 2)
+    rev = admitted(
+        tmp_path,
+        "trading_calendar",
+        pa.table({"trade_date": [d1, d2], "is_trading": [False, True]}),
+    )
+    (tmp_path / "trading_calendar.revision.json").write_text(rev.record.to_json())
+    provider = joseph_dal_cnequity.DAL_PROVIDERS["cnequity_calendar"]
+    registrations = discover_batch_providers(
+        [joseph_dal_cnequity], trusted_local_providers={"cnequity_calendar": provider}
+    )
+    cell = CoverageCell("trading_calendar", d2, None)
+    with pytest.raises(ValueError, match="expected record"):
+        select_preflight(
+            {cell}, ["cnequity_calendar"], registrations, work_dir=tmp_path, revisions=(tmp_path,)
+        )
+    _, result = select_preflight(
+        {cell},
+        ["cnequity_calendar"],
+        registrations,
+        work_dir=tmp_path,
+        revisions=(tmp_path,),
+        expected_record=rev.record,
+    )
+    assert result.manifest["status"] == "success"
+    rows = list(provider.iter_events_scoped(rev, "trading_calendar", cells=frozenset({cell})))
+    assert len(rows) == 1 and rows[0][0] == cell and rows[0][2]["is_trading"] is True
+    with pytest.raises(RevisionVerificationError):
+        select_preflight(
+            {cell},
+            ["cnequity_calendar"],
+            registrations,
+            work_dir=tmp_path,
+            revisions=(tmp_path,),
+            expected_record=rev.record.model_copy(update={"source": "wrong"}),
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_calendar_rejects_conflicting_known_at(tmp_path: Path, reverse: bool) -> None:
+    from joseph_dal_cnequity import CnequityCalendarBatchProvider
+
+    day = date(2024, 1, 2)
+    known = ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"]
+    if reverse:
+        known.reverse()
+    rev = admitted(
+        tmp_path,
+        "trading_calendar",
+        pa.table({"trade_date": [day, day], "is_trading": [True, True], "known_at": known}),
+    )
+    with pytest.raises(ValueError, match="conflicting calendar rows"):
+        list(CnequityCalendarBatchProvider.iter_events(rev, "trading_calendar"))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "values,conflict", [((True, 1), True), ((float("nan"), float("nan")), False)]
+)
+def test_calendar_duplicate_values_across_files(
+    tmp_path: Path, reverse: bool, values: tuple, conflict: bool
+) -> None:
+    from joseph_dal_cnequity import CnequityCalendarBatchProvider
+
+    day = date(2024, 1, 2)
+    if reverse:
+        values = values[::-1]
+    paths = []
+    for index, value in enumerate(values):
+        path = tmp_path / f"calendar-{index}.parquet"
+        pq.write_table(
+            pa.table({"trade_date": [day], "is_trading": [True], "extra": [value]}), path
+        )
+        paths.append(path)
+    files = tuple(
+        RevisionFile(
+            path=p.name, size=p.stat().st_size, digest=hashlib.sha256(p.read_bytes()).hexdigest()
+        )
+        for p in paths
+    )
+    capability, schema, source = "trading_calendar", "cne-contract-0.25.0", "cnequity@0.25.0"
+    record = RevisionRecord(
+        capability_id=capability,
+        schema_version=schema,
+        source=source,
+        revision_id="r1",
+        content_digest=RevisionRecord.compute_content_digest(capability, schema, source, files),
+        files=files,
+    )
+    revision = admit_revision(tmp_path, record.to_json(), record)
+    if conflict:
+        with pytest.raises(ValueError, match="conflicting calendar rows"):
+            list(CnequityCalendarBatchProvider.iter_events(revision, capability))
+    else:
+        assert len(list(CnequityCalendarBatchProvider.iter_events(revision, capability))) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("values", [([True], [False]), ({"value": True}, {"value": False})])
+def test_calendar_preflight_rejects_nested_fields(
+    tmp_path: Path, reverse: bool, values: tuple
+) -> None:
+    import joseph_dal_cnequity
+
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+    from joseph_dal.exceptions import DalHostError
+
+    day = date(2024, 1, 2)
+    if reverse:
+        values = values[::-1]
+    revision = admitted(
+        tmp_path,
+        "trading_calendar",
+        pa.table({"trade_date": [day, day], "is_trading": [True, True], "extra": values}),
+    )
+    (tmp_path / "trading_calendar.revision.json").write_text(revision.record.to_json())
+    provider = joseph_dal_cnequity.CnequityCalendarBatchProvider
+    registrations = discover_batch_providers(
+        [joseph_dal_cnequity], trusted_local_providers={"cnequity_calendar": provider}
+    )
+    with pytest.raises(DalHostError, match="failed coverage check \\(ValueError\\)"):
+        select_preflight(
+            {CoverageCell("trading_calendar", day, None)},
+            ["cnequity_calendar"],
+            registrations,
+            work_dir=tmp_path,
+            revisions=(tmp_path,),
+            expected_record=revision.record,
+        )
+
+
+def test_calendar_allows_identical_rows(tmp_path: Path) -> None:
+    from joseph_dal_cnequity import CnequityCalendarBatchProvider
+
+    day = date(2024, 1, 2)
+    rev = admitted(
+        tmp_path,
+        "trading_calendar",
+        pa.table(
+            {
+                "trade_date": [day, day],
+                "is_trading": [True, True],
+                "known_at": ["2024-01-01T00:00:00Z"] * 2,
+            }
+        ),
+    )
+    assert len(list(CnequityCalendarBatchProvider.iter_events(rev, "trading_calendar"))) == 1
+
+
 def test_host_preserves_interior_symbol_gap() -> None:
     day = date(2024, 1, 2)
     coverage = Coverage(

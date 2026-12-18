@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from joseph_dal.coverage import Coverage, CoverageCell
@@ -35,6 +36,9 @@ def extract_coverage(revision: AdmittedRevision) -> Coverage:
     for path in parquet_files:
         with revision.open_verified(path) as source:
             parquet = pq.ParquetFile(source)
+            for field in parquet.schema_arrow:
+                if pa.types.is_nested(field.type):
+                    raise ValueError(f"calendar fields must be scalar: {field.name}")
             for batch in parquet.iter_batches(columns=["trade_date", "is_trading"]):
                 for day, flag in zip(
                     batch.column(0).to_pylist(), batch.column(1).to_pylist(), strict=True

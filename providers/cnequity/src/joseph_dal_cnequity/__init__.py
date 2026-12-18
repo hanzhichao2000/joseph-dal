@@ -13,6 +13,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -30,6 +31,8 @@ from joseph_dal import verify_revision
 from joseph_dal.protocols import CapabilityDeclaration, ReplayPolicy, Transport, Window
 from joseph_dal.verify import admit_receipt_file
 
+from .coverage import extract_coverage
+from .derived_file import DerivedDailyBarsProvider, ExperimentalExecutionCostsProvider
 from .etf import ETF_CAPABILITY, ETF_SCHEMA, EtfBundleConfig, stage_etf_bundle
 from .etf_replay import CnequityEtfDecoder
 from .futures import CnequityFuturesBatchProvider
@@ -93,7 +96,83 @@ class CnequityEtfBatchProvider(CnequityEtfDecoder):
     )
 
 
+class CnequityCalendarBatchProvider:
+    provider_id = "cnequity_calendar"
+    requires_expected_record = True
+    single_revision = True
+    transports: tuple[Transport, ...] = ("file",)
+    receipt_name = "trading_calendar.revision.json"
+    capabilities = (
+        CapabilityDeclaration(
+            capability_id=_CALENDAR,
+            schema_version=_SCHEMA_VERSION,
+            source="cnequity@0.25.0",
+            history_mode="by_date",
+        ),
+    )
+    coverage = staticmethod(extract_coverage)
+    closed_week_before = staticmethod(CnequityEtfDecoder.closed_week_before)
+
+    @staticmethod
+    def compatible(revision: Any) -> bool:
+        record = revision.record
+        return (record.capability_id, record.schema_version, record.source) == (
+            _CALENDAR,
+            _SCHEMA_VERSION,
+            "cnequity@0.25.0",
+        )
+
+    @staticmethod
+    def iter_events(revision: Any, capability: str) -> Any:
+        yield from CnequityCalendarBatchProvider.iter_events_scoped(
+            revision, capability, cells=extract_coverage(revision).cells
+        )
+
+    @staticmethod
+    def iter_events_scoped(revision: Any, capability: str, *, cells: Any) -> Any:
+        from datetime import UTC, time
+
+        from joseph_dal.coverage import CoverageCell
+
+        if capability != _CALENDAR:
+            raise ValueError("calendar capability mismatch")
+        allowed = cells & extract_coverage(revision).cells
+        rows: dict[date, dict[str, Any]] = {}
+        for entry in revision.record.files:
+            if entry.path.endswith(".parquet"):
+                with revision.open_verified(entry.path) as source:
+                    for row in pq.read_table(source).to_pylist():
+                        day = row["trade_date"]
+                        if CoverageCell(capability, day, None) in allowed:
+                            if day in rows:
+                                previous = rows[day]
+                                if previous.keys() != row.keys() or any(
+                                    type(previous[key]) is not type(value)
+                                    or not (
+                                        previous[key] == value
+                                        or (
+                                            isinstance(value, float)
+                                            and math.isnan(value)
+                                            and math.isnan(previous[key])
+                                        )
+                                    )
+                                    for key, value in row.items()
+                                ):
+                                    raise ValueError("conflicting calendar rows")
+                            rows[day] = row
+        for day, row in sorted(rows.items()):
+            timestamp = datetime.combine(day, time.min, UTC)
+            yield (
+                CoverageCell(capability, day, None),
+                timestamp,
+                {**row, "day": day, "timestamp": timestamp},
+            )
+
+
 DAL_PROVIDERS = {
+    "derived_daily_bars": DerivedDailyBarsProvider,
+    "experimental_execution_costs": ExperimentalExecutionCostsProvider,
+    "cnequity_calendar": CnequityCalendarBatchProvider,
     "cnequity_etf": CnequityEtfBatchProvider,
     "cnequity_futures": CnequityFuturesBatchProvider,
     "cnequity_index_constituents": CnequityIndexConstituentsProvider,

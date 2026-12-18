@@ -9,6 +9,12 @@ Quickstart is available in the public documentation repository.
 
 Providers ship as separate plugins (e.g. `dal-cnequity`).
 
+The cnequity plugin also registers file-only `derived_daily_bars` and
+`experimental_execution_costs` providers. Both require independently supplied expected revision
+records. The daily cash-universe declaration is limited to `SSE.510050`; these files are derived
+experimental inputs, not a general ETF catalogue. A replay must document its own availability,
+corporate-action and cost assumptions: synthetic execution costs are not historical fee evidence.
+
 The cnequity provider publishes futures exports as revision files without normalizing rows to
 `Bar`. Source fields, including open interest and settlement fields when supplied, remain in
 the exported files.
@@ -26,7 +32,8 @@ calendar's known start, not a measurement of data completeness in the prefix.
 The `trading_calendar` export has no fixed start date. Its receipt records the requested window;
 actual coverage comes from the dates in its verified revision files. Ordinary exports allow gaps;
 `exact_calendar=True` requires every calendar day in the window, while `allow_partial=True`
-permits gaps for acquisition. Empty exports fail.
+permits gaps for acquisition. Empty exports fail. The batch calendar provider accepts only scalar
+fields; preflight rejects nested fields.
 
 The `industry_members` capability is a sparse industry-mapping snapshot: the lake currently has
 only a single snapshot and no historical month-end coverage is promised. A window is optional and
@@ -355,6 +362,10 @@ orphans requiring separately controlled cleanup.
 
 ## Configured batch providers
 
+`discover_batch_providers(..., provider_ids={...})` limits discovery and validation to the selected
+provider IDs; omitting `provider_ids` discovers every registered provider. Callers must check that
+all requested IDs were discovered.
+
 `discover_batch_providers(..., offline_config=values)` snapshots a caller-resolved mapping for
 file-only providers implementing `offline_session`. Providers declare settings as a nonempty tuple of
 `joseph_api.env.Declaration` objects in `offline_declarations`; names must contain only uppercase
@@ -386,8 +397,8 @@ revision = admit_receipt_file(root, "futures_bars.revision.json")
 providers = discover_batch_providers(
     [futures_module(revision)],
     offline_config={
-        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-        "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+        "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+        "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
     },
 )
 ```

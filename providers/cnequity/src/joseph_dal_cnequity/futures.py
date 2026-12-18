@@ -210,11 +210,11 @@ class CnequityFuturesBatchProvider:
 
     A shared cache may contain many revisions, but only the admitted source's exact
     record is eligible. Supply UTC bar boundaries per requested date using the
-    required JSON mapping CNEQUITY_FUTURES_BAR_TIMES; no market clock is inferred.
+    required JSON mapping JOSEPH_CNEQUITY_FUTURES_BAR_TIMES; no market clock is inferred.
     Use select_preflight(expected_record=...) to additionally pin that record.
 
-    CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE is an ISO date,
-    and CNEQUITY_FUTURES_BAR_TIMES maps each requested ISO date to its UTC
+    JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE is an ISO date,
+    and JOSEPH_CNEQUITY_FUTURES_BAR_TIMES maps each requested ISO date to its UTC
     start and end, for example::
 
         {"2024-01-02": ["2024-01-02T01:00:00+00:00", "2024-01-02T07:00:00+00:00"]}
@@ -226,6 +226,10 @@ class CnequityFuturesBatchProvider:
     """
 
     single_revision = True
+    rejected_environment_names = (
+        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE",
+        "CNEQUITY_FUTURES_BAR_TIMES",
+    )
     provider_id = "cnequity_futures"
     transports = ("file",)
     receipt_name = CnequityFuturesReader.receipt_name
@@ -238,8 +242,10 @@ class CnequityFuturesBatchProvider:
         ),
     )
     offline_declarations = (
-        Declaration(owner=provider_id, name="CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE", required=True),
-        Declaration(owner=provider_id, name="CNEQUITY_FUTURES_BAR_TIMES", required=True),
+        Declaration(
+            owner=provider_id, name="JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE", required=True
+        ),
+        Declaration(owner=provider_id, name="JOSEPH_CNEQUITY_FUTURES_BAR_TIMES", required=True),
     )
 
     @staticmethod
@@ -261,12 +267,12 @@ def futures_module(revision: AdmittedRevision) -> ModuleType:
                     datetime.fromisoformat(pair[0]),
                     datetime.fromisoformat(pair[1]),
                 )
-                for day, pair in json.loads(values["CNEQUITY_FUTURES_BAR_TIMES"]).items()
+                for day, pair in json.loads(values["JOSEPH_CNEQUITY_FUTURES_BAR_TIMES"]).items()
             }
             return _FuturesSession(
                 record,
                 lambda: revision,
-                date.fromisoformat(values["CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE"]),
+                date.fromisoformat(values["JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE"]),
                 MappingProxyType(times),
             )
 

@@ -180,14 +180,17 @@ def discover_batch_providers(
     explicit: Mapping[str, str] | None = None,
     controlled: bool = False,
     offline_config: Mapping[str, str] | None = None,
+    provider_ids: set[str] | frozenset[str] | None = None,
 ) -> dict[str, BatchProviderRegistration]:
-    """Read selected modules' DAL_PROVIDERS mappings without activating providers."""
+    """Read module registrations without activation, optionally selecting provider IDs."""
     exports: dict[str, type[Any]] = {}
     for module in modules:
         entries = vars(module).get("DAL_PROVIDERS", {})
         if not isinstance(entries, Mapping):
             raise ProviderDiscoveryError(f"{module.__name__!r} DAL_PROVIDERS must be a mapping")
         for name, provider in entries.items():
+            if provider_ids is not None and name not in provider_ids:
+                continue
             _validate_provider_id(name)
             if name in exports:
                 raise ProviderDiscoveryError(f"conflicting batch provider registration {name!r}")
