@@ -105,6 +105,49 @@ def test_pinned_scoped_file_provider(tmp_path, provider_id, capability, source, 
 
 
 @pytest.mark.parametrize(
+    "field,value,valid",
+    [
+        ("split", True, False),
+        ("dividend", False, False),
+        ("split", 1, True),
+        ("split", 1.0, True),
+        ("dividend", 0, True),
+        ("dividend", 0.0, True),
+    ],
+)
+def test_daily_adjustment_types(field, value, valid):
+    from types import SimpleNamespace
+
+    from joseph_dal_cnequity.derived_file import DerivedDailyBarsProvider
+
+    row = {
+        "day": "2001-01-02",
+        "subject": "SYNTHETIC.A",
+        "symbol": "SYNTHETIC.A",
+        "asset_type": "ETF",
+        "timestamp": "2001-01-02T15:00:00+08:00",
+        "known_at": "2001-01-02T15:00:00+08:00",
+        "close": 12.5,
+        "volume": 1000,
+        "tradable": True,
+        "split": 1,
+        "dividend": 0,
+    }
+    row[field] = value
+    revision = SimpleNamespace(
+        record=SimpleNamespace(
+            capability_id="daily_bars", schema_version="1", source="derived-file"
+        ),
+        read_bytes=lambda _: json.dumps([row]).encode(),
+    )
+    if valid:
+        assert DerivedDailyBarsProvider.coverage(revision).cells
+    else:
+        with pytest.raises(ValueError, match="invalid daily row"):
+            DerivedDailyBarsProvider.coverage(revision)
+
+
+@pytest.mark.parametrize(
     "capability,provider_id,source",
     [
         ("daily_bars", "derived_daily_bars", "derived-file"),

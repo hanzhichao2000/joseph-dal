@@ -85,6 +85,41 @@ def test_calendar_batch_discovery_preflight_scoped_stream_and_pin(tmp_path: Path
         )
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_calendar_rejects_conflicting_known_at(tmp_path: Path, reverse: bool) -> None:
+    from joseph_dal_cnequity import CnequityCalendarBatchProvider
+
+    day = date(2024, 1, 2)
+    known = ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"]
+    if reverse:
+        known.reverse()
+    rev = admitted(
+        tmp_path,
+        "trading_calendar",
+        pa.table({"trade_date": [day, day], "is_trading": [True, True], "known_at": known}),
+    )
+    with pytest.raises(ValueError, match="conflicting calendar rows"):
+        list(CnequityCalendarBatchProvider.iter_events(rev, "trading_calendar"))
+
+
+def test_calendar_allows_identical_rows(tmp_path: Path) -> None:
+    from joseph_dal_cnequity import CnequityCalendarBatchProvider
+
+    day = date(2024, 1, 2)
+    rev = admitted(
+        tmp_path,
+        "trading_calendar",
+        pa.table(
+            {
+                "trade_date": [day, day],
+                "is_trading": [True, True],
+                "known_at": ["2024-01-01T00:00:00Z"] * 2,
+            }
+        ),
+    )
+    assert len(list(CnequityCalendarBatchProvider.iter_events(rev, "trading_calendar"))) == 1
+
+
 def test_host_preserves_interior_symbol_gap() -> None:
     day = date(2024, 1, 2)
     coverage = Coverage(

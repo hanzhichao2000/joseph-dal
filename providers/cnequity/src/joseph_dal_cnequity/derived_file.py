@@ -75,7 +75,9 @@ class _FileProvider:
                     or known > timestamp
                     or timestamp.date() != day
                     or type(row["tradable"]) is not bool
+                    or type(row["split"]) not in (int, float)
                     or row["split"] != 1
+                    or type(row["dividend"]) not in (int, float)
                     or row["dividend"] != 0
                     or any(
                         type(row[k]) not in (int, float) or not math.isfinite(row[k])

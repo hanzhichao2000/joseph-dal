@@ -136,13 +136,15 @@ class CnequityCalendarBatchProvider:
         if capability != _CALENDAR:
             raise ValueError("calendar capability mismatch")
         allowed = cells & extract_coverage(revision).cells
-        rows = {}
+        rows: dict[date, dict[str, Any]] = {}
         for entry in revision.record.files:
             if entry.path.endswith(".parquet"):
                 with revision.open_verified(entry.path) as source:
                     for row in pq.read_table(source).to_pylist():
                         day = row["trade_date"]
                         if CoverageCell(capability, day, None) in allowed:
+                            if day in rows and rows[day] != row:
+                                raise ValueError("conflicting calendar rows")
                             rows[day] = row
         for day, row in sorted(rows.items()):
             timestamp = datetime.combine(day, time.min, UTC)
