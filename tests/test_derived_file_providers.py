@@ -19,20 +19,20 @@ from joseph_dal.exceptions import RevisionVerificationError
             "derived-file",
             [
                 {
-                    "day": "2026-03-06",
-                    "subject": "SSE.510050",
-                    "symbol": "SSE.510050",
+                    "day": "2001-01-02",
+                    "subject": "SYNTHETIC.A",
+                    "symbol": "SYNTHETIC.A",
                     "asset_type": "ETF",
-                    "timestamp": "2026-03-06T15:00:00+08:00",
-                    "known_at": "2026-03-06T15:00:00+08:00",
-                    "close": 3.068,
-                    "volume": 601413989,
+                    "timestamp": "2001-01-02T15:00:00+08:00",
+                    "known_at": "2001-01-02T15:00:00+08:00",
+                    "close": 12.5,
+                    "volume": 1000,
                     "tradable": True,
                     "split": 1,
                     "dividend": 0,
                 }
             ],
-            "SSE.510050",
+            "SYNTHETIC.A",
         ),
         (
             "experimental_execution_costs",
@@ -40,9 +40,9 @@ from joseph_dal.exceptions import RevisionVerificationError
             "experimental-fixed-cost",
             [
                 {
-                    "symbol": "SSE.510050",
-                    "trading_date": "2026-03-06",
-                    "known_at": "2026-03-06T00:00:00+08:00",
+                    "symbol": "SYNTHETIC.A",
+                    "trading_date": "2001-01-02",
+                    "known_at": "2001-01-02T00:00:00+08:00",
                     "rate": 0.0005,
                     "fixed_per_lot": 0,
                     "multiplier": 1,
@@ -72,7 +72,7 @@ def test_pinned_scoped_file_provider(tmp_path, provider_id, capability, source, 
     registrations = discover_batch_providers(
         [joseph_dal_cnequity], trusted_local_providers={provider_id: provider}
     )
-    demand = {CoverageCell(capability, date(2026, 3, 6), symbol)}
+    demand = {CoverageCell(capability, date(2001, 1, 2), symbol)}
     with pytest.raises(ValueError, match="expected record"):
         select_preflight(
             demand, [provider_id], registrations, work_dir=tmp_path, revisions=(tmp_path,)
