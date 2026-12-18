@@ -386,8 +386,8 @@ revision = admit_receipt_file(root, "futures_bars.revision.json")
 providers = discover_batch_providers(
     [futures_module(revision)],
     offline_config={
-        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
-        "CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
+        "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+        "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
     },
 )
 ```
