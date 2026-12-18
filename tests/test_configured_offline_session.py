@@ -106,6 +106,28 @@ def test_conflicting_offline_declarations_fail_before_session_construction():
         discover_batch_providers([module])
 
 
+def test_discovery_filters_unselected_provider_before_declaration_validation():
+    class First:
+        provider_id = "first"
+        transports = ("file",)
+        capabilities = ()
+        offline_declarations = (Declaration(owner="first", name="JOSEPH_TEST_VALUE"),)
+
+    class Second:
+        provider_id = "second"
+        transports = ("file",)
+        capabilities = ()
+        offline_declarations = (Declaration(owner="second", name="JOSEPH_TEST_VALUE"),)
+
+    module = ModuleType("plugin")
+    module.DAL_PROVIDERS = {"first": First, "second": Second}
+    assert set(discover_batch_providers([module], provider_ids={"first"})) == {"first"}
+    with pytest.raises(ProviderDiscoveryError, match="JOSEPH_TEST_VALUE"):
+        discover_batch_providers([module], provider_ids={"first", "second"})
+    with pytest.raises(ProviderDiscoveryError, match="JOSEPH_TEST_VALUE"):
+        discover_batch_providers([module])
+
+
 def test_missing_declared_field_fails_safely_before_file_access(tmp_path):
     class Provider:
         provider_id = "configured"

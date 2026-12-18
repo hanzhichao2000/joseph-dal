@@ -355,6 +355,10 @@ orphans requiring separately controlled cleanup.
 
 ## Configured batch providers
 
+`discover_batch_providers(..., provider_ids={...})` limits discovery and validation to the selected
+provider IDs; omitting `provider_ids` discovers every registered provider. Callers must check that
+all requested IDs were discovered.
+
 `discover_batch_providers(..., offline_config=values)` snapshots a caller-resolved mapping for
 file-only providers implementing `offline_session`. Providers declare settings as a nonempty tuple of
 `joseph_api.env.Declaration` objects in `offline_declarations`; names must contain only uppercase
