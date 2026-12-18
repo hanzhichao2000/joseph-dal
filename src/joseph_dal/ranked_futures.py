@@ -403,6 +403,12 @@ def point_in_time_window(
         market = markets.get(day)
         if market is None:
             raise RankedFuturesError(day, "missing_session")
+        if (
+            not isinstance(market.cutoff, datetime)
+            or market.cutoff.utcoffset() is None
+            or market.cutoff.date() != market.day
+        ):
+            raise RankedFuturesError(market.day, "invalid_cutoff")
         mapping = contract_products.get(day)
         if mapping is None:
             raise RankedFuturesError(day, "contract_mapping")

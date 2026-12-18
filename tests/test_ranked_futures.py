@@ -470,7 +470,14 @@ def test_point_in_time_window_keeps_signal_and_physical_price_separate():
             for day in (FRI, MON)
         },
     )
+    assert tuple(decision.day for decision in result.window.decisions) == (FRI, MON)
+    assert tuple(decision.bar for decision in result.window.decisions) == (
+        days[FRI].bars[0],
+        days[MON].bars[1],
+    )
     assert result.window.values[0][3] == 150
+    assert result.window.values[0][3] != result.window.decisions[0].bar.close
+    assert result.window.values[1][3] == result.window.decisions[1].bar.close == 165
     assert result.physical_bar == days[MON].bars[1]
     assert result.available_after == days[MON].cutoff
     days[TUE] = market(TUE, (400, 100), (120, 180))
@@ -503,6 +510,22 @@ def test_point_in_time_window_keeps_signal_and_physical_price_separate():
     )
     assert raw.window.values[0][3] == 100
     assert raw.physical_bar.close == 165
+
+
+@pytest.mark.parametrize("rule", ["raw", "ratio"])
+@pytest.mark.parametrize(
+    "cutoff",
+    [None, "bad", datetime(2024, 1, 5, 18), datetime(2024, 1, 6, 18, tzinfo=UTC)],
+)
+def test_point_in_time_rejects_invalid_cutoff_before_mapping(rule, cutoff):
+    data = replace(market(), cutoff=cutoff)
+    mapping = ranked_futures.ContractMapping({"A1": "A", "A2": "A"}, market().cutoff, "b" * 64)
+    with pytest.raises(RankedFuturesError, match="invalid_cutoff") as exc:
+        ranked_futures.point_in_time_window(
+            (FRI,), {FRI: data}, 1, rule=rule, contract_products={FRI: mapping}
+        )
+    assert exc.value.day == FRI
+    assert exc.value.reason == "invalid_cutoff"
 
 
 @pytest.mark.parametrize("rule", ["raw", "ratio"])
