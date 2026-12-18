@@ -7,6 +7,7 @@ the source pins, units and calendar. No provider or Universe selector is invoked
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from itertools import pairwise
 from math import isfinite
 from re import compile
 from typing import Literal
@@ -91,6 +92,21 @@ class ContinuousWindow:
     decisions: tuple[Decision, ...]
     rolls: tuple[Roll, ...]
     roll_basis: _RollBasis = "switch_close"
+
+
+@dataclass(frozen=True)
+class ContractMapping:
+    products: Mapping[str, str]
+    known_at: datetime | None
+    source_digest: str
+
+
+@dataclass(frozen=True)
+class PointInTimeWindow:
+    window: ContinuousWindow
+    physical_bar: ContractBar
+    available_after: datetime
+    rule: Literal["ratio", "raw"]
 
 
 class RankedFuturesError(ValueError):
@@ -360,3 +376,55 @@ def continuous_window(
     return ContinuousWindow(
         tuple(reversed(values)), tuple(decisions), tuple(rolls.values()), roll_basis
     )
+
+
+def point_in_time_window(
+    sessions: Sequence[date],
+    markets: Mapping[date, MarketDay],
+    rank: int,
+    *,
+    rule: Literal["ratio", "raw"],
+    contract_products: Mapping[date, ContractMapping],
+) -> PointInTimeWindow:
+    """Build only through the supplied decision day; raw retains roll jumps.
+
+    The caller supplies a complete calendar and verified product-to-contract rosters.
+    Results are available only after the final cutoff and are not execution prices.
+    """
+    if rule not in ("ratio", "raw"):
+        raise ValueError("unknown rule")
+    if not sessions:
+        raise ValueError("empty session calendar")
+    for prior_day, next_day in pairwise(sessions):
+        if next_day <= prior_day:
+            raise RankedFuturesError(next_day, "broken_sessions")
+    bounded = {}
+    for day in sessions:
+        market = markets.get(day)
+        if market is None:
+            raise RankedFuturesError(day, "missing_session")
+        mapping = contract_products.get(day)
+        if mapping is None:
+            raise RankedFuturesError(day, "contract_mapping")
+        _check_source(market, mapping.source_digest, mapping.known_at)
+        for contract in market.roster:
+            if mapping.products.get(contract.symbol) != market.product:
+                raise RankedFuturesError(day, "contract_mapping", contract.symbol)
+        bounded[day] = market
+    if rule == "ratio":
+        window = continuous_window(sessions, bounded, rank)
+    else:
+        decisions: list[Decision] = []
+        for day in sessions:
+            if decisions and day <= decisions[-1].day:
+                raise RankedFuturesError(day, "broken_sessions")
+            market = bounded[day]
+            if market.day != day:
+                raise RankedFuturesError(day, "wrong_day")
+            current = rank_turnover(market, rank)
+            if decisions:
+                validate_listings(decisions[-1], current)
+            decisions.append(current)
+        window = ContinuousWindow(tuple(_prices(d, 1.0) for d in decisions), tuple(decisions), ())
+    decision = window.decisions[-1]
+    return PointInTimeWindow(window, decision.bar, decision.cutoff, rule)

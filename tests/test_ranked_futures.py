@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 
 import pytest
 
+from joseph_dal import ranked_futures
 from joseph_dal.ranked_futures import (
     Contract,
     ContractBar,
@@ -452,3 +453,173 @@ def test_bridge_rejects_nonfinite_ratio():
     days[FRI] = edit_bar(days[FRI], 0, close=1e-308)
     with pytest.raises(RankedFuturesError, match="invalid_ratio"):
         bridged(days)
+
+
+def test_point_in_time_window_keeps_signal_and_physical_price_separate():
+    assert hasattr(ranked_futures, "point_in_time_window")
+    days = {FRI: market(), MON: market(MON, (100, 300), (110, 165))}
+    result = ranked_futures.point_in_time_window(
+        (FRI, MON),
+        days,
+        1,
+        rule="ratio",
+        contract_products={
+            day: ranked_futures.ContractMapping(
+                {"A1": "A", "A2": "A"}, market(day).cutoff, "b" * 64
+            )
+            for day in (FRI, MON)
+        },
+    )
+    assert result.window.values[0][3] == 150
+    assert result.physical_bar == days[MON].bars[1]
+    assert result.available_after == days[MON].cutoff
+    days[TUE] = market(TUE, (400, 100), (120, 180))
+    assert (
+        ranked_futures.point_in_time_window(
+            (FRI, MON),
+            days,
+            1,
+            rule="ratio",
+            contract_products={
+                day: ranked_futures.ContractMapping(
+                    {"A1": "A", "A2": "A"}, market(day).cutoff, "b" * 64
+                )
+                for day in (FRI, MON)
+            },
+        )
+        == result
+    )
+    raw = ranked_futures.point_in_time_window(
+        (FRI, MON),
+        days,
+        1,
+        rule="raw",
+        contract_products={
+            day: ranked_futures.ContractMapping(
+                {"A1": "A", "A2": "A"}, market(day).cutoff, "b" * 64
+            )
+            for day in (FRI, MON)
+        },
+    )
+    assert raw.window.values[0][3] == 100
+    assert raw.physical_bar.close == 165
+
+
+@pytest.mark.parametrize("rule", ["raw", "ratio"])
+def test_point_in_time_rejects_missing_and_inconsistent_inputs(rule):
+    days = {FRI: market(), MON: market(MON)}
+    days[MON] = replace(days[MON], bars=days[MON].bars[:1])
+    with pytest.raises(RankedFuturesError, match="missing_bar"):
+        ranked_futures.point_in_time_window(
+            (FRI, MON),
+            days,
+            1,
+            rule=rule,
+            contract_products={
+                day: ranked_futures.ContractMapping(
+                    {"A1": "A", "A2": "A"}, market(day).cutoff, "b" * 64
+                )
+                for day in (FRI, MON)
+            },
+        )
+    days[MON] = replace(market(MON), product="B")
+    with pytest.raises(RankedFuturesError, match="contract_mapping"):
+        ranked_futures.point_in_time_window(
+            (FRI, MON),
+            days,
+            1,
+            rule=rule,
+            contract_products={
+                day: ranked_futures.ContractMapping(
+                    {"A1": "A", "A2": "A"}, market(day).cutoff, "b" * 64
+                )
+                for day in (FRI, MON)
+            },
+        )
+    days[MON] = market(MON)
+    with pytest.raises(RankedFuturesError, match="missing_session"):
+        ranked_futures.point_in_time_window(
+            (FRI, MON, TUE),
+            days,
+            1,
+            rule=rule,
+            contract_products={
+                day: ranked_futures.ContractMapping(
+                    {"A1": "A", "A2": "A"}, market(day).cutoff, "b" * 64
+                )
+                for day in (FRI, MON)
+            },
+        )
+
+
+@pytest.mark.parametrize("rule", ["raw", "ratio"])
+def test_point_in_time_never_enumerates_or_reads_future_markets(rule):
+    from collections.abc import Mapping
+
+    class GuardedMarkets(Mapping):
+        def __getitem__(self, key):
+            assert key <= MON, "future bar accessed"
+            return {FRI: market(), MON: market(MON, (100, 300), (110, 165))}[key]
+
+        def __iter__(self):
+            pytest.fail("market keys enumerated")
+
+        def __len__(self):
+            raise AssertionError("market keys counted")
+
+    class GuardedMappings(GuardedMarkets):
+        def __getitem__(self, key):
+            assert key <= MON, "future mapping accessed"
+            return ranked_futures.ContractMapping(
+                {"A1": "A", "A2": "A"}, market(key).cutoff, "b" * 64
+            )
+
+    result = ranked_futures.point_in_time_window(
+        (FRI, MON),
+        GuardedMarkets(),
+        1,
+        rule=rule,
+        contract_products=GuardedMappings(),
+    )
+    assert result.physical_bar.symbol == "A2"
+
+
+@pytest.mark.parametrize("mapping", [{"A1": "A"}, {"A1": "A", "A2": "B"}])
+def test_point_in_time_rejects_unmapped_or_conflicting_contracts(mapping):
+    with pytest.raises(RankedFuturesError, match="contract_mapping"):
+        ranked_futures.point_in_time_window(
+            (FRI,),
+            {FRI: market()},
+            1,
+            rule="raw",
+            contract_products={
+                FRI: ranked_futures.ContractMapping(mapping, market().cutoff, "b" * 64)
+            },
+        )
+
+
+def test_point_in_time_rejects_unordered_sessions_before_reading_future():
+    class Guarded(dict):
+        def get(self, key, default=None):
+            assert key <= MON, "future access"
+            return super().get(key, default)
+
+    with pytest.raises(RankedFuturesError, match="broken_sessions"):
+        ranked_futures.point_in_time_window(
+            (FRI, TUE, MON),
+            Guarded({FRI: market(), MON: market(MON)}),
+            1,
+            rule="raw",
+            contract_products={},
+        )
+
+
+def test_point_in_time_rejects_mapping_not_known_at_decision():
+    assert hasattr(ranked_futures, "ContractMapping")
+    late = ranked_futures.ContractMapping(
+        {"A1": "A", "A2": "A"}, market().cutoff + timedelta(seconds=1), "b" * 64
+    )
+    with pytest.raises(RankedFuturesError, match="late"):
+        ranked_futures.point_in_time_window(
+            (FRI,), {FRI: market()}, 1, rule="raw", contract_products={FRI: late}
+        )
