@@ -42,6 +42,49 @@ def admitted(tmp_path: Path, capability: str, table: pa.Table, *, prefix: dict |
     return admit_revision(tmp_path, rec.to_json(), rec)
 
 
+def test_calendar_batch_discovery_preflight_scoped_stream_and_pin(tmp_path: Path) -> None:
+    import joseph_dal_cnequity
+
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+
+    d1, d2 = date(2024, 1, 1), date(2024, 1, 2)
+    rev = admitted(
+        tmp_path,
+        "trading_calendar",
+        pa.table({"trade_date": [d1, d2], "is_trading": [False, True]}),
+    )
+    (tmp_path / "trading_calendar.revision.json").write_text(rev.record.to_json())
+    provider = joseph_dal_cnequity.DAL_PROVIDERS["cnequity_calendar"]
+    registrations = discover_batch_providers(
+        [joseph_dal_cnequity], trusted_local_providers={"cnequity_calendar": provider}
+    )
+    cell = CoverageCell("trading_calendar", d2, None)
+    with pytest.raises(ValueError, match="expected record"):
+        select_preflight(
+            {cell}, ["cnequity_calendar"], registrations, work_dir=tmp_path, revisions=(tmp_path,)
+        )
+    _, result = select_preflight(
+        {cell},
+        ["cnequity_calendar"],
+        registrations,
+        work_dir=tmp_path,
+        revisions=(tmp_path,),
+        expected_record=rev.record,
+    )
+    assert result.manifest["status"] == "success"
+    rows = list(provider.iter_events_scoped(rev, "trading_calendar", cells=frozenset({cell})))
+    assert len(rows) == 1 and rows[0][0] == cell and rows[0][2]["is_trading"] is True
+    with pytest.raises(RevisionVerificationError):
+        select_preflight(
+            {cell},
+            ["cnequity_calendar"],
+            registrations,
+            work_dir=tmp_path,
+            revisions=(tmp_path,),
+            expected_record=rev.record.model_copy(update={"source": "wrong"}),
+        )
+
+
 def test_host_preserves_interior_symbol_gap() -> None:
     day = date(2024, 1, 2)
     coverage = Coverage(
