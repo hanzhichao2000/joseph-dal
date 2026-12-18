@@ -86,6 +86,35 @@ def test_plugin_offline_declarations_register_with_runtime_registry():
     registry.finalize()
 
 
+@pytest.mark.parametrize(
+    "legacy", ["CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE", "CNEQUITY_FUTURES_BAR_TIMES"]
+)
+@pytest.mark.parametrize("location", ["environment", "offline_config"])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
+def test_futures_rejects_legacy_configuration(
+    tmp_path, monkeypatch, legacy, location, mixed, bound
+):
+    import joseph_dal_cnequity as plugin
+
+    from joseph_dal.exceptions import ProviderDiscoveryError
+
+    config = {}
+    if mixed:
+        config = {
+            "JOSEPH_CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE": "2024-01-08",
+            "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": "{}",
+        }
+    module = _module(_revision(tmp_path, monkeypatch)) if bound else plugin
+    if location == "environment":
+        monkeypatch.setenv(legacy, "secret-canary")
+    else:
+        config[legacy] = "secret-canary"
+    with pytest.raises(ProviderDiscoveryError, match=legacy) as exc:
+        discover_batch_providers([module], offline_config=config)
+    assert "secret-canary" not in str(exc.value)
+
+
 def test_futures_requires_admission_and_freezes_times(tmp_path, monkeypatch):
     import joseph_dal_cnequity as plugin
 

@@ -226,6 +226,10 @@ class CnequityFuturesBatchProvider:
     """
 
     single_revision = True
+    rejected_environment_names = (
+        "CNEQUITY_FUTURES_CLOSED_WEEK_BEFORE",
+        "CNEQUITY_FUTURES_BAR_TIMES",
+    )
     provider_id = "cnequity_futures"
     transports = ("file",)
     receipt_name = CnequityFuturesReader.receipt_name

@@ -91,6 +91,7 @@ class _FileProvider:
                 raise ValueError("duplicate row")
             seen.add(key)
             result.append((cell, timestamp.astimezone(UTC), row))
+        result.sort(key=lambda item: item[1])
         return result
 
     @classmethod
