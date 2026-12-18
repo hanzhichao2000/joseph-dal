@@ -32,7 +32,8 @@ calendar's known start, not a measurement of data completeness in the prefix.
 The `trading_calendar` export has no fixed start date. Its receipt records the requested window;
 actual coverage comes from the dates in its verified revision files. Ordinary exports allow gaps;
 `exact_calendar=True` requires every calendar day in the window, while `allow_partial=True`
-permits gaps for acquisition. Empty exports fail.
+permits gaps for acquisition. Empty exports fail. The batch calendar provider accepts only scalar
+fields; preflight rejects nested fields.
 
 The `industry_members` capability is a sparse industry-mapping snapshot: the lake currently has
 only a single snapshot and no historical month-end coverage is promised. A window is optional and

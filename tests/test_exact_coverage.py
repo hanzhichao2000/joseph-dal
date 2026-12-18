@@ -144,6 +144,40 @@ def test_calendar_duplicate_values_across_files(
         assert len(list(CnequityCalendarBatchProvider.iter_events(revision, capability))) == 1
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("values", [([True], [False]), ({"value": True}, {"value": False})])
+def test_calendar_preflight_rejects_nested_fields(
+    tmp_path: Path, reverse: bool, values: tuple
+) -> None:
+    import joseph_dal_cnequity
+
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+    from joseph_dal.exceptions import DalHostError
+
+    day = date(2024, 1, 2)
+    if reverse:
+        values = values[::-1]
+    revision = admitted(
+        tmp_path,
+        "trading_calendar",
+        pa.table({"trade_date": [day, day], "is_trading": [True, True], "extra": values}),
+    )
+    (tmp_path / "trading_calendar.revision.json").write_text(revision.record.to_json())
+    provider = joseph_dal_cnequity.CnequityCalendarBatchProvider
+    registrations = discover_batch_providers(
+        [joseph_dal_cnequity], trusted_local_providers={"cnequity_calendar": provider}
+    )
+    with pytest.raises(DalHostError, match="failed coverage check \\(ValueError\\)"):
+        select_preflight(
+            {CoverageCell("trading_calendar", day, None)},
+            ["cnequity_calendar"],
+            registrations,
+            work_dir=tmp_path,
+            revisions=(tmp_path,),
+            expected_record=revision.record,
+        )
+
+
 def test_calendar_allows_identical_rows(tmp_path: Path) -> None:
     from joseph_dal_cnequity import CnequityCalendarBatchProvider
 
