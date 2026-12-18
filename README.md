@@ -226,6 +226,21 @@ using the switch day's ratio. Do not enable expiry or bridge exceptions with
 this basis. The window records `roll_basis` (default `"switch_close"`), while
 each roll retains the actual overlap day. Only use adjusted prices for analysis.
 
+For point-in-time analysis use `point_in_time_window`, supplying sessions ending at
+one decision day, an explicit `rule="ratio"` or `rule="raw"`, and a dated
+`ContractMapping(products, known_at, source_digest)` for every session. The caller
+must verify that each mapping is authoritative for that day, its revision and clock,
+and that the calendar is complete; DAL checks digest format and availability and
+rejects missing or conflicting roster mappings. It cannot authenticate a source or
+find omitted sessions. Only requested dates are read. Raw retains switch jumps and
+is a diagnostic, not an adjusted series. Ratio uses the switch-close rule above.
+Recompute each historical decision window using only sessions through that decision;
+a later window's retrospectively adjusted values are not earlier signals. The output's
+`available_after` is the final cutoff; its `physical_bar` is the unadjusted selected
+contract observation, not a fill. Signals based on the cutoff cannot be used before
+it, and order timing and physical execution prices remain the caller's responsibility;
+this API does not enforce order execution.
+
 ## Universe filter prototype
 
 The separate futures filter entry point must be explicitly activated. Its `expand` accepts actual
