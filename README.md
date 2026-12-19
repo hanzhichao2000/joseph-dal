@@ -876,3 +876,42 @@ Tiingo checks all mappings and requested dates before sending the first request.
 Use distinct symbols and distinct provider tickers in a batch. Both providers
 return retrospective data. A session date, including the CNE cache comparison
 key at midnight UTC, does not establish when the close or an action was known.
+
+## Frozen daily securities
+
+The `joseph_dal_cnequity` plugin registers file-only `cnequity_daily` for
+`daily_bars` and `cnequity_calendar` for `trading_calendar`. Use
+`publish_daily_revision` and `publish_calendar_revision` from
+`joseph_dal_cnequity.daily_batch` to publish local inputs into separate revision
+folders. Pin each resulting `RevisionRecord` independently with the consuming
+configuration. These providers do not download data.
+
+Daily publication takes a CNE lake export with the `daily_bars`, `instruments`,
+`trading_calendar`, and `trading_status` datasets, a folder of archived
+announcement pages, and two caller-supplied JSON files. The metadata file declares
+`symbols` as logical-to-native identities, `halts`, `conversions`, an explicit
+`price_tolerance`, and complete `coverage` declarations for halts and conversions.
+Each coverage declaration names `start`, `end`, and `complete: true`. Each halt
+contains `symbol` and `day`; each conversion also contains `split` and `round_up`.
+The action inventory has a `symbols` object, with one entry for every declared
+symbol containing `start`, `end`, `complete: true`, an archive path within `notices/`,
+and complete `events` and `conversions` lists. Conversion entries contain `day`,
+`split`, and `round_up` and must independently agree with the metadata. Every event
+gives `record`, `ex`, `cash` per unit, and `payment`. The inventory must be prepared
+independently of the archived pages and conversion metadata: an empty list
+is an affirmative claim of checked coverage, not a default for missing evidence.
+
+The publisher checks archived distributions against the inventory, previous
+trading-session record dates, the supplied halts, conversions, listings, and every
+expected daily bar before publishing. It also checks adjusted ex-event price moves
+against the declared tolerance. Replay verifies both the revision and the caller's
+independently retained expected record outside the revision directory; aliases of
+the revision receipt are rejected. The caller is responsible for the provenance,
+completeness, and authorization of source files and declarations. A retained record
+only proves the bytes match that record. A missing action, status, or calendar source
+must not be represented as an empty complete inventory.
+
+The provider uses a fixed 15:00 Asia/Shanghai close as an offline replay assumption.
+That timestamp is not evidence of actual historical receipt or publication time.
+The declared static candidate scope and listing dates do not prove dynamic membership
+changes or authorize selling halted holdings.
