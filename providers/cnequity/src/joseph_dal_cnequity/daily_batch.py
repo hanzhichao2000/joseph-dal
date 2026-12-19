@@ -342,9 +342,21 @@ class CnequityDailyBatchProvider:
     def daily_terms(
         config: Mapping[str, Any],
     ) -> tuple[dict[str, date], dict[tuple[date, str], dict[str, Any]]]:
+        listings, events, _ = CnequityDailyBatchProvider.verified_daily_terms(config)
+        return listings, events
+
+    @staticmethod
+    def verified_daily_terms(
+        config: Mapping[str, Any],
+    ) -> tuple[dict[str, date], dict[tuple[date, str], dict[str, Any]], RevisionRecord]:
+        """Bind complete per-symbol action coverage to the admitted daily revision."""
         revision, symbols = _configured(config)
         _, listing, terms = _snapshot(revision)
-        return {s: listing[s] for s in symbols}, {k: v for k, v in terms.items() if k[1] in symbols}
+        return (
+            {s: listing[s] for s in symbols},
+            {k: v for k, v in terms.items() if k[1] in symbols},
+            revision.record,
+        )
 
     @staticmethod
     def coverage(revision: AdmittedRevision) -> Coverage:

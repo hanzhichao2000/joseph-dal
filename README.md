@@ -886,6 +886,12 @@ The `joseph_dal_cnequity` plugin registers file-only `cnequity_daily` for
 folders. Pin each resulting `RevisionRecord` independently with the consuming
 configuration. These providers do not download data.
 
+Use `verified_daily_terms(config)` to get listings, dated actions and the
+admitted daily revision record together. Coverage applies to every selected
+symbol for the record window, including symbols with no events. The provider
+checks the external pin and action inventories before returning this tuple.
+The two-value `daily_terms` interface remains available.
+
 Daily publication takes a CNE lake export with the `daily_bars`, `instruments`,
 `trading_calendar`, and `trading_status` datasets, a folder of archived
 announcement pages, and two caller-supplied JSON files. The metadata file declares

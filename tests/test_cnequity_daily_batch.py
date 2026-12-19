@@ -117,6 +117,7 @@ def test_published_daily_subset_and_order(
     }
     assert CnequityDailyBatchProvider.validate_daily_universe(config)
     listings, terms = CnequityDailyBatchProvider.daily_terms(config)
+    assert CnequityDailyBatchProvider.verified_daily_terms(config) == (listings, terms, record)
     assert listings == {"SSE.000002": date(2030, 1, 8)}
     assert terms == {(date(2030, 1, 9), "SSE.000002"): {"tradable": False}}
     rev = admit_receipt_file(root, "daily_bars.revision.json", record)
