@@ -25,6 +25,7 @@ providers/cnequity/src/joseph_dal_cnequity/__init__.py
 providers/cnequity/src/joseph_dal_cnequity/acquisition.py
 providers/cnequity/src/joseph_dal_cnequity/coverage.py
 providers/cnequity/src/joseph_dal_cnequity/daily.py
+providers/cnequity/src/joseph_dal_cnequity/daily_batch.py
 providers/cnequity/src/joseph_dal_cnequity/derived_file.py
 providers/cnequity/src/joseph_dal_cnequity/etf.py
 providers/cnequity/src/joseph_dal_cnequity/etf_inventory.py
@@ -97,6 +98,7 @@ tests/test_catalog_coverage_complete.py
 tests/test_cli.py
 tests/test_cnequity_acquisition.py
 tests/test_cnequity_coverage.py
+tests/test_cnequity_daily_batch.py
 tests/test_cnequity_etf.py
 tests/test_cnequity_etf_inventory.py
 tests/test_cnequity_export.py
