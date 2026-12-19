@@ -897,6 +897,9 @@ Daily publication takes a CNE lake export with the `daily_bars`, `instruments`,
 announcement pages, and two caller-supplied JSON files. The metadata file declares
 `symbols` as logical-to-native identities, `halts`, `conversions`, an explicit
 `price_tolerance`, and complete `coverage` declarations for halts and conversions.
+The archive must contain a single distribution table with recognizable rows.
+Unknown row formats reject publication even when the supplied inventory is empty.
+The caller remains responsible for full page and date coverage.
 Each coverage declaration names `start`, `end`, and `complete: true`. Each halt
 contains `symbol` and `day`; each conversion also contains `split` and `round_up`.
 The action inventory has a `symbols` object, with one entry for every declared

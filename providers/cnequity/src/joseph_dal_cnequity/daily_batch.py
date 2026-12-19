@@ -26,6 +26,30 @@ RECEIPT = "daily_bars.revision.json"
 _ROW = re.compile(r"(\d{4}-\d\d-\d\d) (\d{4}-\d\d-\d\d) 每10份派现金([\d.]+)元 (\d{4}-\d\d-\d\d)")
 
 
+def _distributions(html: str, ticker: str) -> Iterator[tuple[str, str, Decimal, str]]:
+    """Require a single complete table in the supported archive layout."""
+    tables = [
+        table
+        for table in re.findall(r"<table\b[^>]*>(.*?)</table>", html, re.IGNORECASE | re.DOTALL)
+        if "权益登记日" in table
+    ]
+    if len(tables) != 1 or ticker not in html:
+        raise ValueError("invalid action archive")
+    table = tables[0]
+    rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", table, re.IGNORECASE | re.DOTALL)
+    if not rows or len(rows) != len(re.findall(r"<tr\b", table, re.IGNORECASE)):
+        raise ValueError("malformed distribution table")
+    if "权益登记日" not in rows[0] or "除息日" not in rows[0]:
+        raise ValueError("unsupported distribution header")
+    for row in rows[1:]:
+        text = " ".join(re.sub(r"<[^>]+>", " ", row).split())
+        match = _ROW.fullmatch(re.sub(r"^\d{4}年 ", "", text))
+        if not match:
+            raise ValueError("unrecognized distribution row")
+        record, ex, amount, payment = match.groups()
+        yield record, ex, Decimal(amount) / 10, payment
+
+
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -151,13 +175,11 @@ def _snapshot(
         if not isinstance(page, str) or page not in {f.path for f in record.files}:
             raise ValueError("missing action archive")
         with revision.open_verified(page) as file:
-            text = " ".join(re.sub(r"<[^>]+>", " ", file.read().decode("utf-8")).split())
-        if "权益登记日" not in text or symbols[symbol].split(".")[0] not in text:
-            raise ValueError("invalid action archive")
+            html = file.read().decode("utf-8")
         found = sorted(
-            (r, e, Decimal(amount) / 10, p)
-            for r, e, amount, p in _ROW.findall(text)
-            if start <= date.fromisoformat(e) <= end
+            row
+            for row in _distributions(html, symbols[symbol].split(".")[0])
+            if start <= date.fromisoformat(row[1]) <= end
         )
         expected = sorted(
             (x["record"], x["ex"], Decimal(str(x["cash"])), x["payment"])

@@ -55,9 +55,9 @@ def evidence(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
         directory.mkdir(parents=True)
         pq.write_table(pa.Table.from_pylist(rows), directory / "part.parquet")
     (notices / "000001.html").write_text(
-        "000001 权益登记日 2030-01-07 2030-01-08 每10份派现金1元 2030-01-09"
+        "000001<table><tr>权益登记日 除息日</tr><tr>2030-01-07 2030-01-08 每10份派现金1元 2030-01-09</tr></table>"
     )
-    (notices / "000002.html").write_text("000002 权益登记日")
+    (notices / "000002.html").write_text("000002<table><tr>权益登记日 除息日</tr></table>")
     interval = {"start": "2030-01-07", "end": "2030-01-09"}
     metadata = {
         "symbols": {"SSE.000001": "000001.SH", "SSE.000002": "000002.SH"},
@@ -140,6 +140,7 @@ def test_published_daily_subset_and_order(
     "case",
     [
         "missing_event",
+        "unknown_row",
         "duplicate_event",
         "missing_archive",
         "halt",
@@ -155,6 +156,10 @@ def test_incomplete_or_conflicting_evidence_is_rejected(
     meta = json.loads(meta_path.read_text())
     inv = json.loads(inventory_path.read_text())
     if case == "missing_event":
+        inv["symbols"]["SSE.000001"]["events"] = []
+    elif case == "unknown_row":
+        page = notices / "000001.html"
+        page.write_text(page.read_text().replace("派现金", "派发现金"))
         inv["symbols"]["SSE.000001"]["events"] = []
     elif case == "duplicate_event":
         inv["symbols"]["SSE.000001"]["events"] *= 2
@@ -201,7 +206,9 @@ def test_record_day_precedes_ex_date_across_holidays(
     extra = pa.Table.from_pylist([{"trade_date": date(2030, 1, 4), "is_trading": True}])
     pq.write_table(pa.concat_tables([table, extra]), calendar)
     page = notices / "000001.html"
-    page.write_text("000001 权益登记日 2030-01-04 2030-01-07 每10份派现金1元 2030-01-09")
+    page.write_text(
+        "000001<table><tr>权益登记日 除息日</tr><tr>2030-01-04 2030-01-07 每10份派现金1元 2030-01-09</tr></table>"
+    )
     data = json.loads(inventory.read_text())
     data["symbols"]["SSE.000001"]["events"][0].update(record="2030-01-04", ex="2030-01-07")
     inventory.write_text(json.dumps(data))
