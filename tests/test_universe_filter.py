@@ -2,7 +2,7 @@ import json
 from datetime import date
 from importlib import import_module
 from importlib.metadata import EntryPoint
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from installed_universe_scenario import LocalProvider, publish
@@ -127,3 +127,34 @@ def test_preflight_preserves_evidence_for_each_capability(
         "contract-catalog": "success",
         "contract-observation": "success" if second_succeeds else "failure",
     }
+
+
+def test_builtin_futures_activation_ignores_only_retired_entry_point(monkeypatch):
+    seam = import_module("joseph_dal.universe_filter")
+
+    retired = SimpleNamespace(metadata={"Name": "joseph-dal-universe-futures"})
+    other = SimpleNamespace(metadata={"Name": "other-distribution"})
+
+    legacy = EntryPoint(
+        name="futures",
+        value="joseph_dal_universe_futures:FuturesUniverseFilter",
+        group=seam.ENTRY_POINT_GROUP,
+    )._for(retired)
+    monkeypatch.setattr(seam, "entry_points", lambda **kwargs: [legacy])
+    assert seam.activate_filters(["futures"])["futures"].__class__.__module__ == (
+        "joseph_dal.futures_universe"
+    )
+    collisions = [
+        EntryPoint(name="futures", value="other:plugin", group=seam.ENTRY_POINT_GROUP),
+        EntryPoint(
+            name="futures",
+            value="joseph_dal_universe_futures:FuturesUniverseFilter",
+            group=seam.ENTRY_POINT_GROUP,
+        )._for(other),
+    ]
+    for collision in collisions:
+        monkeypatch.setattr(
+            seam, "entry_points", lambda collision=collision, **kwargs: [legacy, collision]
+        )
+        with pytest.raises(ValueError, match="duplicated"):
+            seam.activate_filters(["futures"])

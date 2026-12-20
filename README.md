@@ -259,7 +259,7 @@ this API does not enforce order execution.
 
 ## Universe filter prototype
 
-The separate futures filter entry point must be explicitly activated. Its `expand` accepts actual
+The built-in futures filter must be explicitly activated with `activate_filters(["futures"])`. External filters remain discoverable through entry points. A retired futures distribution entry point is ignored when left installed; remove that distribution when upgrading. Existing receipts retain their recorded filter versions. Its `expand` accepts actual
 previous trading sessions and returns catalog `CoverageCell` demand; `observation_demand` derives
 candidate cells from an admitted complete catalog. `preflight_demands` groups cells by capability
 and delegates each group to `select_preflight`. Each capability's manifest and journal are stored in
@@ -274,7 +274,7 @@ this evidence from verified revision content, not caller assertions. Observation
 map with separate timezone-aware clocks for `symbol`, `product`, `listing_date`, and `maturity_date`;
 each must be no later than the selection cutoff. Overlapping catalog or observation revisions for a
 requested cell fail closed. Resolved and normal-null receipts include selector, instance, filters,
-plugin distribution version, selection day, previous session, cutoff, and admitted revision identities. Replay pin authenticity
+filter version (the DAL version for built-in futures), selection day, previous session, cutoff, and admitted revision identities. Replay pin authenticity
 remains the caller's responsibility.
 
 ### Futures selectors

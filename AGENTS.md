@@ -1,7 +1,7 @@
 # joseph-dal contributor instructions
 
 This repository owns the DAL host, provider protocols, and revision verification.
-Discover providers by entry point. Keep provider-specific imports and behavior in plugins.
+Discover providers by entry point. Keep provider-specific imports and behavior in plugins; the futures Universe filter is built into DAL and requires explicit activation.
 Replay reads pinned revisions. Strict-local admission refuses live transports.
 
 ## Local checks
@@ -17,7 +17,7 @@ UV_PROJECT_ENVIRONMENT="$check_dir/dev" uv sync --locked --all-packages --extra 
 "$check_dir/dev/bin/ruff" check src tests providers
 "$check_dir/dev/bin/ruff" format --check src tests providers
 "$check_dir/dev/bin/mypy"
-"$check_dir/dev/bin/pytest" -q tests providers/tiingo/tests providers/universe-futures/tests
+"$check_dir/dev/bin/pytest" -q tests providers/tiingo/tests
 ```
 
 Run `pre-commit run --all-files` and `pre-commit run --hook-stage pre-push --all-files`
@@ -30,7 +30,7 @@ Build the host and provider wheels, then install and check them in a separate, f
 environment outside the source tree.
 
 ```sh
-for pkg in . ./providers/cnequity ./providers/tiingo ./providers/universe-futures; do
+for pkg in . ./providers/cnequity ./providers/tiingo; do
   uv build --wheel --out-dir "$check_dir/wheels" "$pkg"
 done
 python3 -m venv "$check_dir/clean"
@@ -38,7 +38,7 @@ cp tests/installed_universe_scenario.py "$check_dir/scenario.py"
 (
   set -e
   cd "$check_dir"
-  ./clean/bin/python -m pip install wheels/joseph_dal-*.whl wheels/joseph_dal_cnequity-*.whl wheels/joseph_dal_tiingo-*.whl wheels/joseph_dal_universe_futures-*.whl
+  ./clean/bin/python -m pip install wheels/joseph_dal-*.whl wheels/joseph_dal_cnequity-*.whl wheels/joseph_dal_tiingo-*.whl
   ./clean/bin/python - <<'PYTHON'
 from importlib.metadata import entry_points
 
@@ -63,7 +63,7 @@ phase, in an ordinary pull request that records the SHA and the upstream pull re
 phase no version bump, tag or Release is produced. The dependency policy is the
 `jeco-dependency-versioning` skill in `joseph-dev`.
 
-The repository is a `uv` workspace: `uv.lock` covers the host and all three providers together.
+The repository is a `uv` workspace: `uv.lock` covers the host and both providers together.
 Declare third-party dependencies with `>=` lower bounds; exact versions live in `uv.lock`.
 Regenerate the lock in the same change as a dependency edit; CI fails when the lock is stale.
 
@@ -78,13 +78,12 @@ version bump to `main` directly.
 
 ## Public contributions
 
-- Use `codex/<topic>-<issue number>` for the branch. Keep planning and coordination in the owning internal
-  issue. Public PRs require approval from a private-project lead.
+- Use `codex/<topic>-<issue number>` for the branch.
 - In the public documentation repository only, add new public-layer Markdown files to
   `public-layer.allow` in the same PR and keep each file at or below 200 lines.
 - Scan public changes for vendor names, private paths and URLs, credentials, and proprietary
   strategy identifiers. Keep internal roadmap details and evidence out of public files and PR text.
-- Record verification commands, results, exact repository SHAs, and CI run links in the owning
-  internal issue. Include the pinned revision IDs when relevant. Keep raw logs, research evidence,
+- Record verification commands, results, exact repository SHAs, and CI run links with the
+  contribution. Include pinned revision IDs when relevant. Keep raw logs, research evidence,
   and generated reports out of this repository. Follow the public
   evidence and claims contract in the public documentation repository.

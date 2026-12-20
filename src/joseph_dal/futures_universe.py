@@ -266,7 +266,7 @@ class FuturesUniverseFilter:
             day,
             previous_day,
             cutoff,
-            version("joseph-dal-universe-futures"),
+            version("joseph-dal"),
         )
         eligible = []
         for row in candidates:

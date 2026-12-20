@@ -5,10 +5,10 @@ from typing import ClassVar
 
 import pytest
 from joseph_api import RevisionFile, RevisionRecord
-from joseph_dal_universe_futures import FuturesUniverseFilter
-from test_admitted_catalog import CUTOFF, DAY, PREV, admitted
+from test_futures_universe_admitted_catalog import CUTOFF, DAY, PREV, admitted
 
 from joseph_dal.coverage import Coverage, CoverageCell
+from joseph_dal.futures_universe import FuturesUniverseFilter
 from joseph_dal.preflight import SourceSpec, preflight
 from joseph_dal.universe_filter import DataError, Resolved
 

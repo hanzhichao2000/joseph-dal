@@ -6,11 +6,11 @@ from types import ModuleType
 
 import pytest
 from joseph_api import RevisionFile, RevisionRecord
-from joseph_dal_universe_futures import FuturesUniverseFilter
 
 from joseph_dal import CapabilityDeclaration, discover_batch_providers, select_preflight
 from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
 from joseph_dal.execution_costs import ExecutionCostInputs
+from joseph_dal.futures_universe import FuturesUniverseFilter
 from joseph_dal.publish import publish_revision
 from joseph_dal.universe_filter import NormalNull, Resolved, admitted_catalog, admitted_observations
 from joseph_dal.verify import admit_receipt_file
