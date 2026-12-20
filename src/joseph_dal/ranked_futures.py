@@ -1,4 +1,4 @@
-"""Pure turnover ranks and price windows from verified, dated futures inputs.
+"""Pure physical futures ranks and price windows from verified, dated futures inputs.
 
 Supply an independent complete listing roster for each session. The caller verifies
 the source pins, units and calendar. No provider or Universe selector is invoked.
@@ -40,6 +40,7 @@ class ContractBar:
     amount: float
     known_at: datetime | None
     source_digest: str
+    open_interest: float | None = None
 
 
 @dataclass(frozen=True)
@@ -142,7 +143,7 @@ def _check_value(bar: ContractBar, field: str) -> None:
     if (
         type(value) not in (int, float)
         or not isfinite(value)
-        or (field in ("volume", "amount") and value < 0)
+        or (field in ("volume", "amount", "open_interest") and value < 0)
     ):
         raise RankedFuturesError(bar.day, "invalid_field", bar.symbol, field)
 
@@ -168,6 +169,10 @@ def _roster(market: MarketDay) -> dict[str, Contract]:
 def rank_turnover(market: MarketDay, rank: int) -> Decision:
     """Select rank 1 or 2 by descending reported amount, without a tie-break."""
 
+    return _rank(market, rank, None)
+
+
+def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> Decision:
     day = market.day
     if type(rank) is not int or rank not in (1, 2):
         raise RankedFuturesError(day, "invalid_rank")
@@ -195,12 +200,23 @@ def rank_turnover(market: MarketDay, rank: int) -> Decision:
     missing = roster.keys() - bars.keys()
     if missing:
         raise RankedFuturesError(day, "missing_bar", min(missing))
-    if len(bars) < rank:
-        raise RankedFuturesError(day, "missing_rank")
-
-    selected = sorted(bars.values(), key=lambda b: b.amount, reverse=True)[rank - 1]
-    if sum(bar.amount == selected.amount for bar in bars.values()) > 1:
-        raise RankedFuturesError(day, "tied_rank", field="amount")
+    if open_interest_min_days is not None:
+        if type(open_interest_min_days) is not int or open_interest_min_days < 0:
+            raise ValueError("expected nonnegative open_interest_min_days")
+        eligible = []
+        for symbol, bar in bars.items():
+            if (roster[symbol].expiry - day).days >= open_interest_min_days:
+                _check_value(bar, "open_interest")
+                assert bar.open_interest is not None
+                eligible.append((-bar.open_interest, symbol))
+        if len(eligible) < rank:
+            raise RankedFuturesError(day, "missing_rank")
+        selected = bars[sorted(eligible)[rank - 1][1]]
+        _check_close(selected, traded=True)
+        rule = f"open_interest_min_days_{open_interest_min_days}_symbol_v1"
+    else:
+        selected = _by_amount(day, bars, rank)
+        rule = "reported_turnover_v1"
     for field in ("open", "high", "low", "close", "volume"):
         _check_value(selected, field)
     return Decision(
@@ -215,7 +231,44 @@ def rank_turnover(market: MarketDay, rank: int) -> Decision:
         roster_known_at,
         tuple(roster[symbol] for symbol in sorted(roster)),
         tuple(bars[symbol] for symbol in sorted(bars)),
+        rule,
     )
+
+
+def _by_amount(day: date, bars: Mapping[str, ContractBar], rank: int) -> ContractBar:
+    if len(bars) < rank:
+        raise RankedFuturesError(day, "missing_rank")
+
+    selected = sorted(bars.values(), key=lambda b: b.amount, reverse=True)[rank - 1]
+    if sum(bar.amount == selected.amount for bar in bars.values()) > 1:
+        raise RankedFuturesError(day, "tied_rank", field="amount")
+    return selected
+
+
+def far_leg(
+    decision: Decision, *, target_days: int, tolerance_days: int, min_gap_days: int
+) -> ContractBar | None:
+    """Find the closest eligible expiry to the target, then break ties by symbol."""
+    if (
+        any(
+            type(days) is not int or days < 0
+            for days in (target_days, tolerance_days, min_gap_days)
+        )
+        or min_gap_days == 0
+    ):
+        raise ValueError("expected nonnegative day limits and a positive maturity gap")
+    candidates = []
+    for contract in decision.roster:
+        gap = (contract.expiry - decision.expiry).days
+        distance = abs((contract.expiry - decision.day).days - target_days)
+        if gap >= min_gap_days and distance <= tolerance_days:
+            candidates.append((distance, contract.symbol))
+    if not candidates:
+        return None
+    _, symbol = min(candidates)
+    bar = next(row for row in decision.evidence if row.symbol == symbol)
+    _check_close(bar, traded=True)
+    return bar
 
 
 def _check_close(bar: ContractBar, *, traded: bool) -> None:
@@ -326,6 +379,7 @@ def continuous_window(
     allow_expiry_overlap: bool = False,
     allow_main_bridge: bool = False,
     roll_basis: _RollBasis = "switch_close",
+    open_interest_min_days: int | None = None,
 ) -> ContinuousWindow:
     """Build a window for the exact ordered trading sessions supplied.
 
@@ -340,6 +394,8 @@ def continuous_window(
         raise ValueError("unknown roll_basis")
     if roll_basis == "previous_close" and (allow_expiry_overlap or allow_main_bridge):
         raise ValueError("previous_close requires direct overlap without exceptions")
+    if open_interest_min_days is not None and roll_basis != "previous_close":
+        raise ValueError("open interest windows require previous_close")
     if not sessions:
         raise ValueError("empty session calendar")
     requested = set(sessions)
@@ -356,7 +412,7 @@ def continuous_window(
             raise RankedFuturesError(day, "missing_session")
         if market.day != day:
             raise RankedFuturesError(day, "wrong_day")
-        current = rank_turnover(market, rank)
+        current = _rank(market, rank, open_interest_min_days)
         if decisions:
             previous = decisions[-1]
             if previous.product == current.product and previous.symbol != current.symbol:
@@ -385,12 +441,15 @@ def point_in_time_window(
     *,
     rule: Literal["ratio", "raw"],
     contract_products: Mapping[date, ContractMapping],
+    open_interest_min_days: int | None = None,
 ) -> PointInTimeWindow:
     """Build only through the supplied decision day; raw retains roll jumps.
 
     The caller supplies a complete calendar and verified product-to-contract rosters.
     Results are available only after the final cutoff and are not execution prices.
     """
+    if open_interest_min_days is not None and rule != "ratio":
+        raise ValueError("open interest windows require ratio")
     if rule not in ("ratio", "raw"):
         raise ValueError("unknown rule")
     if not sessions:
@@ -418,7 +477,13 @@ def point_in_time_window(
                 raise RankedFuturesError(day, "contract_mapping", contract.symbol)
         bounded[day] = market
     if rule == "ratio":
-        window = continuous_window(sessions, bounded, rank)
+        window = continuous_window(
+            sessions,
+            bounded,
+            rank,
+            roll_basis="previous_close" if open_interest_min_days is not None else "switch_close",
+            open_interest_min_days=open_interest_min_days,
+        )
     else:
         decisions: list[Decision] = []
         for day in sessions:

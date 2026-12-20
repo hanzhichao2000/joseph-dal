@@ -646,3 +646,70 @@ def test_point_in_time_rejects_mapping_not_known_at_decision():
         ranked_futures.point_in_time_window(
             (FRI,), {FRI: market()}, 1, rule="raw", contract_products={FRI: late}
         )
+
+
+def interest_market(day, interests, closes=(100, 105, 110)):
+    third = replace(THIRD, expiry=FRI + timedelta(days=365))
+    data = market(day, (500, 300, 100), closes, (NEAR, FAR, third))
+    for index, interest in enumerate(interests):
+        data = edit_bar(data, index, open_interest=interest)
+    return data
+
+
+def interest_window(days, minimum=15):
+    return ranked_futures.point_in_time_window(
+        tuple(days),
+        days,
+        1,
+        rule="ratio",
+        contract_products={
+            day: ranked_futures.ContractMapping(
+                {"A1": "A", "A2": "A", "A3": "A"}, data.cutoff, "b" * 64
+            )
+            for day, data in days.items()
+        },
+        open_interest_min_days=minimum,
+    )
+
+
+def test_open_interest_evidence_roll_and_far_leg():
+    days = {
+        FRI: interest_market(FRI, (5, 5, 1)),
+        MON: interest_market(MON, (3, 8, 1), (120, 107, 116)),
+    }
+    result = interest_window(days)
+    assert [d.symbol for d in result.window.decisions] == ["A1", "A2"]
+    assert result.window.roll_basis == "previous_close"
+    assert result.window.rolls[0].overlap_day == FRI
+    assert result.window.values[1][3] / result.window.values[0][3] == pytest.approx(107 / 105)
+    assert result.physical_bar == days[MON].bars[1]
+    assert rank_turnover(days[MON], 1).symbol == "A1"
+    assert interest_window({FRI: days[FRI]}, 27).physical_bar.symbol == "A2"
+    decision = result.window.decisions[-1]
+    assert (
+        ranked_futures.far_leg(decision, target_days=365, tolerance_days=90, min_gap_days=60)
+        == days[MON].bars[2]
+    )
+    assert (
+        ranked_futures.far_leg(decision, target_days=365, tolerance_days=1, min_gap_days=60) is None
+    )
+    assert (
+        ranked_futures.far_leg(decision, target_days=365, tolerance_days=90, min_gap_days=365)
+        is None
+    )
+
+
+@pytest.mark.parametrize("bad", [None, float("inf"), True, -1])
+def test_open_interest_missing_or_invalid_rejected(bad):
+    with pytest.raises(RankedFuturesError, match="open_interest"):
+        interest_window({FRI: interest_market(FRI, (10, bad, 3))})
+
+
+def test_open_interest_requires_traded_previous_overlap_and_visible_data():
+    data = interest_market(FRI, (10, 3, 1))
+    with pytest.raises(RankedFuturesError, match="untraded_overlap"):
+        interest_window({FRI: edit_bar(data, 1, volume=0), MON: interest_market(MON, (3, 10, 1))})
+    with pytest.raises(RankedFuturesError, match="late"):
+        interest_window({FRI: edit_bar(data, 2, known_at=data.cutoff + timedelta(seconds=1))})
+    with pytest.raises(ValueError, match="previous_close"):
+        continuous_window([FRI], {FRI: data}, 1, open_interest_min_days=15)

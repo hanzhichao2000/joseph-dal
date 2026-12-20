@@ -226,6 +226,22 @@ using the switch day's ratio. Do not enable expiry or bridge exceptions with
 this basis. The window records `roll_basis` (default `"switch_close"`), while
 each roll retains the actual overlap day. Only use adjusted prices for analysis.
 
+To rank by open interest, include `open_interest` on each `ContractBar` and pass
+`open_interest_min_days=15` to `point_in_time_window` with `rule="ratio"`.
+This selects among listed contracts with at least 15 calendar days remaining,
+by descending open interest then ascending symbol. All eligible observations
+need finite nonnegative open interest. The same source, amount and clock
+checks apply. A selected contract must have positive volume and close.
+This option uses only the previous-close basis. Pass it explicitly as
+`roll_basis="previous_close"` if using `continuous_window` directly.
+
+For a physical pair call `far_leg(result.window.decisions[-1], target_days=365,
+tolerance_days=90, min_gap_days=60)`. This selects the nearest qualifying
+expiry to the session plus 365 calendar days, then ascending symbol. It
+returns the original traded bar, or `None` if the complete roster has no
+qualifying expiry. Missing or invalid quotes raise an error. Neither helper
+establishes source authorization or calendar completeness.
+
 For point-in-time analysis use `point_in_time_window`, supplying sessions ending at
 one decision day, an explicit `rule="ratio"` or `rule="raw"`, and a dated
 `ContractMapping(products, known_at, source_digest)` for every session. The caller
@@ -233,7 +249,7 @@ must verify that each mapping is authoritative for that day, its revision and cl
 and that the calendar is complete; DAL checks digest format and availability and
 rejects missing or conflicting roster mappings. It cannot authenticate a source or
 find omitted sessions. Only requested dates are read. Raw retains switch jumps and
-is a diagnostic, not an adjusted series. Ratio uses the switch-close rule above.
+is a diagnostic, not an adjusted series. Turnover ranking uses the switch-close rule for ratio windows.
 Recompute each historical decision window using only sessions through that decision;
 a later window's retrospectively adjusted values are not earlier signals. The output's
 `available_after` is the final cutoff; its `physical_bar` is the unadjusted selected
