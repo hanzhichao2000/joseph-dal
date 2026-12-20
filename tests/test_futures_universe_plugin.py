@@ -2,8 +2,8 @@ from datetime import UTC, date, datetime
 from importlib import import_module
 
 import pytest
-from test_admitted_catalog import admitted
-from test_observation_revision import Observations, observations_for_rows
+from test_futures_universe_admitted_catalog import admitted
+from test_futures_universe_observation_revision import Observations, observations_for_rows
 
 from joseph_dal.universe_filter import DataError, NormalNull, Resolved
 
@@ -29,7 +29,7 @@ def row(symbol, maturity, oi, volume, close=1):
 @pytest.fixture
 def resolve(tmp_path):
     def call(rule, rows, **kwargs):
-        plugin = import_module("joseph_dal_universe_futures").FuturesUniverseFilter()
+        plugin = import_module("joseph_dal.futures_universe").FuturesUniverseFilter()
         options = kwargs.pop("inputs", {})
         current = [r for r in rows if r["trading_date"] == PREVIOUS]
         catalog = [
@@ -97,7 +97,7 @@ def test_invalid_configuration_is_a_data_error(resolve, config):
 
 
 def test_catalog_completeness_cannot_be_asserted_by_caller():
-    plugin = import_module("joseph_dal_universe_futures").FuturesUniverseFilter()
+    plugin = import_module("joseph_dal.futures_universe").FuturesUniverseFilter()
     result = plugin.resolve(
         T, PREVIOUS, {"catalog_complete": True, "cutoff": CUTOFF}, "CFFEX.IF%1", "instance", {}
     )
@@ -141,9 +141,8 @@ def test_t_day_observation_never_changes_snapshot(resolve):
 
 
 def test_expand_demands_catalog_for_explicit_previous_sessions():
-    from joseph_dal_universe_futures import FuturesUniverseFilter
-
     from joseph_dal.coverage import CoverageCell
+    from joseph_dal.futures_universe import FuturesUniverseFilter
 
     demand = FuturesUniverseFilter().expand(["CFFEX.IF%1"], [PREVIOUS], {})
     assert demand.items == frozenset({CoverageCell("contract-catalog", PREVIOUS, "CFFEX.IF")})
@@ -163,9 +162,8 @@ def test_ranked_selector_uses_stable_order(resolve, rule, expected):
 
 
 def test_nth_expansion_keeps_product_case_and_fixed_demand_separate():
-    from joseph_dal_universe_futures import FuturesUniverseFilter
-
     from joseph_dal.coverage import CoverageCell
+    from joseph_dal.futures_universe import FuturesUniverseFilter
     from joseph_dal.universe_filter import require_filter
 
     plugin = FuturesUniverseFilter()

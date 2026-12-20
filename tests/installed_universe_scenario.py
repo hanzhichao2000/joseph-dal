@@ -3,6 +3,7 @@
 import hashlib
 import json
 from datetime import UTC, date, datetime
+from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType
 
@@ -151,7 +152,10 @@ def main():
         {"min_volume": 4},
     )
     assert isinstance(result, Resolved) and result.contract == "A"
-    assert result.receipt.plugin_version == "0.1.0" and len(result.receipt.input_identities) == 2
+    assert (
+        result.receipt.plugin_version == version("joseph-dal")
+        and len(result.receipt.input_identities) == 2
+    )
     assert result.receipt.filters == (("min_volume", "4"),)
     print("installed two-stage universe scenario passed")
 

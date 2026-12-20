@@ -1,12 +1,13 @@
 import hashlib
 import json
 from datetime import UTC, date, datetime
+from importlib.metadata import version
 
 import pytest
 from joseph_api import RevisionFile, RevisionRecord
-from joseph_dal_universe_futures import FuturesUniverseFilter
 
 from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
+from joseph_dal.futures_universe import FuturesUniverseFilter
 from joseph_dal.preflight import SourceSpec, preflight
 from joseph_dal.universe_filter import DataError, NormalNull
 
@@ -279,7 +280,7 @@ def test_receipt_records_selection_context(tmp_path):
     assert result.receipt.day == DAY
     assert result.receipt.previous_day == PREV
     assert result.receipt.cutoff == CUTOFF
-    assert result.receipt.plugin_version == "0.1.0"
+    assert result.receipt.plugin_version == version("joseph-dal")
     assert result.receipt.selector == "CFFEX.IF%1"
     assert result.receipt.instance == "i"
     assert result.receipt.rule == "%1"

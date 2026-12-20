@@ -21,7 +21,6 @@ members = [
     "joseph-dal",
     "joseph-dal-cnequity",
     "joseph-dal-tiingo",
-    "joseph-dal-universe-futures",
 ]
 
 [[package]]
@@ -250,17 +249,6 @@ requires-dist = [
     { name = "joseph-dal", editable = "." },
 ]
 provides-extras = ["memory", "dev"]
-
-[[package]]
-name = "joseph-dal-universe-futures"
-version = "0.1.0"
-source = { editable = "providers/universe-futures" }
-dependencies = [
-    { name = "joseph-dal" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "joseph-dal", editable = "." }]
 
 [[package]]
 name = "korean-lunar-calendar"

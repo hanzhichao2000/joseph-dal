@@ -19,7 +19,7 @@ dev = ["pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pyarrow>=17", "pre-commit>=3
 parquet = ["pyarrow>=17"]
 
 [tool.uv.workspace]
-members = ["providers/cnequity", "providers/tiingo", "providers/universe-futures"]
+members = ["providers/cnequity", "providers/tiingo"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -33,7 +33,7 @@ target-version = "py311"
 
 [tool.mypy]
 strict = true
-files = ["src/joseph_dal", "providers/cnequity/src/joseph_dal_cnequity", "providers/universe-futures/src/joseph_dal_universe_futures"]
+files = ["src/joseph_dal", "providers/cnequity/src/joseph_dal_cnequity"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
