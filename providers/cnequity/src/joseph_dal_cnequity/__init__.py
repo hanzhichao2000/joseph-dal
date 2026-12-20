@@ -32,6 +32,7 @@ from joseph_dal.protocols import CapabilityDeclaration, ReplayPolicy, Transport,
 from joseph_dal.verify import admit_receipt_file
 
 from .coverage import extract_coverage
+from .daily_batch import CnequityDailyBatchProvider
 from .derived_file import DerivedDailyBarsProvider, ExperimentalExecutionCostsProvider
 from .etf import ETF_CAPABILITY, ETF_SCHEMA, EtfBundleConfig, stage_etf_bundle
 from .etf_replay import CnequityEtfDecoder
@@ -173,6 +174,7 @@ DAL_PROVIDERS = {
     "derived_daily_bars": DerivedDailyBarsProvider,
     "experimental_execution_costs": ExperimentalExecutionCostsProvider,
     "cnequity_calendar": CnequityCalendarBatchProvider,
+    "cnequity_daily": CnequityDailyBatchProvider,
     "cnequity_etf": CnequityEtfBatchProvider,
     "cnequity_futures": CnequityFuturesBatchProvider,
     "cnequity_index_constituents": CnequityIndexConstituentsProvider,

@@ -19,6 +19,13 @@ from joseph_dal.exceptions import (
 )
 from joseph_dal.function_source import LocalResult, LocalSource, local, replay_local
 from joseph_dal.host import admit, discover_providers, locate
+from joseph_dal.memory_batch import (
+    MEMORY_MODE,
+    MemoryPreflight,
+    MemoryRevision,
+    MemorySource,
+    admit_memory,
+)
 from joseph_dal.protocols import (
     PROVIDER_ENTRY_POINT_GROUP,
     AuthDeclaring,
@@ -50,6 +57,7 @@ from joseph_dal.universe import (
 from joseph_dal.verify import AdmittedRevision, admit_revision, verify_revision
 
 __all__ = [
+    "MEMORY_MODE",
     "PROVIDER_ENTRY_POINT_GROUP",
     "AdmittedRevision",
     "AuthDeclaring",
@@ -72,6 +80,9 @@ __all__ = [
     "LocalResult",
     "LocalSource",
     "MarketException",
+    "MemoryPreflight",
+    "MemoryRevision",
+    "MemorySource",
     "Observation",
     "Preflight",
     "ProviderDiscoveryError",
@@ -87,6 +98,7 @@ __all__ = [
     "UnsupportedDemand",
     "Window",
     "admit",
+    "admit_memory",
     "admit_revision",
     "build_bundle",
     "cache_publication_hook",

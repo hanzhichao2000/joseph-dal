@@ -226,6 +226,22 @@ using the switch day's ratio. Do not enable expiry or bridge exceptions with
 this basis. The window records `roll_basis` (default `"switch_close"`), while
 each roll retains the actual overlap day. Only use adjusted prices for analysis.
 
+To rank by open interest, include `open_interest` on each `ContractBar` and pass
+`open_interest_min_days=15` to `point_in_time_window` with `rule="ratio"`.
+This selects among listed contracts with at least 15 calendar days remaining,
+by descending open interest then ascending symbol. All eligible observations
+need finite nonnegative open interest. The same source, amount and clock
+checks apply. A selected contract must have positive volume and close.
+This option uses only the previous-close basis. Pass it explicitly as
+`roll_basis="previous_close"` if using `continuous_window` directly.
+
+For a physical pair call `far_leg(result.window.decisions[-1], target_days=365,
+tolerance_days=90, min_gap_days=60)`. This selects the nearest qualifying
+expiry to the session plus 365 calendar days, then ascending symbol. It
+returns the original traded bar, or `None` if the complete roster has no
+qualifying expiry. Missing or invalid quotes raise an error. Neither helper
+establishes source authorization or calendar completeness.
+
 For point-in-time analysis use `point_in_time_window`, supplying sessions ending at
 one decision day, an explicit `rule="ratio"` or `rule="raw"`, and a dated
 `ContractMapping(products, known_at, source_digest)` for every session. The caller
@@ -233,7 +249,7 @@ must verify that each mapping is authoritative for that day, its revision and cl
 and that the calendar is complete; DAL checks digest format and availability and
 rejects missing or conflicting roster mappings. It cannot authenticate a source or
 find omitted sessions. Only requested dates are read. Raw retains switch jumps and
-is a diagnostic, not an adjusted series. Ratio uses the switch-close rule above.
+is a diagnostic, not an adjusted series. Turnover ranking uses the switch-close rule for ratio windows.
 Recompute each historical decision window using only sessions through that decision;
 a later window's retrospectively adjusted values are not earlier signals. The output's
 `available_after` is the final cutoff; its `physical_bar` is the unadjusted selected
@@ -417,6 +433,15 @@ providers = discover_batch_providers(
     },
 )
 ```
+
+## In-memory admission
+
+`admit_memory` accepts one capability's dated coverage cells and a `MemorySource`.
+It rejects missing, repeated or unrequested cells and returns in-process events
+and a digest-based identity without writing a revision or cache. Sources must
+state their availability convention; an assumed timestamp is not evidence of
+actual reception. The caller is responsible for downstream handling and storage
+rights. Memory-only registrations are not admitted through file preflight.
 
 ## Preflight API status
 
@@ -876,3 +901,51 @@ Tiingo checks all mappings and requested dates before sending the first request.
 Use distinct symbols and distinct provider tickers in a batch. Both providers
 return retrospective data. A session date, including the CNE cache comparison
 key at midnight UTC, does not establish when the close or an action was known.
+
+## Frozen daily securities
+
+The `joseph_dal_cnequity` plugin registers file-only `cnequity_daily` for
+`daily_bars` and `cnequity_calendar` for `trading_calendar`. Use
+`publish_daily_revision` and `publish_calendar_revision` from
+`joseph_dal_cnequity.daily_batch` to publish local inputs into separate revision
+folders. Pin each resulting `RevisionRecord` independently with the consuming
+configuration. These providers do not download data.
+
+Use `verified_daily_terms(config)` to get listings, dated actions and the
+admitted daily revision record together. Coverage applies to every selected
+symbol for the record window, including symbols with no events. The provider
+checks the external pin and action inventories before returning this tuple.
+The two-value `daily_terms` interface remains available.
+
+Daily publication takes a CNE lake export with the `daily_bars`, `instruments`,
+`trading_calendar`, and `trading_status` datasets, a folder of archived
+announcement pages, and two caller-supplied JSON files. The metadata file declares
+`symbols` as logical-to-native identities, `halts`, `conversions`, an explicit
+`price_tolerance`, and complete `coverage` declarations for halts and conversions.
+The archive must contain a single distribution table with recognizable rows.
+Unknown row formats reject publication even when the supplied inventory is empty.
+The caller remains responsible for full page and date coverage.
+Each coverage declaration names `start`, `end`, and `complete: true`. Each halt
+contains `symbol` and `day`; each conversion also contains `split` and `round_up`.
+The action inventory has a `symbols` object, with one entry for every declared
+symbol containing `start`, `end`, `complete: true`, an archive path within `notices/`,
+and complete `events` and `conversions` lists. Conversion entries contain `day`,
+`split`, and `round_up` and must independently agree with the metadata. Every event
+gives `record`, `ex`, `cash` per unit, and `payment`. The inventory must be prepared
+independently of the archived pages and conversion metadata: an empty list
+is an affirmative claim of checked coverage, not a default for missing evidence.
+
+The publisher checks archived distributions against the inventory, previous
+trading-session record dates, the supplied halts, conversions, listings, and every
+expected daily bar before publishing. It also checks adjusted ex-event price moves
+against the declared tolerance. Replay verifies both the revision and the caller's
+independently retained expected record outside the revision directory; aliases of
+the revision receipt are rejected. The caller is responsible for the provenance,
+completeness, and authorization of source files and declarations. A retained record
+only proves the bytes match that record. A missing action, status, or calendar source
+must not be represented as an empty complete inventory.
+
+The provider uses a fixed 15:00 Asia/Shanghai close as an offline replay assumption.
+That timestamp is not evidence of actual historical receipt or publication time.
+The declared static candidate scope and listing dates do not prove dynamic membership
+changes or authorize selling halted holdings.

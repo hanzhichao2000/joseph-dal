@@ -149,6 +149,38 @@ class BatchProviderRegistration:
         default_factory=_BatchMaintenance, repr=False, compare=False
     )
 
+    @property
+    def memory_batch(self) -> bool:
+        """A live provider whose rows are admitted in memory; file preflight refuses it."""
+        return getattr(self.provider, "memory_batch", False) is True
+
+    def memory_source(self, capability: str, settings: Mapping[str, Any]) -> Any:
+        """Activate under the live policy and build the in-memory source for one capability."""
+        if capability not in self.capabilities:
+            raise UnsupportedDemand(f"provider {self.provider_id!r} has no {capability} capability")
+        provider = self.activate("live")
+        factory = getattr(provider, "memory_sources", None)
+        if not callable(factory):
+            raise ProviderDiscoveryError(
+                f"provider {self.provider_id!r} requires a memory_sources method"
+            )
+        try:
+            source = factory(capability, dict(settings))
+        except Exception as exc:  # noqa: BLE001
+            raise DalHostError(
+                f"provider {self.provider_id!r} could not configure in-memory {capability} "
+                f"({type(exc).__name__})"
+            ) from None
+        if (
+            getattr(source, "provider_id", None) != self.provider_id
+            or getattr(getattr(source, "declaration", None), "capability_id", None) != capability
+            or not callable(getattr(source, "rows", None))
+        ):
+            raise DalHostError(
+                f"provider {self.provider_id!r} returned an invalid in-memory source"
+            )
+        return source
+
     def activate(self, read_policy: ReadPolicy) -> object:
         if read_policy == "strict_local" and (
             not self.trusted_local or self.transports != ("file",)
@@ -254,6 +286,11 @@ def discover_batch_providers(
             raise ProviderDiscoveryError(
                 f"provider {name!r} has invalid published-only declaration"
             )
+        memory_batch = getattr(provider, "memory_batch", False)
+        if type(memory_batch) is not bool or (
+            memory_batch and not callable(getattr(provider, "memory_sources", None))
+        ):
+            raise ProviderDiscoveryError(f"provider {name!r} has invalid in-memory declaration")
         capabilities_by_id = {item.capability_id: item for item in capabilities}
         if len(capabilities_by_id) != len(capabilities):
             raise ProviderDiscoveryError(f"provider {name!r} repeats a capability ID")
@@ -510,6 +547,11 @@ class _BatchSource:
             raise self._failed("revision decoding", exc) from None
 
     def acquire(self, demand: frozenset[CoverageCell]) -> Iterator[Path]:
+        if self.registration.memory_batch:
+            raise ProviderDiscoveryError(
+                f"provider {self.registration.provider_id!r} serves demands in memory only; "
+                "file preflight and persistent caches are refused"
+            )
         if self.read_policy == "strict_local" and (
             not self.registration.trusted_local or self.registration.transports != ("file",)
         ):
@@ -582,6 +624,12 @@ def select_preflight(
     missing = set(provider_ids) - providers.keys()
     if missing:
         raise ProviderDiscoveryError(f"providers not registered: {sorted(missing)}")
+    for provider_id in provider_ids:
+        if providers[provider_id].memory_batch:
+            raise ProviderDiscoveryError(
+                f"provider {provider_id!r} serves demands in memory only; file preflight, "
+                "persistent caches and pinned revisions are refused"
+            )
     pinned = bool(revisions) or manifest is not None
     if allow_partial and (
         pinned

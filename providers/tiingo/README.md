@@ -91,3 +91,21 @@ Every mapping must cover all requested sessions. The provider checks the
 entire batch, including symbol and case-insensitive ticker uniqueness, before
 the first request. A date on a price or distribution is not evidence of its
 historical publication time.
+
+## In-memory Batch sources
+
+Install `joseph-dal-tiingo[memory]` to include exchange calendar support.
+
+The `joseph_dal_tiingo` module exposes `DAL_PROVIDERS` with `tiingo` and
+`exchange_calendars`. Their in-memory source factories accept a calendar name;
+Tiingo additionally requires caller-verified mappings with `symbol`, `ticker`,
+`start` and `end`. Credentials are resolved by the host, not passed in source
+settings. Dates outside the mapping, missing fields, incomplete coverage and
+repeated symbols or tickers are rejected. Sparse demands are grouped by symbol.
+
+The source preserves raw close and vendor-adjusted close as distinct fields.
+Its dividend payment on the ex-date is an explicit research assumption, and
+split rounding is stated when a split is present. Scheduled close is a labelled
+historical availability assumption, not evidence of receipt. Admission retains
+rows in memory; any downstream logging or persistence is the host's
+responsibility and must comply with the caller's data rights.
