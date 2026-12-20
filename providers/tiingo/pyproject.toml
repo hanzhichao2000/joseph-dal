@@ -10,6 +10,10 @@ requires-python = ">=3.11"
 dependencies = ["joseph-dal"]
 license = { text = "Proprietary - license to be decided by the owner" }
 
+[project.optional-dependencies]
+memory = ["exchange-calendars>=4.13.4"]
+dev = ["exchange-calendars>=4.13.4"]
+
 [project.entry-points."joseph_dal.providers"]
 tiingo = "joseph_dal_tiingo:TiingoProvider"
 

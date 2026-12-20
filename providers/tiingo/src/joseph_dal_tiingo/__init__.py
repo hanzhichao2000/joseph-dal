@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -61,6 +62,9 @@ class TiingoProvider:
     auth = AuthDeclaration(provider="tiingo", fields=("token",), allow_environment=True)
     transports = ("live", "file")
     replay_policy = "idempotent_refetch"
+    # Hosts that cannot persist Tiingo rows admit this provider in memory only; file
+    # preflight and persistent caches refuse it unless export is explicitly configured.
+    memory_batch = True
     capabilities = (
         CapabilityDeclaration(
             capability_id="daily_bars",
@@ -261,3 +265,58 @@ class TiingoProvider:
 
     def locate(self, record: RevisionRecord, root: Path) -> Path:
         return locate(record, root)
+
+    @staticmethod
+    def validate_daily_universe(config: Mapping[str, Any]) -> bool:
+        """Admit a host's daily universe against its declared in-memory settings.
+
+        The host passes its configuration as a mapping. Every universe symbol needs exactly
+        one caller-verified mapping, the replay window must lie inside every mapping interval,
+        and no persistent admission setting may be present. Any other shape is refused before
+        a request is made.
+        """
+        try:
+            dal = config["dal"]
+            if any(
+                dal.get(key)
+                for key in (
+                    "cache_dir",
+                    "revisions",
+                    "replay_manifests",
+                    "expected_records",
+                    "corporate_actions",
+                )
+            ) or list(dal["sources"].get("daily_bars", ())) != ["tiingo"]:
+                return False
+            settings = dal["memory"]["providers"]["tiingo"]
+            declared = memory.mappings(settings)
+            universe = [item["symbol"] for item in config["universe"]]
+            if not universe or len(set(universe)) != len(universe):
+                return False
+            if {item.symbol for item in declared} != set(universe):
+                return False
+            start, end = (
+                date.fromisoformat(str(config["start"])),
+                date.fromisoformat(str(config["end"])),
+            )
+            if any(item.start > start or item.end < end for item in declared):
+                return False
+            calendar = settings.get("calendar")
+            return isinstance(calendar, str) and bool(calendar.strip())
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+
+    def memory_sources(self, capability: str, settings: Mapping[str, Any]) -> Any:
+        """Build the in-memory source for one capability from the host's settings."""
+        if capability != "daily_bars":
+            raise ValueError(f"Tiingo serves no {capability} capability in memory")
+        return memory.daily_source(self, settings)
+
+
+# memory imports this module's classes, so it is imported after they exist.
+from . import memory
+
+DAL_PROVIDERS = {
+    "tiingo": TiingoProvider,
+    "exchange_calendars": memory.ExchangeCalendarsMemoryProvider,
+}

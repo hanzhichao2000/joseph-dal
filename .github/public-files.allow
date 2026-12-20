@@ -37,8 +37,10 @@ providers/tiingo/README.md
 providers/tiingo/pyproject.toml
 providers/tiingo/src/joseph_dal_tiingo/__init__.py
 providers/tiingo/src/joseph_dal_tiingo/cache.py
+providers/tiingo/src/joseph_dal_tiingo/memory.py
 providers/tiingo/tests/test_cache.py
 providers/tiingo/tests/test_daily.py
+providers/tiingo/tests/test_memory.py
 providers/universe-futures/pyproject.toml
 providers/universe-futures/src/joseph_dal_universe_futures/__init__.py
 providers/universe-futures/tests/test_admitted_catalog.py
@@ -63,6 +65,7 @@ src/joseph_dal/futures_member_positions.py
 src/joseph_dal/host.py
 src/joseph_dal/index_constituents.py
 src/joseph_dal/journal.py
+src/joseph_dal/memory_batch.py
 src/joseph_dal/partitioned.py
 src/joseph_dal/preflight.py
 src/joseph_dal/preflight_cache.py
@@ -122,6 +125,7 @@ tests/test_host.py
 tests/test_host_credentials.py
 tests/test_index_constituents.py
 tests/test_local.py
+tests/test_memory_batch.py
 tests/test_partitioned.py
 tests/test_preflight.py
 tests/test_preflight_api.py

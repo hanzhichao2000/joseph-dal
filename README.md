@@ -418,6 +418,15 @@ providers = discover_batch_providers(
 )
 ```
 
+## In-memory admission
+
+`admit_memory` accepts one capability's dated coverage cells and a `MemorySource`.
+It rejects missing, repeated or unrequested cells and returns in-process events
+and a digest-based identity without writing a revision or cache. Sources must
+state their availability convention; an assumed timestamp is not evidence of
+actual reception. The caller is responsible for downstream handling and storage
+rights. Memory-only registrations are not admitted through file preflight.
+
 ## Preflight API status
 
 The current entry point is `preflight(demand, spec)`, with a `SourceSpec` and a provider
