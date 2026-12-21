@@ -217,3 +217,27 @@ def test_memory_identity_distinguishes_typed_payload_and_isolates_mutation():
     exposed[0][1]["extra"]["items"][0]["value"] = 4
     assert result.rows[0][1]["extra"]["items"][0]["value"] == 1
     assert result.revisions[0].record.revision_id == digest
+
+
+def test_nan_memory_identity_round_trips_and_differs_from_string():
+    import math
+
+    cell = next(iter(_cells(A)))
+    stamp = _close(A)
+
+    def admit(value):
+        return admit_memory({cell}, FakeSource([(cell, stamp, {**_row(A), "extra": value})]))
+
+    result = admit(float("nan"))
+    assert (
+        result.revisions[0].record.revision_id
+        == admit(float("nan")).revisions[0].record.revision_id
+    )
+    assert result.revisions[0].record.revision_id != admit("nan").revisions[0].record.revision_id
+    assert result.revisions[0].record.revision_id != admit(None).revisions[0].record.revision_id
+    assert (
+        result.revisions[0].record.revision_id
+        != admit(["nan", None]).revisions[0].record.revision_id
+    )
+    assert result.revisions[0].record.revision_id != admit(0.0).revisions[0].record.revision_id
+    assert math.isnan(next(result.events())[1]["extra"])

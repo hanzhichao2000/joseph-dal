@@ -676,3 +676,57 @@ def test_empty_only_acquisition_distinguishes_none_and_empty_symbol(tmp_path):
         both, SourceSpec(registration.provider, revisions=(both_root,)), persist_manifest=False
     )
     assert registration.provider.covered_empty(result.revisions[0].revision) == both
+
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_contract_day_nan_amount_without_diagnostic_is_refused(tmp_path, cache):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("contract-day", date(2024, 1, 2), "AAA")
+    spec = RowProviderSpec(
+        "fixture",
+        "contract-day",
+        ("amount", "amount_basis"),
+        ("amount",),
+        lambda row: cell,
+        lambda demand: [{"amount": float("nan"), "amount_basis": None}],
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    with pytest.raises((RowProviderError, DalHostError), match="missing diagnostic|acquisition"):
+        select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+
+
+def test_day_is_typed_on_both_paths_without_changing_other_metadata(tmp_path):
+    from datetime import UTC, datetime
+
+    from joseph_dal.batch import select_preflight
+
+    stamp = datetime(2024, 1, 2, 12, tzinfo=UTC)
+    row = {**rows_for({CELL_A})[0], "label": "2024-01-02", "field_known_at": {"close": stamp}}
+    spec, _ = make_spec(fetch=lambda cells: [row])
+    reg = register_row_provider(spec, registry=registry())
+    for cache in (True, False):
+        _, result = select_preflight(
+            {CELL_A},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+        if cache:
+            output = next(reg.provider.iter_events(result.revisions[0].revision, "daily_bars"))[2]
+        else:
+            output = next(result.events())[1]
+        assert type(output["day"]) is date and output["day"] == CELL_A.day
+        assert output["label"] == "2024-01-02"
+        assert output["field_known_at"] == {"close": stamp}

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Iterable, Iterator
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -77,6 +78,8 @@ def _pack(value: Any) -> Any:
         return ["datetime", value.isoformat()]
     if isinstance(value, date):
         return ["date", value.isoformat()]
+    if type(value) is float and math.isnan(value):
+        return ["nan", None]
     if value is None or type(value) in (bool, int, float, str):
         return ["scalar", value]
     if isinstance(value, (list, tuple)):
@@ -98,6 +101,8 @@ def _unpack(value: Any) -> Any:
         return datetime.fromisoformat(payload)
     if tag == "date":
         return date.fromisoformat(payload)
+    if tag == "nan" and payload is None:
+        return float("nan")
     if tag == "scalar":
         return payload
     if tag in ("list", "tuple"):
@@ -344,6 +349,7 @@ def iter_rows(
             for field in encoded_fields:
                 if row.get(field) is not None:
                     row[field] = _unpack(json.loads(row[field]))
+            metadata.pop("day", None)
             row.update(metadata)
             if missing_names:
                 row[MISSING_KEY] = missing_names
@@ -374,7 +380,9 @@ def iter_rows(
         for field in encoded_fields:
             if row.get(field) is not None:
                 row[field] = _unpack(json.loads(row[field]))
-        row.update(metadata.get((cell, ordinal), {}))
+        extra = dict(metadata.get((cell, ordinal), {}))
+        extra.pop("day", None)
+        row.update(extra)
         named = missing.get((cell, ordinal))
         if named:
             row[MISSING_KEY] = list(named)

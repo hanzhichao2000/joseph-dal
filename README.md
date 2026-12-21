@@ -985,10 +985,13 @@ reverify only the partitions they select. Without the callback absent cells rema
 option applies to file and in-memory admission. Alternatively, `fetch(cells)` may return
 `RowFetchResult(rows, covered_empty=frozenset(...))` to return the attestation with the rows;
 a plain iterable of rows remains valid. Multiple rows may share a coverage cell, including when
-the row symbol differs from the coverage subject. A row may carry an aware `timestamp` (datetime
+the row symbol differs from the coverage subject. The reserved `day` returned on a row is the
+coverage cell's `datetime.date`; other string fields retain their original types. A row may carry
+an aware `timestamp` (datetime
 or ISO string); DAL orders events by that clock in UTC. Without it, DAL uses the cell-day start.
 `known_at` remains availability evidence and is not the event clock. Row metadata and nested
-field values use a receipt-bound encoded representation; unsupported metadata types fail closed.
+field values use a receipt-bound encoded representation, including a distinct tagged NaN;
+unsupported metadata types fail closed.
 Row metadata and missing diagnostics are stored in each month partition, so scoped reads decode
 only selected cells. Older revisions with revision-wide metadata remain readable in full; a scoped
 subset is refused because it cannot satisfy bounded reading.
