@@ -151,6 +151,11 @@ class BatchProviderRegistration:
     )
 
     @property
+    def cache_default(self) -> bool:
+        """The provider's declared cache default; providers that declare none cache."""
+        return getattr(self.provider, "cache_default", True) is not False
+
+    @property
     def memory_batch(self) -> bool:
         """A live provider whose rows are admitted in memory; file preflight refuses it."""
         return getattr(self.provider, "memory_batch", False) is True
@@ -227,7 +232,7 @@ def discover_batch_providers(
             if provider_ids is not None and name not in provider_ids:
                 continue
             _validate_provider_id(name)
-            if name in exports:
+            if name in exports or name in specs:
                 raise ProviderDiscoveryError(f"conflicting batch provider registration {name!r}")
             if isinstance(provider, RowProviderSpec):
                 if provider.provider_id != name:
@@ -340,7 +345,9 @@ def discover_batch_providers(
             )
         from joseph_dal.row_registration import register_row_provider
 
-        providers[name] = register_row_provider(spec, registry=schemas)
+        providers[name] = register_row_provider(
+            spec, registry=schemas, controlled=controlled, offline_config=offline_config
+        )
     return providers
 
 

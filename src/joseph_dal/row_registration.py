@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -67,7 +67,11 @@ class _Export:
 
 
 def register_row_provider(
-    spec: RowProviderSpec, *, registry: SchemaRegistry
+    spec: RowProviderSpec,
+    *,
+    registry: SchemaRegistry,
+    controlled: bool = True,
+    offline_config: Mapping[str, str] | None = None,
 ) -> BatchProviderRegistration:
     """Wrap a validated row-provider specification into a batch provider registration."""
     registry.validate(spec)
@@ -78,6 +82,8 @@ def register_row_provider(
         transports = ("live", "file")
         published_only = False
         receipt_name = "receipt.json"
+        cache_default = spec.cache_default
+
         capabilities = (
             CapabilityDeclaration(
                 capability_id=spec.capability_id,
@@ -144,17 +150,21 @@ def register_row_provider(
                 seen.add(cell)
             if not pairs:
                 return
+            boundary = _week()
             canonical = json.dumps(
-                [
-                    [cell.day.isoformat() if cell.day else None, cell.symbol, row]
-                    for cell, row in pairs
-                ],
+                {
+                    "boundary": boundary.isoformat(),
+                    "rows": [
+                        [cell.day.isoformat() if cell.day else None, cell.symbol, row]
+                        for cell, row in pairs
+                    ],
+                },
                 sort_keys=True,
                 default=str,
             ).encode()
             destination = target_dir / hashlib.sha256(canonical).hexdigest()
             publish_revision(
-                _Export(spec, schema_version, pairs, _week()),
+                _Export(spec, schema_version, pairs, boundary),
                 spec.capability_id,
                 None,
                 destination,
@@ -164,4 +174,6 @@ def register_row_provider(
 
     module = ModuleType("row_provider_registration")
     vars(module)["DAL_PROVIDERS"] = {spec.provider_id: Provider}
-    return discover_batch_providers([module], controlled=True)[spec.provider_id]
+    return discover_batch_providers([module], controlled=controlled, offline_config=offline_config)[
+        spec.provider_id
+    ]

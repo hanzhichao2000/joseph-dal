@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date
 from types import ModuleType
 
@@ -54,7 +55,7 @@ def test_row_provider_spec_requires_a_schema_registry():
 
 def test_class_with_both_fetch_and_acquire_is_refused():
     class Both:
-        provider_id = "both"
+        provider_id = "planted"
         transports = ("live",)
         capabilities = ()
 
@@ -64,8 +65,8 @@ def test_class_with_both_fetch_and_acquire_is_refused():
         def acquire(self, cells, *, target_dir):
             return ()
 
-    with pytest.raises(ProviderDiscoveryError, match="both fetch and acquire"):
-        discover_batch_providers([module_with({"both": Both})], controlled=True)
+    with pytest.raises(ProviderDiscoveryError, match="'planted' exposes both fetch and acquire"):
+        discover_batch_providers([module_with({"planted": Both})], controlled=True)
 
 
 def test_name_collision_between_class_and_spec_is_refused():
@@ -86,4 +87,10 @@ def test_registration_carries_cache_default():
     registration = discover_batch_providers(
         [module_with({"rows": spec()})], controlled=True, schemas=schemas()
     )["rows"]
-    assert registration.provider.cache_default is True
+    assert registration.cache_default is True
+    off = discover_batch_providers(
+        [module_with({"rows": replace(spec(), cache_default=False)})],
+        controlled=True,
+        schemas=schemas(),
+    )["rows"]
+    assert off.cache_default is False

@@ -140,7 +140,7 @@ def test_empty_fetch_publishes_nothing(tmp_path):
 
 def test_requested_cell_missing_from_a_revision_fails_naming_it(tmp_path):
     spec, _ = make_spec(fetch=lambda cells: rows_for({CELL_A}))
-    registration, roots, _ = acquire(tmp_path, {CELL_A, CELL_B}, spec=(spec, []))
+    registration, _, _ = acquire(tmp_path, {CELL_A, CELL_B}, spec=(spec, []))
     source = _BatchSource(
         registration,
         registration.capabilities["daily_bars"],

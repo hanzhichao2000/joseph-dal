@@ -2,10 +2,17 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 
+import pytest
+
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.partitioned import iter_partitioned_rows, read_partition_manifest
 from joseph_dal.publish import publish_revision
-from joseph_dal.row_provider import CapabilitySchema, RowProviderSpec, SchemaRegistry
+from joseph_dal.row_provider import (
+    CapabilitySchema,
+    RowProviderError,
+    RowProviderSpec,
+    SchemaRegistry,
+)
 from joseph_dal.row_store import (
     coverage_from_manifest,
     iter_rows,
