@@ -31,6 +31,7 @@ from joseph_dal.row_provider import (
 )
 from joseph_dal.row_store import (
     BOUNDARY_PATH,
+    _timestamp,
     coverage_from_manifest,
     iter_rows,
     write_rows,
@@ -69,6 +70,36 @@ class _Export:
             boundary=self.boundary,
             conditional_fields=self.conditional_fields,
         )
+
+
+class RowMemorySource:
+    """Serve a row provider's fetched rows for one run, shaped like a stored revision's rows."""
+
+    availability = "fetched_rows_unreceipted"
+
+    def __init__(self, spec: RowProviderSpec, declaration: CapabilityDeclaration) -> None:
+        self.spec, self.declaration = spec, declaration
+
+    @property
+    def provider_id(self) -> str:
+        return self.spec.provider_id
+
+    def rows(self, demand: frozenset[CoverageCell]) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+        spec = self.spec
+        for cell, row in iter_cells(spec, spec.fetch(demand)):
+            if cell not in demand:
+                raise RowProviderError(
+                    f"row provider {spec.provider_id!r} returned an unrequested cell {cell}"
+                )
+            missing = [name for name in spec.fields if name not in row]
+            if missing:
+                raise RowProviderError(
+                    f"row provider {spec.provider_id!r} row for {cell} "
+                    f"is missing declared fields: {missing}"
+                )
+            shaped = {"day": cell.day, "symbol": cell.symbol, "known_at": row.get("known_at")}
+            shaped.update((name, row[name]) for name in spec.fields)
+            yield cell, _timestamp(cell), shaped
 
 
 def register_row_provider(
@@ -111,6 +142,7 @@ def register_row_provider(
         published_only = replay_only
         receipt_name = "receipt.json"
         cache_default = spec.cache_default
+        row_spec = spec
 
         capabilities = (
             CapabilityDeclaration(
