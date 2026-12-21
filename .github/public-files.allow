@@ -128,6 +128,7 @@ tests/test_host.py
 tests/test_host_credentials.py
 tests/test_index_constituents.py
 tests/test_local.py
+tests/test_local_rows.py
 tests/test_memory_batch.py
 tests/test_partitioned.py
 tests/test_preflight.py

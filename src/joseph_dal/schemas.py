@@ -30,8 +30,20 @@ DAILY_BARS = CapabilitySchema(
 )
 
 
+LOCAL_DAILY = CapabilitySchema(
+    capability_id="local-daily",
+    # v2 stores rows in DAL's partitioned layout; v1 revisions used a whole-file JSON layout.
+    schema_version="local-daily-v2",
+    # A researcher function chooses its own value columns, so they travel as one
+    # canonical JSON object; the cell keys (symbol, day) stay typed columns.
+    fields=("payload",),
+    pit_fields=(),
+)
+
+
 def default_registry() -> SchemaRegistry:
     """The registry DAL supplies: one schema per capability id it owns."""
     registry = SchemaRegistry()
     registry.register(DAILY_BARS)
+    registry.register(LOCAL_DAILY)
     return registry

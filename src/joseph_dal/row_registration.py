@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -18,7 +18,7 @@ from joseph_api import RevisionRecord
 
 from joseph_dal.batch import BatchProviderRegistration, discover_batch_providers
 from joseph_dal.coverage import Coverage, CoverageCell
-from joseph_dal.protocols import CapabilityDeclaration, Window
+from joseph_dal.protocols import CapabilityDeclaration, Transport, Window
 from joseph_dal.publish import publish_revision
 from joseph_dal.row_provider import (
     Row,
@@ -72,15 +72,24 @@ def register_row_provider(
     registry: SchemaRegistry,
     controlled: bool = True,
     offline_config: Mapping[str, str] | None = None,
+    transports: tuple[Transport, ...] = ("live", "file"),
+    published_only: bool = False,
+    week: Callable[[], date] = _week,
 ) -> BatchProviderRegistration:
-    """Wrap a validated row-provider specification into a batch provider registration."""
+    """Wrap a validated row-provider specification into a batch provider registration.
+
+    ``published_only`` selects the boundary per revision instead of the clock, as a
+    file-only replay registration does; ``week`` supplies the current closed-week boundary.
+    """
     registry.validate(spec)
     schema_version = registry.for_capability(spec.capability_id).schema_version
 
+    declared_transports, replay_only = transports, published_only
+
     class Provider:
         provider_id = spec.provider_id
-        transports = ("live", "file")
-        published_only = False
+        transports = declared_transports
+        published_only = replay_only
         receipt_name = "receipt.json"
         cache_default = spec.cache_default
 
@@ -105,7 +114,7 @@ def register_row_provider(
 
         @staticmethod
         def closed_week_before() -> date:
-            return _week()
+            return week()
 
         @staticmethod
         def closed_week_before_for_revision(revision: AdmittedRevision) -> date:
@@ -113,7 +122,7 @@ def register_row_provider(
             if not any(f.path == BOUNDARY_PATH for f in revision.record.files):
                 return date.min
             raw = revision.read_bytes(BOUNDARY_PATH)
-            return min(_week(), date.fromisoformat(raw.decode()))
+            return min(week(), date.fromisoformat(raw.decode()))
 
         @staticmethod
         def coverage(revision: AdmittedRevision) -> Coverage:
@@ -150,7 +159,7 @@ def register_row_provider(
                 seen.add(cell)
             if not pairs:
                 return
-            boundary = _week()
+            boundary = week()
             canonical = json.dumps(
                 {
                     "boundary": boundary.isoformat(),
