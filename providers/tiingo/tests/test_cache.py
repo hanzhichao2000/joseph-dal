@@ -6,200 +6,175 @@ from datetime import date
 import pytest
 from joseph_api import RevisionFile, RevisionRecord, resolve_auth
 from joseph_dal_tiingo import InstrumentMapping, TiingoProvider
+from joseph_dal_tiingo import cache as tiingo_cache
 from joseph_dal_tiingo.cache import (
-    TiingoAcquisition,
     TiingoLegacyLocalReader,
     TiingoLocalReader,
     merged_rows,
+    row_provider,
 )
 
+from joseph_dal.batch import _BatchSource
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import SourceSpec, preflight
 from joseph_dal.preflight_cache import cached_preflight
 from joseph_dal.protocols import Window
 from joseph_dal.publish import publish_revision
+from joseph_dal.row_registration import register_row_provider
+from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import open_stream
 
 
-def test_explicit_cache_and_local_replay(tmp_path, monkeypatch):
+def raw_row(mapping, day, **overrides):
+    return {
+        "symbol": mapping.symbol,
+        "date": day.isoformat(),
+        "source": "tiingo",
+        "price_basis": "unadjusted",
+        "open": 10,
+        "high": 12,
+        "low": 9,
+        "close": 11,
+        "volume": 100,
+        **overrides,
+    }
+
+
+def cached_source(provider, mappings, tmp_path):
+    spec = row_provider(provider, mappings, enable_persistent_cache=True)
+    registration = register_row_provider(spec, registry=default_registry())
+    cache = tmp_path / "cache"
+    namespace = cache / f"provider-{hashlib.sha256(b'tiingo').hexdigest()}"
+    namespace.mkdir(parents=True, exist_ok=True)
+    source = _BatchSource(
+        registration,
+        registration.capabilities["daily_bars"],
+        "local_first",
+        tmp_path / "work",
+        namespace,
+    )
+    return registration, source, namespace
+
+
+def tiingo(tmp_path):
     credentials = resolve_auth(
         TiingoProvider.auth,
         explicit={"token": "test-token"},
         xdg_config_home=str(tmp_path),
         home=tmp_path,
     )
-    provider = TiingoProvider(credentials)
+    return TiingoProvider(credentials)
+
+
+def test_tiingo_declares_one_fetch_and_no_publish_or_reader_surface():
+    provider = TiingoProvider(resolve_auth(TiingoProvider.auth, explicit={"token": "t"}))
     mapping = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 10))
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    work = tmp_path / "work"
-    boundary = lambda: date(2024, 1, 15)
     with pytest.raises(ValueError, match="explicit opt-in"):
-        TiingoAcquisition(provider, [mapping], cache, work, boundary)
-    acquisition = TiingoAcquisition(
-        provider, [mapping], cache, work, boundary, enable_persistent_cache=True
-    )
+        row_provider(provider, [mapping])
+    spec = row_provider(provider, [mapping], enable_persistent_cache=True)
+    assert spec.cache_default is True
+    assert not hasattr(tiingo_cache, "publish_revision")
+    assert not hasattr(tiingo_cache, "TiingoAcquisition")
+    for name in ("acquire", "compatible", "coverage", "iter_events"):
+        assert not hasattr(type(spec.fetch.__self__), name)
+
+
+def test_explicit_cache_and_local_replay(tmp_path, monkeypatch):
+    provider = tiingo(tmp_path)
+    mapping = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 10))
+    registration, source, cache = cached_source(provider, [mapping], tmp_path)
     calls = []
 
     def fake_daily(mapping, days, **kwargs):
         calls.append(days)
-        return [
-            {
-                "symbol": mapping.symbol,
-                "date": day.isoformat(),
-                "source": "tiingo",
-                "price_basis": "unadjusted",
-                "open": 10,
-                "high": 12,
-                "low": 9,
-                "close": 11,
-                "adj_close": 8.5,
-                "volume": 100,
-            }
-            for day in sorted(days)
-        ]
+        return [raw_row(mapping, day, adj_close=8.5) for day in sorted(days)]
 
     monkeypatch.setattr(provider, "_daily", fake_daily)
     first = CoverageCell("daily_bars", date(2024, 1, 2), mapping.symbol)
     second = CoverageCell("daily_bars", date(2024, 1, 3), mapping.symbol)
-    result = cached_preflight({first}, acquisition, cache)
-    assert result.journal[0]["auth_source"]["kind"] == "explicit"
+    result = cached_preflight({first}, source, cache)
     assert "test-token" not in json.dumps(result.journal)
     assert "test-token" not in json.dumps(result.manifest)
-    repeat = cached_preflight({first}, acquisition, cache)
+    repeat = cached_preflight({first}, source, cache)
     assert len(calls) == 1
     assert len(repeat.revisions) == 1
-    cached_preflight({first, second}, acquisition, cache)
+    cached_preflight({first, second}, source, cache)
     assert calls == [{first.day}, {second.day}]
-    local = TiingoLocalReader([mapping])
-    replay = preflight({first}, SourceSpec(local, manifest=result.manifest))
-    stream = open_stream(replay.revisions, "daily_bars")
+    replay = preflight({first}, SourceSpec(registration.provider, manifest=result.manifest))
+    stream = open_stream(replay.revisions, "daily_bars", registration.provider)
     row = stream.next()
     assert row["symbol"] == mapping.symbol
     assert row["close"] == 11 and row["adj_close"] == 8.5
     assert stream.peek() is None
 
 
-def test_ambiguous_mappings_fail_before_fetch(tmp_path):
-    credentials = resolve_auth(TiingoProvider.auth, explicit={"token": "test-token"})
-    provider = TiingoProvider(credentials)
+def test_ambiguous_mappings_fail_before_fetch(tmp_path, monkeypatch):
+    provider = tiingo(tmp_path)
     one = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 5))
     two = InstrumentMapping("NASDAQ.MSFT", "OTHER", date(2024, 1, 1), date(2024, 1, 5))
-    acquisition = TiingoAcquisition(
-        provider,
-        [one, two],
-        tmp_path,
-        tmp_path,
-        lambda: date(2024, 1, 8),
-        enable_persistent_cache=True,
-    )
+    spec = row_provider(provider, [one, two], enable_persistent_cache=True)
+    monkeypatch.setattr(provider, "_daily", lambda *a, **k: pytest.fail("fetched"))
     cell = CoverageCell("daily_bars", date(2024, 1, 2), one.symbol)
     with pytest.raises(ValueError, match="ambiguous"):
-        list(acquisition.acquire(frozenset({cell})))
+        spec.fetch(frozenset({cell}))
 
 
-def test_overlap_conflict_and_incompatible_mapping(tmp_path, monkeypatch):
-    credentials = resolve_auth(TiingoProvider.auth, explicit={"token": "test-token"})
-    provider = TiingoProvider(credentials)
+def test_overlap_conflict_between_cached_revisions(tmp_path, monkeypatch):
+    provider = tiingo(tmp_path)
     mapping = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 10))
-    alternate = InstrumentMapping("NASDAQ.MSFT", "OTHER", date(2024, 1, 1), date(2024, 1, 10))
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    a = TiingoAcquisition(
-        provider,
-        [mapping],
-        cache,
-        tmp_path / "work",
-        lambda: date(2024, 1, 15),
-        enable_persistent_cache=True,
-    )
+    _, source, cache = cached_source(provider, [mapping], tmp_path)
     cell = CoverageCell("daily_bars", date(2024, 1, 2), mapping.symbol)
     price = [10]
-
-    def fetch(mapping, days, **kwargs):
-        return [
-            {
-                "symbol": mapping.symbol,
-                "date": day.isoformat(),
-                "source": "tiingo",
-                "price_basis": "unadjusted",
-                "open": price[0],
-                "high": 100,
-                "low": 1,
-                "close": price[0],
-                "volume": 100,
-            }
-            for day in sorted(days)
-        ]
-
-    monkeypatch.setattr(provider, "_daily", fetch)
-    list(a.acquire(frozenset({cell})))
-    price[0] = 20
-    list(a.acquire(frozenset({cell})))
-    with pytest.raises(ValueError, match="cache overlap conflict"):
-        cached_preflight({cell}, a, cache)
-    other = TiingoAcquisition(
+    monkeypatch.setattr(
         provider,
-        [alternate],
-        cache,
-        tmp_path / "other",
-        lambda: date(2024, 1, 15),
-        enable_persistent_cache=True,
+        "_daily",
+        lambda mapping, days, **kwargs: [
+            raw_row(mapping, day, open=price[0], close=price[0], high=100, low=1)
+            for day in sorted(days)
+        ],
     )
-    result = cached_preflight({cell}, other, cache)
-    assert len(result.revisions) == 1
-    assert result.journal
+    list(source.acquire(frozenset({cell})))
+    price[0] = 20
+    list(source.acquire(frozenset({cell})))
+    with pytest.raises(ValueError, match="cache overlap conflict"):
+        cached_preflight({cell}, source, cache)
 
 
 def test_merged_rows_two_symbols_and_partial_replay(tmp_path, monkeypatch):
-    credentials = resolve_auth(TiingoProvider.auth, explicit={"token": "test-token"})
-    provider = TiingoProvider(credentials)
+    provider = tiingo(tmp_path)
     mappings = [
         InstrumentMapping(symbol, ticker, date(2024, 1, 1), date(2024, 1, 10))
         for symbol, ticker in (("NASDAQ.MSFT", "MSFT"), ("NASDAQ.AAPL", "AAPL"))
     ]
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    adapter = TiingoAcquisition(
+    registration, source, cache = cached_source(provider, mappings, tmp_path)
+    monkeypatch.setattr(
         provider,
-        mappings,
-        cache,
-        tmp_path / "work",
-        lambda: date(2024, 1, 15),
-        enable_persistent_cache=True,
+        "_daily",
+        lambda mapping, days, **kwargs: [raw_row(mapping, day) for day in sorted(days)],
     )
-
-    def fetch(mapping, days, **kwargs):
-        return [
-            {
-                "symbol": mapping.symbol,
-                "date": day.isoformat(),
-                "source": "tiingo",
-                "price_basis": "unadjusted",
-                "open": 10,
-                "high": 12,
-                "low": 9,
-                "close": 11,
-                "volume": 100,
-            }
-            for day in sorted(days)
-        ]
-
-    monkeypatch.setattr(provider, "_daily", fetch)
     cells = {
         CoverageCell("daily_bars", date(2024, 1, day), mapping.symbol)
         for mapping in mappings
         for day in (2, 3)
     }
-    result = cached_preflight(cells, adapter, cache)
-    rows = list(merged_rows(result.revisions))
-    assert [row["date"] for row in rows] == ["2024-01-02", "2024-01-02", "2024-01-03", "2024-01-03"]
-    assert {row["symbol"] for row in rows} == {"NASDAQ.MSFT", "NASDAQ.AAPL"}
-    local = TiingoLocalReader(mappings)
-    replay = preflight(cells, SourceSpec(local, manifest=result.manifest))
-    replay_rows = list(merged_rows(replay.revisions))
-    assert [(r["date"], r["symbol"], r["close"]) for r in replay_rows] == [
-        (r["date"], r["symbol"], r["close"]) for r in rows
+    result = cached_preflight(cells, source, cache)
+    stream = open_stream(result.revisions, "daily_bars", registration.provider)
+    rows = []
+    while stream.peek() is not None:
+        rows.append(stream.next())
+    assert sorted((r["day"], r["symbol"]) for r in rows) == [
+        (date(2024, 1, 2), "NASDAQ.AAPL"),
+        (date(2024, 1, 2), "NASDAQ.MSFT"),
+        (date(2024, 1, 3), "NASDAQ.AAPL"),
+        (date(2024, 1, 3), "NASDAQ.MSFT"),
+    ]
+    replay = preflight(cells, SourceSpec(registration.provider, manifest=result.manifest))
+    replayed = open_stream(replay.revisions, "daily_bars", registration.provider)
+    replay_rows = []
+    while replayed.peek() is not None:
+        replay_rows.append(replayed.next())
+    assert [(r["day"], r["symbol"], r["close"]) for r in replay_rows] == [
+        (r["day"], r["symbol"], r["close"]) for r in rows
     ]
     assert all(math.isnan(r["adj_close"]) for r in replay_rows)
 
@@ -290,36 +265,13 @@ def test_old_raw_revision_remains_readable_without_rewrite(tmp_path):
 
 
 def test_identical_missing_adjusted_values_do_not_conflict(tmp_path, monkeypatch):
-    credentials = resolve_auth(TiingoProvider.auth, explicit={"token": "test-token"})
-    provider = TiingoProvider(credentials)
+    provider = tiingo(tmp_path)
     mapping = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 5))
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    acquisition = TiingoAcquisition(
-        provider,
-        [mapping],
-        cache,
-        tmp_path / "work",
-        lambda: date(2024, 1, 8),
-        enable_persistent_cache=True,
-    )
-    row = {
-        "symbol": mapping.symbol,
-        "date": "2024-01-02",
-        "source": "tiingo",
-        "price_basis": "unadjusted",
-        "open": 10,
-        "high": 12,
-        "low": 9,
-        "close": 11,
-        "volume": 100,
-        "adj_close": math.nan,
-        "open_interest": math.nan,
-        "extra": {},
-    }
+    _, source, cache = cached_source(provider, [mapping], tmp_path)
+    row = raw_row(mapping, date(2024, 1, 2), adj_close=math.nan, open_interest=math.nan, extra={})
     monkeypatch.setattr(provider, "_daily", lambda *args, **kwargs: [dict(row)])
     cell = CoverageCell("daily_bars", date(2024, 1, 2), mapping.symbol)
-    list(acquisition.acquire(frozenset({cell})))
-    list(acquisition.acquire(frozenset({cell})))
-    result = cached_preflight({cell}, acquisition, cache)
+    list(source.acquire(frozenset({cell})))
+    list(source.acquire(frozenset({cell})))
+    result = cached_preflight({cell}, source, cache)
     assert len(result.revisions) == 1

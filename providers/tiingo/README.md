@@ -40,41 +40,31 @@ into examples or logs.
 ## Opt-in persistent cache and replay
 
 For an account and use that permit durable retention, pass `enable_persistent_cache=True` to
-`TiingoAcquisition`; omission fails before dispatch. Supply a trustworthy current closed-week
-boundary; only dates before it are eligible for shared cache discovery. Protect the cache and
-work directories. Revisions include the explicit ticker mapping and only validated rows count as
-coverage. Missing dates are not automatically interpreted as market closures.
-The reader uses UTC midnight as a synthetic label for a source trading date, not a trade time.
+`row_provider`; omission fails before any request. The plugin supplies one `fetch` over coverage
+cells and declares `cache_default = True`; DAL admits the rows, publishes them under its own
+partitioned layout and records the receipt, so the plugin never publishes or reads a revision.
+Only dates before DAL's closed-week boundary are eligible for shared cache discovery. Protect the
+cache and work directories. Only validated rows count as coverage. Missing dates are not
+automatically interpreted as market closures. The reader uses UTC midnight as a synthetic label
+for a source trading date, not a trade time. DAL rows carry `day`, `symbol`, `known_at` and the
+`daily_bars` fields; the ticker mapping and open interest are not stored in DAL's layout.
 
 ```python
-from pathlib import Path
-from joseph_dal.coverage import CoverageCell
-from joseph_dal.preflight_cache import cached_preflight
-from joseph_dal_tiingo.cache import TiingoAcquisition, merged_rows
+from joseph_dal.row_registration import register_row_provider
+from joseph_dal.schemas import default_registry
+from joseph_dal_tiingo.cache import row_provider
 
-cache = Path("/path/to/protected/cache")
-cache.mkdir(parents=True, exist_ok=True)
-adapter = TiingoAcquisition(
-    provider,
-    [mapping],
-    cache,
-    Path("/path/to/protected/work"),
-    closed_week_before=lambda: date(2024, 1, 8),
-    enable_persistent_cache=True,
-)
-cells = {CoverageCell("daily_bars", date(2024, 1, day), "NASDAQ.MSFT") for day in (2, 3, 4, 5)}
-result = cached_preflight(cells, adapter, cache)
-for row in merged_rows(result.revisions):
-    pass  # consume the verified row
+spec = row_provider(provider, [mapping], enable_persistent_cache=True)
+registration = register_row_provider(spec, registry=default_registry())
 ```
 
-The boundary in this historical example is illustrative; for actual use the caller must supply
-the correct boundary for the current trading week. `TiingoLocalReader([mapping])` is file-only
-and can replay a pinned manifest through DAL `preflight` without creating a live provider.
-New revisions use `tiingo-daily-raw-adjusted-v2`. To replay existing unmodified raw-v1
-revisions, use `TiingoLegacyLocalReader([mapping])`; its missing adjusted close reads as NaN.
-Use `merged_rows` for multi-symbol or fragmented cached revisions: generic DAL `open_stream`
-reads revisions sequentially, so overlapping time windows may otherwise fail ordering checks.
+Pass the registration to DAL's batch selection as for any provider. Existing unmodified
+`tiingo-daily-raw-adjusted-v2` and `tiingo-daily-raw-v1` revisions stay replayable:
+`TiingoLocalReader([mapping])` is file-only and can replay a pinned manifest through DAL
+`preflight` without creating a live provider, and `TiingoLegacyLocalReader([mapping])` reads
+raw-v1 revisions with a missing adjusted close as NaN. Use `merged_rows` for multi-symbol or
+fragmented revisions of the legacy layout: generic DAL `open_stream` reads revisions sequentially,
+so overlapping time windows may otherwise fail ordering checks.
 
 For a standard DAL export with a plan permitting retention, call
 `provider.configure_export(mapping, days, enable_persistent_cache=True)`, then pass the

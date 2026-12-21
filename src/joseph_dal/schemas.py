@@ -29,20 +29,9 @@ DAILY_BARS = CapabilitySchema(
     pit_fields=("close", "adj_close", "amount"),
 )
 
-LOCAL_DAILY = CapabilitySchema(
-    capability_id="local-daily",
-    schema_version="local-daily-v1",
-    # The function-backed source is open-field: a researcher function declares its own
-    # value columns. Only the cell keys are fixed. Re-expressing it on the partitioned
-    # store is deferred until the registry supports open-field schemas.
-    fields=("value",),
-    pit_fields=(),
-)
-
 
 def default_registry() -> SchemaRegistry:
     """The registry DAL supplies: one schema per capability id it owns."""
     registry = SchemaRegistry()
     registry.register(DAILY_BARS)
-    registry.register(LOCAL_DAILY)
     return registry
