@@ -81,6 +81,16 @@ class ExchangeCalendarSessions:
         return closes
 
 
+def _mapping_date(value: object) -> date:
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() == value:
+            return parsed
+    raise ValueError("mapping dates must use YYYY-MM-DD")
+
+
 def mappings(settings: Mapping[str, Any]) -> tuple[InstrumentMapping, ...]:
     """Caller-verified symbol-to-ticker mappings from host settings."""
     rows = settings.get("mappings")
@@ -88,15 +98,17 @@ def mappings(settings: Mapping[str, Any]) -> tuple[InstrumentMapping, ...]:
         raise ValueError("in-memory daily bars require explicit symbol-to-ticker mappings")
     result = []
     for row in rows:
-        if not isinstance(row, Mapping):
-            raise TypeError("each mapping declares symbol, ticker, start and end")
+        if not isinstance(row, Mapping) or set(row) != {"symbol", "ticker", "start", "end"}:
+            raise ValueError("each mapping declares symbol, ticker, start and end")
         try:
+            if not isinstance(row["symbol"], str) or not isinstance(row["ticker"], str):
+                raise TypeError("symbol and ticker must be strings")
             result.append(
                 InstrumentMapping(
-                    symbol=str(row["symbol"]),
-                    ticker=str(row["ticker"]),
-                    start=date.fromisoformat(str(row["start"])),
-                    end=date.fromisoformat(str(row["end"])),
+                    symbol=row["symbol"],
+                    ticker=row["ticker"],
+                    start=_mapping_date(row["start"]),
+                    end=_mapping_date(row["end"]),
                 )
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -228,6 +240,7 @@ class ExchangeCalendarsMemoryProvider:
 
     provider_id = "exchange_calendars"
     memory_batch = True
+    cache_default = False
     transports = ("live",)
     replay_policy = "idempotent_refetch"
     capabilities = (CALENDAR_DECLARATION,)

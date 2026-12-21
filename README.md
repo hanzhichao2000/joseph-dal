@@ -439,6 +439,12 @@ providers = discover_batch_providers(
 
 ## In-memory admission
 
+Pass the same `dal.providers` mapping as `provider_settings` to discovery and
+`select_preflight`. An explicit `cache` overrides `cache_default`, which defaults
+to true. Uncached inputs cannot use pinned revisions, expected records, verified
+corporate actions or contract authority. Memory-only sources refuse persistence.
+The manifest records the effective policy and its source.
+
 `admit_memory` accepts one capability's dated coverage cells and a `MemorySource`.
 It rejects missing, repeated or unrequested cells and returns in-process events
 and a digest-based identity without writing a revision or cache. Sources must

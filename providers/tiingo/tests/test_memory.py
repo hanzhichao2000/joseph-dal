@@ -204,9 +204,7 @@ def test_validate_daily_universe_requires_mappings_for_the_whole_universe():
             "universe": [{"symbol": SPY}, {"symbol": BIL}],
             "dal": {
                 "sources": {"daily_bars": ["tiingo"]},
-                "memory": {
-                    "providers": {"tiingo": SETTINGS, "exchange_calendars": {"calendar": "XNYS"}}
-                },
+                "providers": {"tiingo": SETTINGS, "exchange_calendars": {"calendar": "XNYS"}},
             },
         }
         base["dal"].update(dal or {})
@@ -250,6 +248,8 @@ def test_registration_builds_sources_with_resolved_credentials(monkeypatch, tmp_
     providers = discover_batch_providers(
         [joseph_dal_tiingo], provider_ids={"tiingo", "exchange_calendars"}
     )
+    assert not providers["tiingo"].cache_default
+    assert not providers["exchange_calendars"].cache_default
     assert providers["tiingo"].memory_batch is True
     assert providers["exchange_calendars"].memory_batch is True
     monkeypatch.setenv(TiingoProvider.auth.key("token"), "sentinel-secret")
@@ -263,7 +263,12 @@ def test_registration_builds_sources_with_resolved_credentials(monkeypatch, tmp_
         providers["exchange_calendars"].memory_source("daily_bars", {"calendar": "XNYS"})
     with pytest.raises(ProviderDiscoveryError, match="memory only"):
         select_preflight(
-            _cells(REGULAR), ["tiingo"], providers, work_dir=tmp_path, cache_dir=tmp_path / "cache"
+            _cells(REGULAR),
+            ["tiingo"],
+            providers,
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"tiingo": {"cache": True}},
         )
     assert list(tmp_path.iterdir()) == []
     monkeypatch.delenv(TiingoProvider.auth.key("token"))
@@ -316,3 +321,41 @@ def test_sparse_demand_uses_only_each_symbols_requested_days(monkeypatch):
 def test_duplicate_mappings_rejected():
     with pytest.raises(ValueError, match="distinct"):
         mem.mappings({"mappings": [SETTINGS["mappings"][0], SETTINGS["mappings"][0]]})
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("ticker", None), ("ticker", True), ("ticker", 1), ("start", "20241125"), ("end", 20241203)],
+)
+def test_mapping_does_not_coerce_invalid_values(field, value):
+    row = dict(SETTINGS["mappings"][0])
+    row[field] = value
+    with pytest.raises(ValueError, match="invalid Tiingo mapping"):
+        mem.mappings({"mappings": [row]})
+
+
+@pytest.mark.parametrize("override", [False, None])
+def test_select_preflight_uses_registered_uncached_sources(tmp_path, monkeypatch, override):
+    import joseph_dal_tiingo
+
+    providers = discover_batch_providers([joseph_dal_tiingo])
+    settings = dict(SETTINGS)
+    if override is not None:
+        settings["cache"] = override
+    monkeypatch.setenv(TiingoProvider.auth.key("token"), "sentinel")
+    _, _, opener = _source()
+    with opener, pytest.warns(UserWarning):
+        _, admitted = select_preflight(
+            _cells(REGULAR),
+            ["tiingo"],
+            providers,
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+            provider_settings={"tiingo": settings},
+        )
+    assert len(list(admitted.events())) == 2
+    assert admitted.manifest["cache"] == {
+        "effective": False,
+        "source": "configuration" if override is not None else "provider",
+    }
+    assert not list(tmp_path.iterdir())

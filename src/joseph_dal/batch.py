@@ -805,17 +805,15 @@ def select_preflight(
     missing = set(provider_ids) - providers.keys()
     if missing:
         raise ProviderDiscoveryError(f"providers not registered: {sorted(missing)}")
-    for provider_id in provider_ids:
-        if providers[provider_id].memory_batch:
-            raise ProviderDiscoveryError(
-                f"provider {provider_id!r} serves demands in memory only; file preflight, "
-                "persistent caches and pinned revisions are refused"
-            )
     pinned = bool(revisions) or manifest is not None
     policies = {
         pid: resolve_cache_policy(providers[pid], provider_settings) for pid in provider_ids
     }
     for provider_id, policy in policies.items():
+        if providers[provider_id].memory_batch and policy.effective:
+            raise ProviderDiscoveryError(
+                f"provider {provider_id!r} serves demands in memory only; persistent cache refused"
+            )
         check_uncached_features(
             provider_id,
             policy,
@@ -860,23 +858,29 @@ def select_preflight(
                     f"provider {provider_id!r} is published-only and cannot resolve cache=False "
                     f"from {policy.source}"
                 )
-            if row_spec is None or registration.transports == ("file",):
+            if (row_spec is None and not registration.memory_batch) or registration.transports == (
+                "file",
+            ):
                 raise ProviderDiscoveryError(
                     f"provider {provider_id!r} resolves cache=False from {policy.source} "
                     "but is not a live row provider"
                 )
             from joseph_dal.row_registration import RowMemorySource
 
-            try:
-                admitted = admit_memory(
-                    requested,
-                    RowMemorySource(
-                        row_spec,
-                        declaration,
-                        registration.provider.row_conditional_fields,
-                        registration.provider.row_covered_empty,
-                    ),
+            if registration.memory_batch:
+                settings = dict((provider_settings or {}).get(provider_id, {}))
+                settings.pop("cache", None)
+                source_rows = registration.memory_source(capability, settings)
+            else:
+                assert row_spec is not None
+                source_rows = RowMemorySource(
+                    row_spec,
+                    declaration,
+                    registration.provider.row_conditional_fields,
+                    registration.provider.row_covered_empty,
                 )
+            try:
+                admitted = admit_memory(requested, source_rows)
             except GapError as exc:
                 last_gap = exc.gaps
                 continue

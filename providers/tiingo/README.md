@@ -90,7 +90,9 @@ historical publication time.
 Install `joseph-dal-tiingo[memory]` to include exchange calendar support.
 
 The `joseph_dal_tiingo` module exposes `DAL_PROVIDERS` with `tiingo` and
-`exchange_calendars`. Their in-memory source factories accept a calendar name;
+`exchange_calendars`. Both default to `cache: false` and refuse persistent Batch storage.
+Set the same `calendar` in both entries under `dal.providers`.
+
 Tiingo additionally requires caller-verified mappings with `symbol`, `ticker`,
 `start` and `end`. Credentials are resolved by the host, not passed in source
 settings. Dates outside the mapping, missing fields, incomplete coverage and

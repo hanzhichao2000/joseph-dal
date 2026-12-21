@@ -65,6 +65,7 @@ class TiingoProvider:
     # Hosts that cannot persist Tiingo rows admit this provider in memory only; file
     # preflight and persistent caches refuse it unless export is explicitly configured.
     memory_batch = True
+    cache_default = False
     capabilities = (
         CapabilityDeclaration(
             capability_id="daily_bars",
@@ -288,7 +289,12 @@ class TiingoProvider:
                 )
             ) or list(dal["sources"].get("daily_bars", ())) != ["tiingo"]:
                 return False
-            settings = dal["memory"]["providers"]["tiingo"]
+            settings = dal["providers"]["tiingo"]
+            if settings.get("cache", False) is not False:
+                return False
+            for source in dal["sources"].get("trading_calendar", ()):
+                if dal["providers"][source].get("calendar") != settings.get("calendar"):
+                    return False
             declared = memory.mappings(settings)
             universe = [item["symbol"] for item in config["universe"]]
             if not universe or len(set(universe)) != len(universe):
