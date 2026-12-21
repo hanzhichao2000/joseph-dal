@@ -21,6 +21,7 @@ openspec/changes/publish-and-pin-daily-revisions-875/specs/pinned-dal-replay/spe
 openspec/changes/publish-and-pin-daily-revisions-875/specs/published-dal-revision/spec.md
 openspec/changes/publish-and-pin-daily-revisions-875/tasks.md
 openspec/config.yaml
+providers/cnequity/README.md
 providers/cnequity/pyproject.toml
 providers/cnequity/src/joseph_dal_cnequity/__init__.py
 providers/cnequity/src/joseph_dal_cnequity/acquisition.py
@@ -33,7 +34,12 @@ providers/cnequity/src/joseph_dal_cnequity/etf_inventory.py
 providers/cnequity/src/joseph_dal_cnequity/etf_replay.py
 providers/cnequity/src/joseph_dal_cnequity/futures.py
 providers/cnequity/src/joseph_dal_cnequity/index_constituents.py
+providers/cnequity/src/joseph_dal_cnequity/legacy_adapter.py
 providers/cnequity/src/joseph_dal_cnequity/py.typed
+providers/cnequity/src/joseph_dal_cnequity/rows.py
+providers/cnequity/tests/conftest.py
+providers/cnequity/tests/test_legacy_adapter.py
+providers/cnequity/tests/test_rows.py
 providers/tiingo/README.md
 providers/tiingo/pyproject.toml
 providers/tiingo/src/joseph_dal_tiingo/__init__.py
