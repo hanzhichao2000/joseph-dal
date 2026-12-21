@@ -166,6 +166,9 @@ def register_row_provider(
             boundary = week()
             canonical = json.dumps(
                 {
+                    "source": spec.source,
+                    "capability": spec.capability_id,
+                    "schema_version": schema_version,
                     "boundary": boundary.isoformat(),
                     "rows": [
                         [cell.day.isoformat() if cell.day else None, cell.symbol, row]

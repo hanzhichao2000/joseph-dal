@@ -950,3 +950,7 @@ The provider uses a fixed 15:00 Asia/Shanghai close as an offline replay assumpt
 That timestamp is not evidence of actual historical receipt or publication time.
 The declared static candidate scope and listing dates do not prove dynamic membership
 changes or authorize selling halted holdings.
+
+Row publication directories distinguish the source identity, capability, schema
+version, boundary and rows. Equal values from different source configurations
+can coexist. Local legacy detection skips staging directories and linked receipts.

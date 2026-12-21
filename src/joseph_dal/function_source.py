@@ -239,7 +239,12 @@ def _legacy_registration(identity: str) -> BatchProviderRegistration:
 
 def _has_v1(cache: Path) -> bool:
     return cache.is_dir() and any(
-        _V1_SCHEMA.encode() in receipt.read_bytes() for receipt in cache.glob("*/receipt.json")
+        _V1_SCHEMA.encode() in receipt.read_bytes()
+        for receipt in cache.glob("*/receipt.json")
+        if not receipt.parent.name.startswith(".")
+        and not receipt.parent.is_symlink()
+        and not receipt.is_symlink()
+        and receipt.is_file()
     )
 
 

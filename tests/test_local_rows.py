@@ -223,3 +223,19 @@ def test_pinned_v1_revisions_stay_readable_without_rerunning_the_function(tmp_pa
     assert not result.gaps
     assert replay_local(result.manifest).rows == result.rows
     assert calls == []
+
+
+def test_legacy_probe_ignores_staging_and_links(tmp_path):
+    from joseph_dal.function_source import _V1_SCHEMA, _has_v1
+
+    staging = tmp_path / ".staging"
+    staging.mkdir()
+    receipt = staging / "receipt.json"
+    receipt.write_text(_V1_SCHEMA)
+    (tmp_path / "linked").symlink_to(staging, target_is_directory=True)
+    root = tmp_path / "regular"
+    root.mkdir()
+    (root / "receipt.json").symlink_to(receipt)
+    assert not _has_v1(tmp_path)
+    staging.rename(tmp_path / "published")
+    assert _has_v1(tmp_path)

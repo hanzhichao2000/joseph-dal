@@ -172,3 +172,18 @@ def test_requested_cell_missing_from_a_revision_fails_naming_it(tmp_path):
     assert caught.value.gaps == {CELL_B}
     assert "day=datetime.date(2024, 1, 3)" in str(caught.value)
     assert "AAA" in str(caught.value)
+
+
+def test_identical_rows_under_distinct_source_pins_coexist(tmp_path):
+    from joseph_dal.verify import admit_receipt_file
+
+    published = {}
+    for identity in ("mapping-a", "mapping-b"):
+        reg, [root], _ = acquire(tmp_path, {CELL_A}, make_spec(source_identity=identity))
+        published[identity] = reg.provider, root, admit_receipt_file(root, "receipt.json").record
+    assert len({root for _, root, _ in published.values()}) == 2
+    for identity, (provider, root, pin) in published.items():
+        admitted = admit_receipt_file(root, "receipt.json", pin)
+        assert pin.source == identity
+        assert provider.compatible(admitted)
+        assert [cell for cell, _, _ in provider.iter_events(admitted, "daily_bars")] == [CELL_A]
