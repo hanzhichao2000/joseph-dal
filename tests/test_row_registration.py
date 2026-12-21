@@ -651,3 +651,28 @@ def test_absent_optional_weight_requires_diagnostic_on_both_paths(tmp_path, cach
             (RowProviderError, DalHostError), match="missing diagnostic|acquisition"
         ):
             run()
+
+
+def test_empty_only_acquisition_distinguishes_none_and_empty_symbol(tmp_path):
+    from joseph_dal.row_provider import RowFetchResult
+
+    spec, _ = make_spec(fetch=lambda cells: RowFetchResult([], cells))
+    registration = register_row_provider(spec, registry=registry())
+    null_cell = CoverageCell("daily_bars", CELL_A.day, None)
+    blank_cell = CoverageCell("daily_bars", CELL_A.day, "")
+    (null_root,) = registration.provider().acquire(frozenset({null_cell}), target_dir=tmp_path)
+    (blank_root,) = registration.provider().acquire(frozenset({blank_cell}), target_dir=tmp_path)
+    assert null_root != blank_root
+    for root, cell in ((null_root, null_cell), (blank_root, blank_cell)):
+        result = preflight(
+            {cell}, SourceSpec(registration.provider, revisions=(root,)), persist_manifest=False
+        )
+        revision = result.revisions[0].revision
+        assert registration.provider.covered_empty(revision) == frozenset({cell})
+    both = frozenset({null_cell, blank_cell})
+    (both_root,) = registration.provider().acquire(both, target_dir=tmp_path)
+    assert both_root not in {null_root, blank_root}
+    result = preflight(
+        both, SourceSpec(registration.provider, revisions=(both_root,)), persist_manifest=False
+    )
+    assert registration.provider.covered_empty(result.revisions[0].revision) == both

@@ -977,7 +977,8 @@ registrations. Layout selection belongs to DAL and no layout option is accepted.
 attestation: `callback(requested_cells, fetched_rows)` returns the subset proved empty by the
 provider's acquisition evidence. It must not infer emptiness merely from absent rows. DAL
 rejects unrequested or populated cells, records the evidence in the revision's partition
-manifest and verifies it on admission. Without the callback absent cells remain gaps. This
+manifest and verifies it on admission, including empty proofs in all partitions. Scoped row reads
+reverify only the partitions they select. Without the callback absent cells remain gaps. This
 option applies to file and in-memory admission. Alternatively, `fetch(cells)` may return
 `RowFetchResult(rows, covered_empty=frozenset(...))` to return the attestation with the rows;
 a plain iterable of rows remains valid. Multiple rows may share a coverage cell, including when

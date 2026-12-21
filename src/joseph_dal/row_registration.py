@@ -284,10 +284,18 @@ def register_row_provider(
                         "boundary": boundary.isoformat(),
                         **(
                             {
-                                "empty": sorted(
-                                    (cell.day.isoformat() if cell.day else None, cell.symbol or "")
-                                    for cell in empty
-                                )
+                                "empty": [
+                                    (cell.day.isoformat() if cell.day else None, cell.symbol)
+                                    for cell in sorted(
+                                        empty,
+                                        key=lambda c: (
+                                            c.day is not None,
+                                            c.day or date.min,
+                                            c.symbol is not None,
+                                            c.symbol or "",
+                                        ),
+                                    )
+                                ]
                             }
                             if empty
                             else {}

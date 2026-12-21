@@ -21,8 +21,8 @@ from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.partitioned import (
     Partition,
     PartitionManifest,
+    _read_partition_manifest,
     iter_partitioned_rows,
-    read_partition_manifest,
 )
 from joseph_dal.row_provider import (
     MISSING_KEY,
@@ -245,7 +245,11 @@ def write_rows(
                     [_cell_day(cell).isoformat(), cell.symbol]
                     for cell in sorted(
                         covered,
-                        key=lambda cell: (_cell_day(cell), cell.symbol or ""),
+                        key=lambda cell: (
+                            _cell_day(cell),
+                            cell.symbol is not None,
+                            cell.symbol or "",
+                        ),
                     )
                 ],
             }
@@ -273,7 +277,8 @@ def write_rows(
                     "empty_cells": [
                         [_cell_day(cell).isoformat(), cell.symbol]
                         for cell in sorted(
-                            empty_cells, key=lambda c: (_cell_day(c), c.symbol or "")
+                            empty_cells,
+                            key=lambda c: (_cell_day(c), c.symbol is not None, c.symbol or ""),
                         )
                     ]
                 }
@@ -323,7 +328,7 @@ def iter_rows(
     cells: frozenset[CoverageCell] | None = None,
 ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
     """Decode only the partitions that overlap ``cells`` and yield ``(cell, stamp, row)``."""
-    manifest = read_partition_manifest(revision)
+    manifest = _read_partition_manifest(revision, verify_empty=False)
     wanted = manifest.coverage.cells if cells is None else cells
     columns = tuple(dict.fromkeys(("day", "symbol", "known_at", *spec.fields)))
     if any(entry.path == ROW_FORMAT_PATH for entry in revision.record.files):

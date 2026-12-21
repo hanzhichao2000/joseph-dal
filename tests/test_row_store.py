@@ -155,8 +155,16 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
         for i, day in enumerate(days)
         for symbol in ("AAA", "BBB")
     ]
+    empty_cells = frozenset(CoverageCell("daily_bars", day, "EMPTY") for day in days[::7])
+
+    class EmptyExport:
+        def export(self, capability, window, out_dir):
+            return write_rows(
+                entries, spec=spec(), schema_version="1", out_dir=out_dir, empty_cells=empty_cells
+            )
+
     record = publish_revision(
-        Export(entries), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+        EmptyExport(), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
     )
     revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
     manifest = read_partition_manifest(revision)
@@ -165,8 +173,20 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
     cells = frozenset(
         CoverageCell("daily_bars", day, symbol) for day in chosen for symbol in ("AAA", "BBB")
     )
+    cells |= frozenset(cell for cell in empty_cells if cell.day in chosen)
+    assert any(cell.day in chosen for cell in empty_cells)
+    assert any(cell.day not in chosen for cell in empty_cells)
     expected_paths = {part.path for part in manifest.partitions if part.cells & cells}
     opened = []
+    verified = []
+    verify_file = revision.verify_file
+
+    def record_verify(path):
+        if path.startswith("partitions/"):
+            verified.append(path)
+        return verify_file(path)
+
+    monkeypatch.setattr(revision, "verify_file", record_verify)
     original = revision.open_verified
 
     def record_open(path):
@@ -206,7 +226,8 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
     started = perf_counter()
     scoped = list(iter_rows(revision, spec=spec(), cells=cells))
     assert set(decoded_markers) == {f"scope:{day.isoformat()}" for day in chosen}
-    assert len(decoded_diagnostics) == len(cells)
+    assert len(decoded_diagnostics) == 506
+    assert set(verified) <= expected_paths
     assert any(row.get("missing") == ["amount"] for _, _, row in scoped)
     scoped_seconds = perf_counter() - started
     assert set(opened) == expected_paths
