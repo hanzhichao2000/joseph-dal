@@ -35,6 +35,7 @@ class CapabilityDeclaration(BaseModel):
     window_limits: Window | None = None
     coverage_start: date | None = None
     derived_from: tuple[str, ...] | None = None
+    projected_from: tuple[str, ...] | None = None
 
 
 @runtime_checkable

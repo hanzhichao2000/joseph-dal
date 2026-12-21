@@ -24,11 +24,19 @@ from joseph_dal.partitioned import (
     iter_partitioned_rows,
     read_partition_manifest,
 )
-from joseph_dal.row_provider import Row, RowProviderError, RowProviderSpec
+from joseph_dal.row_provider import (
+    MISSING_KEY,
+    Row,
+    RowProviderError,
+    RowProviderSpec,
+    check_missing,
+)
 from joseph_dal.verify import AdmittedRevision
 
 MANIFEST_PATH = "partitions.json"
 BOUNDARY_PATH = "boundary.txt"
+# Written only when a row names a missing field, so revisions without diagnostics keep their ids.
+MISSING_PATH = "missing.json"
 _FORMAT_VERSION = 2
 
 
@@ -61,17 +69,15 @@ def write_rows(
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
+    diagnostics: list[list[Any]] = []
     for cell, row in pairs:
         if cell.capability_id != spec.capability_id:
             raise RowProviderError(
                 f"row provider {spec.provider_id!r} produced {cell.capability_id!r}"
             )
-        missing = [name for name in spec.fields if name not in row]
-        if missing:
-            raise RowProviderError(
-                f"row provider {spec.provider_id!r} row for {cell} "
-                f"is missing declared fields: {missing}"
-            )
+        named = check_missing(spec, cell, row)
+        if named:
+            diagnostics.append([_cell_day(cell).isoformat(), cell.symbol, list(named)])
         by_partition.setdefault(_partition_path(_cell_day(cell)), []).append((cell, row))
     if not by_partition:
         raise RowProviderError(f"row provider {spec.provider_id!r} returned no rows")
@@ -133,6 +139,15 @@ def write_rows(
             }
         )
     auxiliary: list[str] = []
+    if diagnostics:
+        payload = json.dumps(
+            {"missing": sorted(diagnostics, key=lambda item: (item[0], item[1] or ""))},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        (out_dir / MISSING_PATH).write_bytes(payload)
+        files.append(RevisionFile(path=MISSING_PATH, size=len(payload), digest=_digest(payload)))
+        auxiliary.append(MISSING_PATH)
     if boundary is not None:
         payload = boundary.isoformat().encode()
         (out_dir / BOUNDARY_PATH).write_bytes(payload)
@@ -189,4 +204,22 @@ def iter_rows(
     manifest = read_partition_manifest(revision)
     wanted = manifest.coverage.cells if cells is None else cells
     columns = tuple(dict.fromkeys(("day", "symbol", "known_at", *spec.fields)))
-    yield from iter_partitioned_rows(revision, cells=wanted, columns=columns)
+    missing = read_missing(revision, spec=spec)
+    for cell, stamp, row in iter_partitioned_rows(revision, cells=wanted, columns=columns):
+        named = missing.get(cell)
+        if named:
+            row[MISSING_KEY] = list(named)
+        yield cell, stamp, row
+
+
+def read_missing(
+    revision: AdmittedRevision, *, spec: RowProviderSpec
+) -> dict[CoverageCell, tuple[str, ...]]:
+    """The admitted revision's missing diagnostics by cell; empty when it records none."""
+    if not any(entry.path == MISSING_PATH for entry in revision.record.files):
+        return {}
+    raw = json.loads(revision.read_bytes(MISSING_PATH))
+    return {
+        CoverageCell(spec.capability_id, date.fromisoformat(day), symbol): tuple(names)
+        for day, symbol, names in raw["missing"]
+    }

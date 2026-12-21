@@ -101,6 +101,7 @@ def register_row_provider(
                 source=spec.source,
                 history_mode=spec.history_mode,
                 derived_from=spec.derived_from or None,
+                projected_from=spec.projected_from or None,
             ),
         )
 
@@ -110,11 +111,14 @@ def register_row_provider(
         @staticmethod
         def compatible(revision: AdmittedRevision) -> bool:
             record = revision.record
-            return (
-                record.capability_id == spec.capability_id
-                and record.source == spec.source
-                and record.schema_version == schema_version
-            )
+            if record.capability_id != spec.capability_id or record.source != spec.source:
+                return False
+            # Older versions are refused by name; the previous one is admitted but decoded by
+            # the reader registered for it, since this reader decodes the current layout only.
+            if record.schema_version == schema_version:
+                return True
+            registry.admit_version(spec.capability_id, record.schema_version)
+            return False
 
         @staticmethod
         def closed_week_before() -> date:

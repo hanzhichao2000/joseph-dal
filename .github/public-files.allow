@@ -154,6 +154,7 @@ tests/test_row_discovery.py
 tests/test_row_provider.py
 tests/test_row_registration.py
 tests/test_row_store.py
+tests/test_schema_gate.py
 tests/test_streaming.py
 tests/test_transport.py
 tests/test_universe.py

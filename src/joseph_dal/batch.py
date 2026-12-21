@@ -41,7 +41,7 @@ from joseph_dal.protocols import (
     ReadPolicy,
     Transport,
 )
-from joseph_dal.row_provider import RowProviderSpec, SchemaRegistry
+from joseph_dal.row_provider import RowProviderSpec, SchemaRegistry, SchemaVersionRefused
 from joseph_dal.streaming import _decode_scoped
 from joseph_dal.verify import AdmittedRevision, _AdmissionMemo, admit_receipt_file
 
@@ -239,19 +239,20 @@ def discover_batch_providers(
                     raise ProviderDiscoveryError(
                         f"row provider {name!r} must register with a matching provider_id"
                     )
+                _refuse_row_schema_version(name, provider, provider.capability_id)
                 specs[name] = provider
                 continue
             if not isinstance(provider, type) or getattr(provider, "provider_id", None) != name:
                 raise ProviderDiscoveryError(
                     f"provider {name!r} must register a class with a matching provider_id"
                 )
-            if callable(getattr(provider, "fetch", None)) and callable(
-                getattr(provider, "acquire", None)
-            ):
-                raise ProviderDiscoveryError(
-                    f"provider {name!r} exposes both fetch and acquire: "
-                    "a row provider delivers rows and DAL publishes"
-                )
+            if callable(getattr(provider, "fetch", None)):
+                if callable(getattr(provider, "acquire", None)):
+                    raise ProviderDiscoveryError(
+                        f"provider {name!r} exposes both fetch and acquire: "
+                        "a row provider delivers rows and DAL publishes"
+                    )
+                _refuse_row_schema_version(name, provider, getattr(provider, "capability_id", None))
             exports[name] = provider
 
     for name, provider in exports.items():
@@ -313,6 +314,15 @@ def discover_batch_providers(
             memory_batch and not callable(getattr(provider, "memory_sources", None))
         ):
             raise ProviderDiscoveryError(f"provider {name!r} has invalid in-memory declaration")
+        for item in capabilities:
+            if item.projected_from is not None and (
+                not item.projected_from
+                or any(not upstream.strip() for upstream in item.projected_from)
+            ):
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} capability {item.capability_id!r} has an invalid "
+                    "projected_from: a projection names its upstream capabilities"
+                )
         capabilities_by_id = {item.capability_id: item for item in capabilities}
         if len(capabilities_by_id) != len(capabilities):
             raise ProviderDiscoveryError(f"provider {name!r} repeats a capability ID")
@@ -349,6 +359,20 @@ def discover_batch_providers(
             spec, registry=schemas, controlled=controlled, offline_config=offline_config
         )
     return providers
+
+
+def _refuse_row_schema_version(name: str, provider: object, capability: object) -> None:
+    """A row provider references a capability; DAL alone supplies its schema version."""
+    missing = object()
+    if getattr_static(provider, "schema_version", missing) is missing:
+        declared = getattr(provider, "capabilities", None)
+        if not declared:
+            return
+        capability = capability or getattr(next(iter(declared)), "capability_id", None)
+    raise ProviderDiscoveryError(
+        f"row provider {name!r} declares a schema_version for capability {capability!r}; "
+        "DAL supplies the schema version from its registry"
+    )
 
 
 @dataclass
@@ -502,6 +526,8 @@ class _BatchSource:
     def compatible(self, revision: AdmittedRevision) -> bool:
         try:
             compatible = self.offline.compatible(revision)
+        except SchemaVersionRefused:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise self._failed("compatibility check", exc) from None
         if type(compatible) is not bool:
