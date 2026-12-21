@@ -41,7 +41,12 @@ from joseph_dal.protocols import (
     ReadPolicy,
     Transport,
 )
-from joseph_dal.row_provider import RowProviderSpec, SchemaRegistry, SchemaVersionRefused
+from joseph_dal.row_provider import (
+    RowProviderSpec,
+    SchemaReaderMissing,
+    SchemaRegistry,
+    SchemaVersionRefused,
+)
 from joseph_dal.streaming import _decode_scoped
 from joseph_dal.verify import AdmittedRevision, _AdmissionMemo, admit_receipt_file
 
@@ -97,11 +102,19 @@ def cache_publication_hook(
             before.st_size,
         ) != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size):
             raise DalHostError("published receipt changed during verification")
-        if (record.source, record.schema_version, record.capability_id) != (
-            declaration.source,
-            declaration.schema_version,
-            capability,
-        ) or not source.compatible(revision):
+        if (record.source, record.capability_id) != (declaration.source, capability):
+            raise DalHostError("published revision is incompatible with the cache index")
+        if record.schema_version != declaration.schema_version:
+            if declaration.previous_schema_version is None:
+                raise DalHostError("published revision is incompatible with the cache index")
+            if record.schema_version != declaration.previous_schema_version:
+                raise SchemaVersionRefused(
+                    capability,
+                    record.schema_version,
+                    declaration.schema_version,
+                    declaration.previous_schema_version,
+                )
+        if not source.compatible(revision):
             raise DalHostError("published revision is incompatible with the cache index")
         coverage = source.coverage(revision)
         if not coverage.supported:
@@ -523,10 +536,16 @@ class _BatchSource:
         except Exception as exc:  # noqa: BLE001
             raise self._failed("closed-week check", exc) from None
 
+    def admit_schema_version(self, version: str) -> None:
+        method = getattr(self.registration.provider, "admit_schema_version", None)
+        if method is None:
+            raise ValueError("revision identity mismatch")
+        method(version)
+
     def compatible(self, revision: AdmittedRevision) -> bool:
         try:
             compatible = self.offline.compatible(revision)
-        except SchemaVersionRefused:
+        except (SchemaVersionRefused, SchemaReaderMissing):
             raise
         except Exception as exc:  # noqa: BLE001
             raise self._failed("compatibility check", exc) from None
@@ -547,7 +566,7 @@ class _BatchSource:
         except Exception as exc:  # noqa: BLE001
             raise self._failed("coverage check", exc) from None
         if not isinstance(value, Coverage) or (
-            (value.source, value.schema_version) != (self.source, self.schema_version)
+            (value.source, value.schema_version) != (self.source, revision.record.schema_version)
             or any(cell.capability_id != self.declaration.capability_id for cell in value.cells)
         ):
             raise DalHostError(

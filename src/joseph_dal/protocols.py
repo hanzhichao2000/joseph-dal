@@ -36,6 +36,7 @@ class CapabilityDeclaration(BaseModel):
     coverage_start: date | None = None
     derived_from: tuple[str, ...] | None = None
     projected_from: tuple[str, ...] | None = None
+    previous_schema_version: str | None = None
 
 
 @runtime_checkable

@@ -66,6 +66,7 @@ def write_rows(
     schema_version: str,
     out_dir: Path,
     boundary: date | None = None,
+    conditional_fields: tuple[str, ...] = (),
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
@@ -75,7 +76,7 @@ def write_rows(
             raise RowProviderError(
                 f"row provider {spec.provider_id!r} produced {cell.capability_id!r}"
             )
-        named = check_missing(spec, cell, row)
+        named = check_missing(spec, cell, row, conditional_fields=conditional_fields)
         if named:
             diagnostics.append([_cell_day(cell).isoformat(), cell.symbol, list(named)])
         by_partition.setdefault(_partition_path(_cell_day(cell)), []).append((cell, row))

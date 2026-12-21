@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
+from typing import cast
 
 from joseph_api import RevisionRecord
 
@@ -24,6 +25,7 @@ from joseph_dal.row_provider import (
     Row,
     RowProviderError,
     RowProviderSpec,
+    SchemaReaderMissing,
     SchemaRegistry,
     iter_cells,
 )
@@ -48,7 +50,9 @@ class _Export:
         schema_version: str,
         pairs: list[tuple[CoverageCell, Row]],
         boundary: date,
+        conditional_fields: tuple[str, ...],
     ) -> None:
+        self.conditional_fields = conditional_fields
         self.spec, self.schema_version, self.pairs, self.boundary = (
             spec,
             schema_version,
@@ -63,6 +67,7 @@ class _Export:
             schema_version=self.schema_version,
             out_dir=out_dir,
             boundary=self.boundary,
+            conditional_fields=self.conditional_fields,
         )
 
 
@@ -75,6 +80,7 @@ def register_row_provider(
     transports: tuple[Transport, ...] = ("live", "file"),
     published_only: bool = False,
     week: Callable[[], date] = _week,
+    previous_reader: BatchProviderRegistration | None = None,
 ) -> BatchProviderRegistration:
     """Wrap a validated row-provider specification into a batch provider registration.
 
@@ -82,7 +88,19 @@ def register_row_provider(
     file-only replay registration does; ``week`` supplies the current closed-week boundary.
     """
     registry.validate(spec)
-    schema_version = registry.for_capability(spec.capability_id).schema_version
+    schema = registry.for_capability(spec.capability_id)
+    schema_version = schema.schema_version
+    if previous_reader is not None:
+        previous = previous_reader.capabilities.get(spec.capability_id)
+        if (
+            previous is None
+            or previous.schema_version != schema.previous_version
+            or previous.source != spec.source
+        ):
+            raise RowProviderError(
+                f"previous reader for {spec.capability_id!r} does not match {schema.previous_version!r}"
+            )
+    old_provider = previous_reader.provider if previous_reader is not None else None
 
     declared_transports, replay_only = transports, published_only
 
@@ -98,6 +116,7 @@ def register_row_provider(
             CapabilityDeclaration(
                 capability_id=spec.capability_id,
                 schema_version=schema_version,
+                previous_schema_version=schema.previous_version,
                 source=spec.source,
                 history_mode=spec.history_mode,
                 derived_from=spec.derived_from or None,
@@ -109,16 +128,22 @@ def register_row_provider(
             auth_source = staticmethod(spec.auth_source)
 
         @staticmethod
+        def admit_schema_version(version: str) -> None:
+            registry.admit_version(spec.capability_id, version)
+
+        @staticmethod
         def compatible(revision: AdmittedRevision) -> bool:
             record = revision.record
             if record.capability_id != spec.capability_id or record.source != spec.source:
                 return False
-            # Older versions are refused by name; the previous one is admitted but decoded by
-            # the reader registered for it, since this reader decodes the current layout only.
+            registry.admit_version(spec.capability_id, record.schema_version)
             if record.schema_version == schema_version:
                 return True
-            registry.admit_version(spec.capability_id, record.schema_version)
-            return False
+            if old_provider is None:
+                raise SchemaReaderMissing(
+                    f"capability {spec.capability_id!r} schema version {record.schema_version!r} has no registered compatible reader"
+                )
+            return bool(old_provider.compatible(revision))
 
         @staticmethod
         def closed_week_before() -> date:
@@ -136,6 +161,8 @@ def register_row_provider(
         def coverage(revision: AdmittedRevision) -> Coverage:
             from joseph_dal.partitioned import read_partition_manifest
 
+            if revision.record.schema_version != schema_version and old_provider is not None:
+                return cast(Coverage, old_provider.coverage(revision))
             return coverage_from_manifest(
                 read_partition_manifest(revision), spec=spec, schema_version=schema_version
             )
@@ -144,12 +171,23 @@ def register_row_provider(
         def iter_events(
             revision: AdmittedRevision, capability: str
         ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            if revision.record.schema_version != schema_version and old_provider is not None:
+                return cast(
+                    Iterator[tuple[CoverageCell, datetime, Row]],
+                    old_provider.iter_events(revision, capability),
+                )
             return iter_rows(revision, spec=spec)
 
         @staticmethod
         def iter_events_scoped(
             revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
         ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            if revision.record.schema_version != schema_version and old_provider is not None:
+                return (
+                    event
+                    for event in old_provider.iter_events(revision, capability)
+                    if event[0] in cells
+                )
             return iter_rows(revision, spec=spec, cells=cells)
 
         def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
@@ -181,7 +219,7 @@ def register_row_provider(
             ).encode()
             destination = target_dir / hashlib.sha256(canonical).hexdigest()
             publish_revision(
-                _Export(spec, schema_version, pairs, boundary),
+                _Export(spec, schema_version, pairs, boundary, schema.conditional_fields),
                 spec.capability_id,
                 None,
                 destination,

@@ -950,3 +950,15 @@ The provider uses a fixed 15:00 Asia/Shanghai close as an offline replay assumpt
 That timestamp is not evidence of actual historical receipt or publication time.
 The declared static candidate scope and listing dates do not prove dynamic membership
 changes or authorize selling halted holdings.
+
+### Schema version and missing values
+
+Row capabilities admit the current schema and its declared previous version. A previous-version
+revision requires a compatible reader registered with `register_row_provider(previous_reader=...)`;
+its recorded version remains in the revision provenance. Older versions are refused by name.
+
+A capability schema may declare `conditional_fields` for fields whose explicit `None` means
+not applicable. The capability review must document each field's availability rule, including
+when it does not apply. An omitted key is still missing and needs a `missing` diagnostic, as
+does `None` for an ordinary field. `missing` is a reserved row key; use
+`row.get("missing") or []` when reading a row.

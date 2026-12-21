@@ -30,6 +30,10 @@ class RowProviderError(ValueError):
     """A row-provider specification or its capability schema reference is invalid."""
 
 
+class SchemaReaderMissing(RowProviderError):
+    """An admitted previous schema has no registered compatible reader."""
+
+
 class SchemaVersionRefused(RowProviderError):
     """A revision's schema version is outside its capability's N / N-1 acceptance window."""
 
@@ -84,11 +88,21 @@ class CapabilitySchema:
     fields: tuple[str, ...]
     pit_fields: tuple[str, ...] = ()
     bump: SchemaBump | None = None
+    conditional_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.capability_id.strip() or not self.schema_version.strip():
             raise RowProviderError("capability schema requires an id and a schema version")
         _check_names(self.fields, owner=self.capability_id, label="fields")
+        unknown_conditional = set(self.conditional_fields) - set(self.fields)
+        if unknown_conditional:
+            raise RowProviderError(
+                f"conditional fields outside schema: {sorted(unknown_conditional)}"
+            )
+        if self.conditional_fields:
+            _check_names(
+                self.conditional_fields, owner=self.capability_id, label="conditional fields"
+            )
         unknown = set(self.pit_fields) - set(self.fields)
         if unknown:
             raise RowProviderError(
@@ -207,7 +221,7 @@ class SchemaRegistry:
             )
         if review is not None:
             review.check(schema, schema.fields)
-        elif schema.capability_id not in ESTABLISHED_CAPABILITIES:
+        elif schema.capability_id not in ESTABLISHED_CAPABILITIES or schema.conditional_fields:
             raise RowProviderError(
                 f"capability {schema.capability_id!r} requires an accepted review record "
                 "(projected_from, fact or view, per-field point-in-time semantics)"
@@ -232,7 +246,14 @@ class SchemaRegistry:
         unrecorded = (set(schema.fields) ^ set(existing.fields)) - changed
         if unrecorded:
             raise RowProviderError(f"{owner} does not record changed fields {sorted(unrecorded)}")
-        review.check(schema, [name for name in schema.fields if name in changed])
+        review.check(
+            schema,
+            [
+                name
+                for name in schema.fields
+                if name in changed or name in schema.conditional_fields
+            ],
+        )
         self._schemas[schema.capability_id] = schema
         return schema
 
@@ -323,7 +344,9 @@ class SchemaRegistry:
         return spec
 
 
-def check_missing(spec: RowProviderSpec, cell: CoverageCell, row: Row) -> tuple[str, ...]:
+def check_missing(
+    spec: RowProviderSpec, cell: CoverageCell, row: Row, *, conditional_fields: tuple[str, ...] = ()
+) -> tuple[str, ...]:
     """Return the row's missing diagnostic; refuse an absent field the diagnostic does not name.
 
     A field is absent when its key is missing or its value is ``None``.
@@ -343,7 +366,13 @@ def check_missing(spec: RowProviderSpec, cell: CoverageCell, row: Row) -> tuple[
         raise RowProviderError(
             f"{owner} missing diagnostic names a field that carries a value: {present}"
         )
-    silent = [name for name in spec.fields if row.get(name) is None and name not in named]
+    silent = [
+        name
+        for name in spec.fields
+        if row.get(name) is None
+        and name not in named
+        and not (name in conditional_fields and name in row)
+    ]
     if silent:
         raise RowProviderError(f"{owner} has absent fields without a missing diagnostic: {silent}")
     return tuple(sorted(named))

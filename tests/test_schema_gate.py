@@ -18,6 +18,7 @@ from joseph_dal.row_provider import (
     RowProviderError,
     RowProviderSpec,
     SchemaBump,
+    SchemaReaderMissing,
     SchemaRegistry,
     SchemaVersionRefused,
     ViewRoutedToProjection,
@@ -177,27 +178,60 @@ def test_bump_with_a_field_without_point_in_time_semantics_leaves_schema_unchang
     assert reg.for_capability(CAP) is V2
 
 
-def test_row_reader_refuses_an_older_revision_naming_the_version(tmp_path: Path):
-    reg = registry(V1, V2, V3)
-    registration = register_row_provider(
-        spec(fields=("close", "margin_rate", "amount")), registry=reg
+def test_pinned_revision_window_uses_registered_previous_reader(tmp_path: Path):
+    from joseph_dal.preflight import SourceSpec, preflight
+
+    row = {"day": "2024-01-02", "symbol": "IF2401", "close": 1.0, "margin_rate": 0.2}
+    old_spec = spec(fetch=lambda cells: [row])
+    old = register_row_provider(old_spec, registry=registry(V1, V2))
+    old_source = _BatchSource(
+        old, old.capabilities[CAP], "local_first", tmp_path / "w", tmp_path / "t"
     )
-
-    class Revision:
-        class record:
-            capability_id = CAP
-            source = "fixture"
-            schema_version = "1"
-
+    (root,) = old_source.acquire(frozenset({CELL}))
+    current = preflight({CELL}, SourceSpec(old_source, revisions=(root,)))
+    assert current.revisions[0].revision.record.schema_version == "2"
+    new_spec = spec(fields=("close", "margin_rate", "amount"))
+    new = register_row_provider(new_spec, registry=registry(V1, V2, V3), previous_reader=old)
     source = _BatchSource(
-        registration, registration.capabilities[CAP], "local_first", tmp_path, tmp_path
+        new, new.capabilities[CAP], "strict_local", tmp_path / "w2", tmp_path / "t2"
     )
-    with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'1'"):
-        source.compatible(Revision())  # type: ignore[arg-type]
-    Revision.record.schema_version = "2"
-    assert source.compatible(Revision()) is False  # previous version: its own reader decodes it
-    Revision.record.schema_version = "3"
-    assert source.compatible(Revision()) is True
+    no_reader = register_row_provider(new_spec, registry=registry(V1, V2, V3))
+    without = _BatchSource(
+        no_reader, no_reader.capabilities[CAP], "strict_local", tmp_path / "w0", tmp_path / "t0"
+    )
+    with pytest.raises(SchemaReaderMissing, match=r"'contract-day'.*'2'.*reader"):
+        preflight({CELL}, SourceSpec(without, revisions=(root,)))
+    result = preflight({CELL}, SourceSpec(source, revisions=(root,)))
+    assert result.revisions[0].revision.record.schema_version == "2"
+    assert next(source.iter_events(result.revisions[0].revision, CAP))[2]["margin_rate"] == 0.2
+    assert result.manifest["revisions"][0]["record"]["schema_version"] == "2"
+    v4 = replace(V3, schema_version="4", bump=SchemaBump("3", ("amount",)))
+    refused = register_row_provider(new_spec, registry=registry(V1, V2, V3, v4))
+    source = _BatchSource(
+        refused, refused.capabilities[CAP], "strict_local", tmp_path / "w3", tmp_path / "t3"
+    )
+    with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'2'"):
+        preflight({CELL}, SourceSpec(source, revisions=(root,)))
+
+
+def test_conditional_none_is_explicit_and_required_missing_is_still_refused(tmp_path: Path):
+    schema = replace(V2, conditional_fields=("margin_rate",))
+    reg = registry(V1, schema)
+    row = {"day": "2024-01-02", "symbol": "IF2401", "close": 1.0, "margin_rate": None}
+    registration = register_row_provider(spec(fetch=lambda cells: [row]), registry=reg)
+    source = _BatchSource(
+        registration, registration.capabilities[CAP], "local_first", tmp_path / "w", tmp_path / "t"
+    )
+    assert list(source.acquire(frozenset({CELL})))
+    from joseph_dal.row_provider import check_missing
+
+    del row["margin_rate"]
+    with pytest.raises(RowProviderError, match="margin_rate"):
+        check_missing(spec(), CELL, row, conditional_fields=schema.conditional_fields)
+    row["margin_rate"] = None
+    row["close"] = None
+    with pytest.raises(RowProviderError, match="close"):
+        check_missing(spec(), CELL, row, conditional_fields=schema.conditional_fields)
 
 
 # 4.8 — absent fields are recorded as missing

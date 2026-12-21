@@ -49,6 +49,7 @@ DECLARED_PROVIDER_ATTRIBUTES = frozenset(
         "_retire_corrupt_revision",
         "_start_cache",
         "acquire",
+        "admit_schema_version",
         "auth_source",
         "cache_default",
         "capabilities",
@@ -78,13 +79,11 @@ DECLARED_PROVIDER_ATTRIBUTES = frozenset(
         "work_dir",
     }
 )
-_PROVIDER_RECEIVER = r"(?:^|\.)(?:provider|offline)$"
 
 
 def provider_probes(text):
     """Attribute names the source probes on a provider object by literal name."""
     import ast
-    import re
 
     probes = set()
     for node in ast.walk(ast.parse(text)):
@@ -93,7 +92,7 @@ def provider_probes(text):
         func = node.func
         name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
         if name in ("getattr", "hasattr", "getattr_static") and len(node.args) >= 2:
-            receiver, literal = node.args[0], node.args[1]
+            literal = node.args[1]
         elif (
             name == "get"
             and isinstance(func, ast.Attribute)
@@ -101,29 +100,44 @@ def provider_probes(text):
             and getattr(func.value.func, "id", None) == "vars"
             and func.value.args
         ):
-            receiver, literal = func.value.args[0], node.args[0]
+            literal = node.args[0]
         else:
             continue
-        if (
-            isinstance(literal, ast.Constant)
-            and isinstance(literal.value, str)
-            and re.search(_PROVIDER_RECEIVER, ast.unparse(receiver))
-        ):
+        if isinstance(literal, ast.Constant) and isinstance(literal.value, str):
             probes.add(literal.value)
     return probes
+
+
+# Reviewed literal probes on non-provider objects, scoped to the host module.
+NON_PROVIDER_PROBES = {
+    "batch.py": {"DAL_PROVIDERS", "__dataclass_params__", "declaration", "field", "rows"},
+    "daily.py": {"bars", "module", "provider_priority", "require_field"},
+    "function_source.py": {"__name__"},
+    "memory_batch.py": {"availability"},
+    "preflight.py": {"close", "declaration", "previous_schema_version"},
+    "streaming.py": {"close"},
+    "universe.py": {
+        "_history_signatures",
+        "_identity_cache",
+        "_latest_cache",
+        "_resolution_indexes",
+        "_row_cache",
+    },
+    "universe_filter.py": {"dist", "matches_selector", "metadata", "value"},
+}
 
 
 def undeclared_provider_probes(sources):
     known = DECLARED_PROVIDER_ATTRIBUTES | KNOWN_OPTIONAL_METHODS
     return {
-        module: sorted(found - known)
+        module: sorted(found - known - NON_PROVIDER_PROBES.get(module, set()))
         for module, text in sources.items()
-        if (found := provider_probes(text)) - known
+        if (found := provider_probes(text)) - known - NON_PROVIDER_PROBES.get(module, set())
     }
 
 
 def test_host_probes_no_undeclared_provider_method():
-    sources = {path.name: path.read_text() for path in sorted(ROOT.glob("*.py"))}
+    sources = {str(path.relative_to(ROOT)): path.read_text() for path in sorted(ROOT.rglob("*.py"))}
     assert undeclared_provider_probes(sources) == {}
 
 
@@ -136,8 +150,8 @@ def test_known_optional_methods_pass_the_probe_guard():
 
 def test_planted_private_provider_method_fails_naming_the_module():
     planted = (
-        "def read(provider):\n"
-        "    return getattr(provider, '_planted_daily_terms', None)\n"
+        "def read(plugin):\n"
+        "    return getattr(plugin, '_planted_daily_terms', None)\n"
         "def scoped(self):\n"
         "    return vars(self.registration.provider).get('planted_option') is True\n"
     )
