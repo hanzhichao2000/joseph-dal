@@ -74,6 +74,7 @@ src/joseph_dal/republication.py
 src/joseph_dal/row_provider.py
 src/joseph_dal/row_registration.py
 src/joseph_dal/row_store.py
+src/joseph_dal/schemas.py
 src/joseph_dal/streaming.py
 src/joseph_dal/universe.py
 src/joseph_dal/universe_filter.py
