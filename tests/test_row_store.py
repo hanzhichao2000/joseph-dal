@@ -201,3 +201,11 @@ def test_datetime_known_at_is_used_as_event_timestamp(tmp_path):
     revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
     ((_, actual, _),) = list(iter_rows(revision, spec=spec()))
     assert actual == stamp
+
+
+def test_row_missing_a_declared_field_is_refused(tmp_path):
+    entries = pairs()
+    cell, row = entries[0]
+    entries[0] = (cell, {k: v for k, v in row.items() if k != "amount"})
+    with pytest.raises(RowProviderError, match="amount"):
+        write_rows(entries, spec=spec(), schema_version="1", out_dir=tmp_path / "r")

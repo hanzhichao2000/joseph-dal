@@ -66,3 +66,24 @@ def test_class_with_both_fetch_and_acquire_is_refused():
 
     with pytest.raises(ProviderDiscoveryError, match="both fetch and acquire"):
         discover_batch_providers([module_with({"both": Both})], controlled=True)
+
+
+def test_name_collision_between_class_and_spec_is_refused():
+    class Full:
+        provider_id = "rows"
+        transports = ("file",)
+        capabilities = ()
+
+    with pytest.raises(ProviderDiscoveryError, match="conflicting"):
+        discover_batch_providers(
+            [module_with({"rows": Full}), module_with({"rows": spec()})],
+            controlled=True,
+            schemas=schemas(),
+        )
+
+
+def test_registration_carries_cache_default():
+    registration = discover_batch_providers(
+        [module_with({"rows": spec()})], controlled=True, schemas=schemas()
+    )["rows"]
+    assert registration.provider.cache_default is True

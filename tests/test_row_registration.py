@@ -5,7 +5,7 @@ import pytest
 
 from joseph_dal.batch import _BatchSource
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.preflight import SourceSpec, preflight
+from joseph_dal.preflight import GapError, SourceSpec, _preflight, preflight
 from joseph_dal.row_provider import (
     CapabilitySchema,
     RowProviderError,
@@ -136,3 +136,20 @@ def test_empty_fetch_publishes_nothing(tmp_path):
     spec, _ = make_spec(fetch=lambda cells: [])
     _, roots, _ = acquire(tmp_path, {CELL_A}, spec=(spec, []))
     assert roots == []
+
+
+def test_requested_cell_missing_from_a_revision_fails_naming_it(tmp_path):
+    spec, _ = make_spec(fetch=lambda cells: rows_for({CELL_A}))
+    registration, roots, _ = acquire(tmp_path, {CELL_A, CELL_B}, spec=(spec, []))
+    source = _BatchSource(
+        registration,
+        registration.capabilities["daily_bars"],
+        "local_first",
+        tmp_path / "work2",
+        tmp_path / "target",
+        on_gap="reject",
+    )
+    with pytest.raises(GapError) as caught:
+        _preflight({CELL_A, CELL_B}, source, tmp_path / "target", persist_manifest=False)
+    assert caught.value.gaps == {CELL_B}
+    assert "day=datetime.date(2024, 1, 3)" in str(caught.value)
