@@ -1005,7 +1005,8 @@ only through the admitted revision's verified methods. The caller supplies the c
 `expected_record` to preflight, which verifies all receipt files before either callback. The
 manifest records `legacy_adapter: {"id": adapter_id}`; replay requires the same adapter identity.
 Optional `covered_empty` and `closed_week_before_for_revision` callbacks receive the admitted
-revision and return a frozen set of cells and a date, respectively; empty cells must also have
-a verified partition proof. Callbacks are trusted local code, not a sandbox. The registration
+revision and return a frozen set of cells and a date, respectively. For partitioned revisions,
+empty cells must also have a verified partition proof; legacy non-partition decoders attest them
+from verified revision files. Callbacks are trusted local code, not a sandbox. The registration
 cannot acquire or publish. The index-constituents reader also validates stored row dictionaries
 as observation models before applying its existing scope and availability rules.

@@ -102,12 +102,17 @@ def test_legacy_optional_callbacks_validate_and_use_admitted_revision(tmp_path):
         persist_manifest=False,
     )
     admitted = result.revisions[0].revision
-    assert reg.provider.covered_empty(admitted) == frozenset({cell})
+    assert source.covered_empty(admitted) == frozenset({cell})
     assert source.closed_week_before_for_revision(admitted) == date(2024, 1, 15)
     assert seen
     bad = register_legacy_adapter(replace(adapter, covered_empty=lambda rev: {cell}))
     with pytest.raises(ValueError, match="invalid empty coverage"):
         bad.provider.covered_empty(admitted)
+    outside = CoverageCell("daily", date(2024, 1, 3), "A")
+    bad = register_legacy_adapter(replace(adapter, covered_empty=lambda rev: frozenset({outside})))
+    bad_source = _BatchSource(bad, bad.capabilities["daily"], "strict_local", tmp_path, tmp_path)
+    with pytest.raises(Exception, match="empty coverage proof"):
+        bad_source.covered_empty(admitted)
     bad = register_legacy_adapter(
         replace(adapter, closed_week_before_for_revision=lambda rev: datetime.now(UTC))
     )
@@ -149,3 +154,11 @@ def test_legacy_preflight_exposes_partition_empty_proof(tmp_path):
     admitted = result.revisions[0].revision
     assert source.covered_empty(admitted) == frozenset({CELL_B})
     assert source.closed_week_before_for_revision(admitted) == date(2024, 1, 15)
+    from dataclasses import replace
+
+    bad = register_legacy_adapter(replace(adapter, covered_empty=lambda rev: frozenset({CELL_A})))
+    bad_source = _BatchSource(
+        bad, bad.capabilities["daily_bars"], "strict_local", tmp_path, tmp_path
+    )
+    with pytest.raises(Exception, match="empty coverage proof"):
+        bad_source.covered_empty(admitted)

@@ -582,22 +582,22 @@ class _BatchSource:
         return value
 
     def covered_empty(self, revision: AdmittedRevision) -> frozenset[CoverageCell]:
-        """Return only empty cells attested by this admitted partition manifest."""
+        """Return verified empty cells from a partition or trusted legacy decoder."""
         method = getattr(self.offline, "covered_empty", None)
         if method is None:
             return frozenset()
         try:
-            from joseph_dal.partitioned import read_partition_manifest
+            from joseph_dal.partitioned import _MANIFEST_PATH, read_partition_manifest
 
             value = method(revision)
-            manifest = read_partition_manifest(revision)
             coverage = self.coverage(revision)
-            if (
-                not isinstance(value, frozenset)
-                or not value <= manifest.empty_cells
-                or not value <= coverage.cells
-            ):
+            if not isinstance(value, frozenset) or not value <= coverage.cells:
                 raise ValueError("invalid empty coverage proof")
+            has_manifest = any(f.path == _MANIFEST_PATH for f in revision.record.files)
+            if has_manifest or self.legacy_adapter is None:
+                manifest = read_partition_manifest(revision)
+                if not value <= manifest.empty_cells:
+                    raise ValueError("invalid empty coverage proof")
             return value
         except Exception as exc:  # noqa: BLE001
             raise self._failed("empty coverage proof", exc) from None
