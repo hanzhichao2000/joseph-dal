@@ -7,9 +7,6 @@ enter — adding one requires the recorded review the schema-gate spec describes
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
-
 from joseph_dal.row_provider import CapabilitySchema, SchemaRegistry
 
 DAILY_BARS = CapabilitySchema(
@@ -50,24 +47,6 @@ AMOUNT_ESTIMATOR_ID = "typical_price_notional"
 AMOUNT_ESTIMATOR_VERSION = "1"
 AMOUNT_ESTIMATOR_INPUTS = ("volume", "multiplier", "high", "low", "close")
 
-MISSING_REASONS = ("missing", "unsupported")
-
-
-def encode_missing(diagnostics: Mapping[str, str] | None) -> str | None:
-    """Encode missing-field diagnostics as the ``missing`` value; None when none are missing."""
-    if not diagnostics:
-        return None
-    bad = {name: reason for name, reason in diagnostics.items() if reason not in MISSING_REASONS}
-    if bad:
-        raise ValueError(f"missing reasons must be one of {MISSING_REASONS}: {bad}")
-    return json.dumps(dict(diagnostics), sort_keys=True, separators=(",", ":"))
-
-
-def decode_missing(value: str | None) -> dict[str, str]:
-    """Decode a ``missing`` value; absent diagnostics decode to an empty mapping."""
-    return {} if value is None else dict(json.loads(value))
-
-
 CONTRACT_DAY = CapabilitySchema(
     capability_id="contract-day",
     schema_version="1",
@@ -92,9 +71,7 @@ CONTRACT_DAY = CapabilitySchema(
         "maturity_date",
         "multiplier",
         "margin_rate",
-        # Canonical JSON text of {field: "missing" | "unsupported"} for fields the provider
-        # cannot supply, or None when nothing is missing. Never an empty mapping: Parquet
-        # cannot store one and per-partition struct types would differ.
+        # list[str] naming each field the provider cannot supply; [] when none are missing.
         "missing",
     ),
     pit_fields=(

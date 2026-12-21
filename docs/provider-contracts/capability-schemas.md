@@ -37,12 +37,13 @@ an estimate without it is not a money figure and must not be produced.
 A row is never allowed to present an estimate as vendor-reported. A consumer that
 requires vendor-reported turnover can refuse estimated rows by `amount_basis`.
 
-When neither basis is available, `amount` and `amount_basis` are `None` and `missing` names it.
+When neither basis is available, `amount` and `amount_basis` are `None` and `missing` lists `amount`.
 
-`missing` is stored as canonical JSON text of `{field: "missing" | "unsupported"}`
-(sorted keys, compact), or `None` when no field is missing; it is never `{}`.
-`joseph_dal.schemas.encode_missing` and `decode_missing` convert between the
-mapping and the stored value, so the column type is the same in every partition. A consumer that requires `amount` must treat the
+`missing` is a `list[str]` naming each field the provider cannot supply (for example
+`["amount"]`), and `[]` when nothing is missing. It is the same row value DAL persists
+as named diagnostics, so there is no second diagnostic channel; it carries names only.
+
+A consumer that requires `amount` must treat the
 product as excluded for that session, with a reason, and must not invent a value.
 The same diagnostic names any other field a provider cannot supply, for
 example `margin_rate`.

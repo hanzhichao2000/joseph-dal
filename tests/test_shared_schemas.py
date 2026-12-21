@@ -98,18 +98,7 @@ def test_contract_day_fields_and_pit_fields_are_pinned():
     )
 
 
-def test_missing_encoding_is_canonical_and_none_when_empty():
-    assert schemas.encode_missing({}) is None
-    assert schemas.encode_missing(None) is None
-    text = schemas.encode_missing({"margin_rate": "unsupported", "amount": "missing"})
-    assert text == '{"amount":"missing","margin_rate":"unsupported"}'
-    assert schemas.decode_missing(text) == {"amount": "missing", "margin_rate": "unsupported"}
-    assert schemas.decode_missing(None) == {}
-    with pytest.raises(ValueError, match="missing reasons"):
-        schemas.encode_missing({"amount": "gone"})
-
-
-def test_missing_round_trips_through_the_parquet_row_store(tmp_path):
+def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
     registry = default_registry()
     schema = registry.for_capability("contract-day")
     spec = RowProviderSpec(
@@ -133,11 +122,11 @@ def test_missing_round_trips_through_the_parquet_row_store(tmp_path):
     estimate = ["volume", "multiplier", "high", "low", "close"]
     rows = [
         # January: no field is missing anywhere in the partition.
-        ("2024-01-10", "A", 1.0, 10.0, "vendor_reported", None, None, None),
-        ("2024-01-11", "A", 2.0, 20.0, "estimated", estimate, False, None),
+        ("2024-01-10", "A", 1.0, 10.0, "vendor_reported", None, None, []),
+        ("2024-01-11", "A", 2.0, 20.0, "estimated", estimate, False, []),
         # February: different keys missing in different rows.
-        ("2024-02-12", "A", 3.0, None, None, None, None, {"amount": "missing"}),
-        ("2024-02-13", "A", 4.0, 5.0, "estimated", estimate, False, {"margin_rate": "unsupported"}),
+        ("2024-02-12", "A", 3.0, None, None, None, None, ["amount"]),
+        ("2024-02-13", "A", 4.0, 5.0, "estimated", estimate, False, ["margin_rate"]),
         # March: every row names the same two fields.
         (
             "2024-03-14",
@@ -147,7 +136,7 @@ def test_missing_round_trips_through_the_parquet_row_store(tmp_path):
             None,
             None,
             None,
-            {"amount": "unsupported", "margin_rate": "missing"},
+            ["amount", "margin_rate"],
         ),
     ]
     pairs = []
@@ -160,7 +149,7 @@ def test_missing_round_trips_through_the_parquet_row_store(tmp_path):
             "amount_basis": basis,
             "amount_derived_from": derived,
             "amount_exact": exact,
-            "missing": schemas.encode_missing(missing),
+            "missing": missing,
             "known_at": None,
         }
         pairs.append((spec.cell_key(row), row))
@@ -176,14 +165,13 @@ def test_missing_round_trips_through_the_parquet_row_store(tmp_path):
     )
     revision = admit_receipt_file(tmp_path / "rev", "r.json", record)
     seen = {cell.day.isoformat(): row for cell, _, row in iter_rows(revision, spec=spec)}
-    assert {day: schemas.decode_missing(row["missing"]) for day, row in seen.items()} == {
-        "2024-01-10": {},
-        "2024-01-11": {},
-        "2024-02-12": {"amount": "missing"},
-        "2024-02-13": {"margin_rate": "unsupported"},
-        "2024-03-14": {"amount": "unsupported", "margin_rate": "missing"},
+    assert {day: row["missing"] for day, row in seen.items()} == {
+        "2024-01-10": [],
+        "2024-01-11": [],
+        "2024-02-12": ["amount"],
+        "2024-02-13": ["margin_rate"],
+        "2024-03-14": ["amount", "margin_rate"],
     }
-    assert seen["2024-01-10"]["missing"] is None
     assert seen["2024-02-13"]["amount_derived_from"] == estimate
     assert seen["2024-01-10"]["amount_exact"] is None
     assert seen["2024-01-11"]["amount_exact"] is False
