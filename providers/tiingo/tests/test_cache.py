@@ -93,6 +93,7 @@ def test_explicit_cache_and_local_replay(tmp_path, monkeypatch):
     first = CoverageCell("daily_bars", date(2024, 1, 2), mapping.symbol)
     second = CoverageCell("daily_bars", date(2024, 1, 3), mapping.symbol)
     result = cached_preflight({first}, source, cache)
+    assert result.journal[0]["auth_source"]["kind"] == "explicit"
     assert "test-token" not in json.dumps(result.journal)
     assert "test-token" not in json.dumps(result.manifest)
     repeat = cached_preflight({first}, source, cache)
@@ -275,3 +276,55 @@ def test_identical_missing_adjusted_values_do_not_conflict(tmp_path, monkeypatch
     list(source.acquire(frozenset({cell})))
     result = cached_preflight({cell}, source, cache)
     assert len(result.revisions) == 1
+
+
+def test_changed_ticker_mapping_is_not_served_from_the_old_instrument(tmp_path, monkeypatch):
+    provider = tiingo(tmp_path)
+    mapping = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 10))
+    alternate = InstrumentMapping("NASDAQ.MSFT", "OTHER", date(2024, 1, 1), date(2024, 1, 10))
+    fetched = []
+
+    def fake_daily(mapping, days, **kwargs):
+        fetched.append(mapping.ticker)
+        price = 10 if mapping.ticker == "MSFT" else 77
+        return [raw_row(mapping, day, open=price, close=price) for day in sorted(days)]
+
+    monkeypatch.setattr(provider, "_daily", fake_daily)
+    cell = CoverageCell("daily_bars", date(2024, 1, 2), mapping.symbol)
+    _, source, cache = cached_source(provider, [mapping], tmp_path)
+    cached_preflight({cell}, source, cache)
+    _, other, cache = cached_source(provider, [alternate], tmp_path)
+    result = cached_preflight({cell}, other, cache)
+    assert fetched == ["MSFT", "OTHER"]
+    (revision,) = result.revisions
+    stream = open_stream([revision], "daily_bars")
+    assert stream.next()["close"] == 77
+    _, same, cache = cached_source(provider, [mapping], tmp_path)
+    cached_preflight({cell}, same, cache)
+    assert fetched == ["MSFT", "OTHER"]
+
+
+def test_incremental_acquisitions_merge_through_merged_rows(tmp_path, monkeypatch):
+    provider = tiingo(tmp_path)
+    mappings = [
+        InstrumentMapping(symbol, ticker, date(2024, 1, 1), date(2024, 1, 10))
+        for symbol, ticker in (("NASDAQ.MSFT", "MSFT"), ("NASDAQ.AAPL", "AAPL"))
+    ]
+    _, source, cache = cached_source(provider, mappings, tmp_path)
+    monkeypatch.setattr(
+        provider,
+        "_daily",
+        lambda mapping, days, **kwargs: [raw_row(mapping, day) for day in sorted(days)],
+    )
+    msft = {CoverageCell("daily_bars", date(2024, 1, d), "NASDAQ.MSFT") for d in (2, 3)}
+    both = msft | {CoverageCell("daily_bars", date(2024, 1, d), "NASDAQ.AAPL") for d in (2, 3)}
+    cached_preflight(msft, source, cache)
+    result = cached_preflight(both, source, cache)
+    assert len(result.revisions) == 2
+    rows = list(merged_rows(result.revisions))
+    assert [r["day"] for r in rows] == sorted(r["day"] for r in rows)
+    assert {(r["day"], r["symbol"]) for r in rows} == {(c.day, c.symbol) for c in both}
+    assert len(rows) == 4
+    overlapping = [result.revisions[0], result.revisions[0]]
+    with pytest.raises(ValueError, match="overlapping revision scopes"):
+        list(merged_rows(overlapping))

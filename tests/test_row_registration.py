@@ -80,12 +80,30 @@ def acquire(tmp_path: Path, cells, spec=None):
     return registration, roots, calls
 
 
-def test_acquire_publishes_through_dal_and_reads_back(tmp_path):
+def spy_on_publication(monkeypatch):
+    import sys
+
+    from joseph_dal import publish, row_registration
+
+    callers = []
+    real = publish.publish_revision
+
+    def spy(*args, **kwargs):
+        callers.append(sys._getframe(1).f_globals["__name__"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(publish, "publish_revision", spy)
+    monkeypatch.setattr(row_registration, "publish_revision", spy)
+    return callers
+
+
+def test_acquire_publishes_through_dal_and_reads_back(tmp_path, monkeypatch):
+    callers = spy_on_publication(monkeypatch)
     registration, roots, calls = acquire(tmp_path, {CELL_A, CELL_B})
     assert calls == [frozenset({CELL_A, CELL_B})]
     assert len(roots) == 1
+    assert callers == ["joseph_dal.row_registration"]
     provider = registration.provider
-    assert not hasattr(provider, "publish_revision")
 
     result = preflight(
         {CELL_A, CELL_B},
@@ -153,3 +171,4 @@ def test_requested_cell_missing_from_a_revision_fails_naming_it(tmp_path):
         _preflight({CELL_A, CELL_B}, source, tmp_path / "target", persist_manifest=False)
     assert caught.value.gaps == {CELL_B}
     assert "day=datetime.date(2024, 1, 3)" in str(caught.value)
+    assert "AAA" in str(caught.value)

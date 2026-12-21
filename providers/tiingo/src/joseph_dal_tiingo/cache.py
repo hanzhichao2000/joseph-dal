@@ -222,6 +222,16 @@ class TiingoRows:
             raise ValueError("explicit mappings are required")
         self.interval = interval
 
+    @property
+    def mapping_digest(self) -> str:
+        """Cached rows are valid only for the mapping that chose their tickers."""
+        canonical = json.dumps(
+            sorted(
+                (m.symbol, m.ticker, m.start.isoformat(), m.end.isoformat()) for m in self.mappings
+            )
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
     @staticmethod
     def cell_key(row: dict[str, Any]) -> CoverageCell:
         return CoverageCell(CAPABILITY, date.fromisoformat(row["day"]), row["symbol"])
@@ -278,11 +288,13 @@ def row_provider(
         cell_key=rows.cell_key,
         fetch=rows.fetch,
         cache_default=rows.cache_default,
+        source_identity=f"{SOURCE}-{rows.mapping_digest}",
+        auth_source=lambda: provider._credentials.auth_source.as_dict(),
     )
 
 
 def merged_rows(revisions: Iterable[ScopedRevision[AdmittedRevision]]) -> Iterator[dict[str, Any]]:
-    """Merge individually ordered scoped revisions without repeating cached cells."""
+    """Merge individually ordered scoped revisions (by day) without repeating cached cells."""
     streams: list[Stream[AdmittedRevision, dict[str, Any]]] = [
         open_stream((revision,), CAPABILITY) for revision in revisions
     ]
@@ -297,7 +309,7 @@ def merged_rows(revisions: Iterable[ScopedRevision[AdmittedRevision]]) -> Iterat
             _, index = heapq.heappop(pending)
             stream = streams[index]
             row = stream.next()
-            key = (row["symbol"], row["date"])
+            key = (row["symbol"], str(row.get("day", row.get("date"))))
             if key in seen:
                 raise ValueError("overlapping revision scopes")
             seen.add(key)

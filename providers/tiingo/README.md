@@ -47,7 +47,9 @@ Only dates before DAL's closed-week boundary are eligible for shared cache disco
 cache and work directories. Only validated rows count as coverage. Missing dates are not
 automatically interpreted as market closures. The reader uses UTC midnight as a synthetic label
 for a source trading date, not a trade time. DAL rows carry `day`, `symbol`, `known_at` and the
-`daily_bars` fields; the ticker mapping and open interest are not stored in DAL's layout.
+`daily_bars` fields; open interest is not stored. The revision source identity includes a digest of
+the explicit mapping, so changing any mapping refetches instead of reusing rows chosen under the
+old one. Credential provenance (never the token) is recorded in the request journal.
 
 ```python
 from joseph_dal.row_registration import register_row_provider
@@ -63,8 +65,9 @@ Pass the registration to DAL's batch selection as for any provider. Existing unm
 `TiingoLocalReader([mapping])` is file-only and can replay a pinned manifest through DAL
 `preflight` without creating a live provider, and `TiingoLegacyLocalReader([mapping])` reads
 raw-v1 revisions with a missing adjusted close as NaN. Use `merged_rows` for multi-symbol or
-fragmented revisions of the legacy layout: generic DAL `open_stream` reads revisions sequentially,
-so overlapping time windows may otherwise fail ordering checks.
+incrementally acquired revisions: generic DAL `open_stream` reads revisions sequentially, so
+overlapping time windows may otherwise fail ordering checks. It yields rows ordered by day,
+rejects overlapping scopes, and reads both the DAL row layout and the legacy layout.
 
 For a standard DAL export with a plan permitting retention, call
 `provider.configure_export(mapping, days, enable_persistent_cache=True)`, then pass the

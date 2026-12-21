@@ -8,11 +8,12 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from inspect import signature
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from typing import Any, ClassVar, get_args, is_typeddict
 from uuid import uuid4
 
@@ -20,20 +21,26 @@ from joseph_dal.batch import (
     BatchProviderRegistration,
     _BatchSource,
     _check_cache_namespace,
+    discover_batch_providers,
     resolve_cache_root,
     select_preflight,
 )
-from joseph_dal.coverage import CoverageCell
+from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.preflight import PreflightResult, _preflight
+from joseph_dal.protocols import CapabilityDeclaration
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
 from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import Stream, open_stream
+from joseph_dal.verify import AdmittedRevision
 
 Key = tuple[str, date]
 Row = dict[str, Any]
 DailyFunction = Callable[..., Iterable[Mapping[str, Any]]]
 _CAP = "local-daily"
+_V1_SCHEMA = "local-daily-v1"
+_V1_DATA = "rows.json"
+_V1_BOUNDARY = "closed-week-before.txt"
 
 
 @dataclass(frozen=True)
@@ -176,6 +183,66 @@ def _registration(
     )
 
 
+def _legacy_registration(identity: str) -> BatchProviderRegistration:
+    """Read-only reader for pinned local-daily-v1 revisions (whole-file JSON); v2 is written only."""
+
+    class Provider:
+        provider_id = identity
+        transports = ("file",)
+        published_only = True
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id=_CAP,
+                schema_version=_V1_SCHEMA,
+                source=identity,
+                history_mode="by_date",
+            ),
+        )
+
+        @staticmethod
+        def compatible(revision: AdmittedRevision) -> bool:
+            return revision.record.source == identity
+
+        @staticmethod
+        def closed_week_before() -> date:
+            return _week()
+
+        @staticmethod
+        def closed_week_before_for_revision(revision: AdmittedRevision) -> date:
+            if not any(f.path == _V1_BOUNDARY for f in revision.record.files):
+                return date.min
+            raw = revision.read_bytes(_V1_BOUNDARY)
+            return min(_week(), date.fromisoformat(raw.decode()))
+
+        @staticmethod
+        def coverage(revision: AdmittedRevision) -> Coverage:
+            rows = json.loads(revision.read_bytes(_V1_DATA))
+            cells = frozenset(_cell(*_key(row)) for row in rows)
+            if len(cells) != len(rows):
+                raise DuplicateLocalRow
+            return Coverage(identity, _V1_SCHEMA, cells, True)
+
+        @staticmethod
+        def iter_events(
+            revision: AdmittedRevision, capability: str
+        ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            for raw in json.loads(revision.read_bytes(_V1_DATA)):
+                symbol, day = _key(raw)
+                payload = {k: v for k, v in raw.items() if k not in ("day", "symbol")}
+                row = {"day": day, "symbol": symbol, "payload": _json(payload).decode()}
+                yield _cell(symbol, day), datetime.combine(day, time.min, UTC), row
+
+    module = ModuleType("local_daily_v1")
+    vars(module)["DAL_PROVIDERS"] = {identity: Provider}
+    return discover_batch_providers([module], controlled=True)[identity]
+
+
+def _has_v1(cache: Path) -> bool:
+    return cache.is_dir() and any(
+        _V1_SCHEMA.encode() in receipt.read_bytes() for receipt in cache.glob("*/receipt.json")
+    )
+
+
 @dataclass(kw_only=True)
 class _PreparingSource(_BatchSource):
     """Select via the published reader's per-revision boundary, dispatch gaps via live DAL."""
@@ -236,6 +303,28 @@ class LocalSource:
             "provider-" + sha256(identity.encode()).hexdigest()
         )
         _check_cache_namespace(cache)
+        if _has_v1(cache):
+            with TemporaryDirectory() as work:
+                legacy = _legacy_registration(identity)
+                old = _PreparingSource(
+                    legacy,
+                    legacy.capabilities[_CAP],
+                    "local_first",
+                    Path(work),
+                    cache,
+                    on_gap="reject",
+                    fetch=None,
+                )
+                selection = _preflight(
+                    demand,
+                    old,
+                    cache_dir=cache,
+                    allow_partial=True,
+                    dispatch_partial=False,
+                    persist_manifest=False,
+                )
+                if not selection.gaps:
+                    return _result(selection, self.fields)
         with TemporaryDirectory() as work:
             source = _PreparingSource(
                 reg,
@@ -299,7 +388,11 @@ def replay_local(manifest: Mapping[str, Any]) -> LocalResult:
     identity = manifest["source"]
     if not isinstance(identity, str) or not re.fullmatch(r"local-[0-9a-f]{64}", identity):
         raise ValueError("expected a local daily manifest")
-    reg = _registration(identity)
+    reg = (
+        _legacy_registration(identity)
+        if manifest.get("schema_version") == _V1_SCHEMA
+        else _registration(identity)
+    )
     demand = {_cell(*_key(row)) for row in manifest["demand"]}
     with TemporaryDirectory() as work:
         _, selection = select_preflight(

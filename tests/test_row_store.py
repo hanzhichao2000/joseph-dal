@@ -198,16 +198,23 @@ def test_uncovered_cell_does_not_open_same_month_partition(tmp_path, monkeypatch
     assert opened == []
 
 
-def test_datetime_known_at_is_used_as_event_timestamp(tmp_path):
-    stamp = datetime(2020, 1, 2, 15, tzinfo=UTC)
-    cell = CoverageCell("daily_bars", date(2020, 1, 2), "AAA")
-    entries = [(cell, {"close": 1.0, "amount": 2.0, "known_at": stamp})]
+def test_late_known_at_does_not_reorder_or_break_the_daily_stream(tmp_path):
+    first = CoverageCell("daily_bars", date(2024, 1, 2), "AAA")
+    second = CoverageCell("daily_bars", date(2024, 1, 3), "AAA")
+    entries = [
+        (first, {"close": 1.0, "amount": 2.0, "known_at": datetime(2024, 1, 10, tzinfo=UTC)}),
+        (second, {"close": 1.0, "amount": 2.0, "known_at": datetime(2024, 1, 4, tzinfo=UTC)}),
+    ]
     record = publish_revision(
         Export(entries), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
     )
     revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
-    ((_, actual, _),) = list(iter_rows(revision, spec=spec()))
-    assert actual == stamp
+    events = list(iter_rows(revision, spec=spec()))
+    assert [(cell, stamp) for cell, stamp, _ in events] == [
+        (first, datetime(2024, 1, 2, tzinfo=UTC)),
+        (second, datetime(2024, 1, 3, tzinfo=UTC)),
+    ]
+    assert events[0][2]["known_at"] == datetime(2024, 1, 10, tzinfo=UTC)
 
 
 def test_row_missing_a_declared_field_is_refused(tmp_path):
@@ -216,3 +223,12 @@ def test_row_missing_a_declared_field_is_refused(tmp_path):
     entries[0] = (cell, {k: v for k, v in row.items() if k != "amount"})
     with pytest.raises(RowProviderError, match="amount"):
         write_rows(entries, spec=spec(), schema_version="1", out_dir=tmp_path / "r")
+
+
+def test_arrow_type_failure_is_a_row_provider_error_with_context(tmp_path):
+    entries = pairs()
+    cell, row = entries[0]
+    entries[0] = (cell, {**row, "close": "not-a-number"})
+    with pytest.raises(RowProviderError, match=r"fixture.*close|close.*fixture") as caught:
+        write_rows(entries, spec=spec(), schema_version="1", out_dir=tmp_path / "r")
+    assert "2010-01" in str(caught.value)

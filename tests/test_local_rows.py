@@ -137,7 +137,20 @@ def test_replay_registration_is_file_only_and_cannot_acquire(tmp_path):
         list(registration.provider().acquire(frozenset({cell}), target_dir=tmp_path))
 
 
-def test_live_registration_is_live_only_and_publishes_through_dal(tmp_path):
+def test_live_registration_is_live_only_and_publishes_through_dal(tmp_path, monkeypatch):
+    import sys
+
+    from joseph_dal import publish, row_registration
+
+    callers = []
+    real = publish.publish_revision
+
+    def spy(*args, **kwargs):
+        callers.append(sys._getframe(1).f_globals["__name__"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(publish, "publish_revision", spy)
+    monkeypatch.setattr(row_registration, "publish_revision", spy)
     calls = []
 
     def fetch(cells):
@@ -146,8 +159,67 @@ def test_live_registration_is_live_only_and_publishes_through_dal(tmp_path):
 
     registration = _registration("local-" + "2" * 64, fetch)
     assert registration.transports == ("live",)
-    assert not hasattr(registration.provider, "publish_revision")
     cell = CoverageCell("local-daily", D1, "A")
     (root,) = registration.provider().acquire(frozenset({cell}), target_dir=tmp_path)
     assert calls == [frozenset({cell})]
+    assert callers == ["joseph_dal.row_registration"]
     assert (root / "receipt.json").is_file()
+
+
+def _publish_v1(root, identity, rows, boundary):
+    import json
+    from hashlib import sha256
+
+    from joseph_api import RevisionFile, RevisionRecord
+
+    data = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
+    stamp = boundary.isoformat().encode()
+
+    class V1:
+        def export(self, capability, window, out_dir):
+            (out_dir / "rows.json").write_bytes(data)
+            (out_dir / "closed-week-before.txt").write_bytes(stamp)
+            files = (
+                RevisionFile(
+                    path="closed-week-before.txt", size=len(stamp), digest=sha256(stamp).hexdigest()
+                ),
+                RevisionFile(path="rows.json", size=len(data), digest=sha256(data).hexdigest()),
+            )
+            digest = RevisionRecord.compute_content_digest(
+                capability, "local-daily-v1", identity, files
+            )
+            return RevisionRecord(
+                capability_id=capability,
+                schema_version="local-daily-v1",
+                source=identity,
+                revision_id=digest,
+                content_digest=digest,
+                files=files,
+            )
+
+    publish_revision(V1(), "local-daily", None, root, receipt_name="receipt.json")
+
+
+def test_pinned_v1_revisions_stay_readable_without_rerunning_the_function(tmp_path):
+    from hashlib import sha256
+
+    calls = []
+
+    def fn(symbols, days):
+        calls.append(symbols)
+        return []
+
+    feed = local(fn, source="demo", version="1")
+    identity = feed.registration.provider_id
+    known = datetime(2024, 2, 6, tzinfo=UTC).isoformat()
+    rows = [{"symbol": "A", "day": D1.isoformat(), "score": 2, "known_at": known}]
+    cache = tmp_path / ("provider-" + sha256(identity.encode()).hexdigest())
+    cache.mkdir()
+    _publish_v1(cache / "v1", identity, rows, date(2024, 2, 12))
+
+    result = feed.prepare([("A", D1)], cache_dir=tmp_path, allow_acquire=True)
+    assert calls == []
+    assert result.rows == ({"symbol": "A", "day": D1.isoformat(), "score": 2, "known_at": known},)
+    assert not result.gaps
+    assert replay_local(result.manifest).rows == result.rows
+    assert calls == []

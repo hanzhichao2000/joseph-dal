@@ -7,7 +7,7 @@ fields it supplies and which of them carry point-in-time evidence, and hands DAL
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -17,6 +17,9 @@ Row = dict[str, Any]
 CellKey = Callable[[Row], CoverageCell]
 FetchRows = Callable[[frozenset[CoverageCell]], Iterable[Row]]
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
+
+
+RESERVED_ROW_KEYS = frozenset({"symbol", "day", "timestamp", "known_at"})
 
 
 class RowProviderError(ValueError):
@@ -66,11 +69,17 @@ class RowProviderSpec:
     cache_default: bool = True
     history_mode: HistoryMode = "by_date"
     derived_from: tuple[str, ...] = ()
+    source_identity: str | None = None
+    auth_source: Callable[[], Mapping[str, Any]] | None = None
 
     @property
     def source(self) -> str:
-        """Revision source identity defaults to the provider id, as in function_source."""
-        return self.provider_id
+        """Revision source identity: the provider id unless the provider pins more into it.
+
+        Revisions are reused only under an equal source, so a provider whose rows depend on
+        configuration (for example an instrument mapping) folds that into ``source_identity``.
+        """
+        return self.source_identity or self.provider_id
 
 
 @dataclass
@@ -104,6 +113,11 @@ class SchemaRegistry:
             raise RowProviderError("row provider requires a non-empty provider_id")
         schema = self.for_capability(spec.capability_id)
         _check_names(spec.fields, owner=owner, label="fields")
+        reserved = RESERVED_ROW_KEYS & set(spec.fields)
+        if reserved:
+            raise RowProviderError(
+                f"{owner} declares reserved row key names as fields: {sorted(reserved)}"
+            )
         undeclared = set(spec.fields) - set(schema.fields)
         if undeclared:
             raise RowProviderError(
@@ -125,6 +139,8 @@ class SchemaRegistry:
             raise RowProviderError(f"{owner} requires a callable cell_key")
         if not callable(spec.fetch):
             raise RowProviderError(f"{owner} requires a callable fetch")
+        if spec.auth_source is not None and not callable(spec.auth_source):
+            raise RowProviderError(f"{owner} auth_source must be a callable")
         if type(spec.cache_default) is not bool:
             raise RowProviderError(f"{owner} cache_default must be a bool")
         if spec.history_mode not in ("by_date", "snapshot_with_backfill", "snapshot_only"):

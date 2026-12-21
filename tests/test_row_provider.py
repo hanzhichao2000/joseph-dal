@@ -65,8 +65,16 @@ def test_unregistered_capability_is_refused():
         fresh().validate(spec(capability_id="unknown-capability"))
 
 
-@pytest.mark.parametrize("member", ["provider_id", "fields", "cell_key", "fetch"])
-def test_missing_member_is_refused_by_name(member):
+@pytest.mark.parametrize(
+    ("member", "message"),
+    [
+        ("provider_id", r"requires a non-empty provider_id"),
+        ("fields", r"requires a non-empty fields"),
+        ("cell_key", r"requires a callable cell_key"),
+        ("fetch", r"requires a callable fetch"),
+    ],
+)
+def test_missing_member_is_refused_by_name(member, message):
     broken = {
         "provider_id": "",
         "fields": (),
@@ -75,7 +83,14 @@ def test_missing_member_is_refused_by_name(member):
     }[member]
     with pytest.raises(RowProviderError) as excinfo:
         fresh().validate(spec(**{member: broken}))
-    assert member.split("_")[0] in str(excinfo.value)
+    assert excinfo.match(message)
+    assert "reference" in str(excinfo.value) or member == "provider_id"
+
+
+@pytest.mark.parametrize("name", ["symbol", "day", "timestamp", "known_at"])
+def test_reserved_row_key_names_cannot_be_declared_fields(name):
+    with pytest.raises(RowProviderError, match=f"reserved.*{name}"):
+        fresh().validate(spec(fields=("close", name)))
 
 
 def test_undeclared_field_is_refused_by_name():

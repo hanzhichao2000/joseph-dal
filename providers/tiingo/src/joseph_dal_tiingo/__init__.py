@@ -316,6 +316,9 @@ class TiingoProvider:
 # memory imports this module's classes, so it is imported after they exist.
 from . import memory
 
+# The cached row provider (cache.row_provider) needs caller-verified mappings and credentials, so it
+# is registered explicitly with register_row_provider; entry-point discovery stays on the memory
+# provider until the cache-policy phase (P1) resolves per-provider settings.
 DAL_PROVIDERS = {
     "tiingo": TiingoProvider,
     "exchange_calendars": memory.ExchangeCalendarsMemoryProvider,

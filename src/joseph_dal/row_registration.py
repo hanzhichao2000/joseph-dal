@@ -88,6 +88,7 @@ def register_row_provider(
 
     class Provider:
         provider_id = spec.provider_id
+        source = spec.source
         transports = declared_transports
         published_only = replay_only
         receipt_name = "receipt.json"
@@ -102,6 +103,9 @@ def register_row_provider(
                 derived_from=spec.derived_from or None,
             ),
         )
+
+        if spec.auth_source is not None:
+            auth_source = staticmethod(spec.auth_source)
 
         @staticmethod
         def compatible(revision: AdmittedRevision) -> bool:

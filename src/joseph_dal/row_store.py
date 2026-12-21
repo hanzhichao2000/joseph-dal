@@ -46,12 +46,8 @@ def _cell_day(cell: CoverageCell) -> date:
     return cell.day
 
 
-def _timestamp(cell: CoverageCell, row: Row) -> datetime:
-    known = row.get("known_at")
-    if isinstance(known, str):
-        return datetime.fromisoformat(known)
-    if isinstance(known, datetime):
-        return known
+def _timestamp(cell: CoverageCell) -> datetime:
+    # Daily stream order is (day, symbol); known_at is availability evidence, never the stamp.
     return datetime.combine(_cell_day(cell), time.min, UTC)
 
 
@@ -93,17 +89,28 @@ def write_rows(
         entries = sorted(
             by_partition[path], key=lambda item: (_cell_day(item[0]), item[0].symbol or "")
         )
-        columns: dict[str, list[Any]] = {
-            "symbol": pa.array([cell.symbol for cell, _ in entries], type=pa.string()),
-            "day": pa.array([_cell_day(cell) for cell, _ in entries], type=pa.date32()),
-            "timestamp": pa.array(
-                [_timestamp(cell, row) for cell, row in entries],
-                type=pa.timestamp("us", tz="UTC"),
+
+        def column(name: str, values: list[Any], arrow_type: Any = None, *, at: str = path) -> Any:
+            try:
+                return pa.array(values, type=arrow_type)
+            except (pa.ArrowException, TypeError, ValueError) as exc:
+                raise RowProviderError(
+                    f"row provider {spec.provider_id!r} field {name!r} in {at} has "
+                    f"inconsistent or unsupported value types: {exc}"
+                ) from exc
+
+        columns: dict[str, Any] = {
+            "symbol": column("symbol", [cell.symbol for cell, _ in entries], pa.string()),
+            "day": column("day", [_cell_day(cell) for cell, _ in entries], pa.date32()),
+            "timestamp": column(
+                "timestamp",
+                [_timestamp(cell) for cell, _ in entries],
+                pa.timestamp("us", tz="UTC"),
             ),
-            "known_at": [row.get("known_at") for _, row in entries],
+            "known_at": column("known_at", [row.get("known_at") for _, row in entries]),
         }
         for name in spec.fields:
-            columns[name] = [row.get(name) for _, row in entries]
+            columns[name] = column(name, [row.get(name) for _, row in entries])
         table = pa.table(columns)
         target = out_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)

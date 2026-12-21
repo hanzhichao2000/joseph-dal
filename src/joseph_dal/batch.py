@@ -442,6 +442,12 @@ class _BatchSource:
         self.registration._maintenance.start(self.target_dir.parent)
 
     @property
+    def auth_source(self) -> Mapping[str, Any] | None:
+        """Credential provenance a row provider declared; never the credential itself."""
+        hook = getattr(self.registration.provider, "auth_source", None)
+        return hook() if callable(hook) else None
+
+    @property
     def source(self) -> str:
         return self.declaration.source
 
