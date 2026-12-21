@@ -23,6 +23,7 @@ from joseph_dal.row_provider import Row, RowProviderError, RowProviderSpec
 from joseph_dal.verify import AdmittedRevision
 
 MANIFEST_PATH = "partitions.json"
+BOUNDARY_PATH = "boundary.txt"
 _FORMAT_VERSION = 2
 
 
@@ -46,6 +47,7 @@ def write_rows(
     spec: RowProviderSpec,
     schema_version: str,
     out_dir: Path,
+    boundary: date | None = None,
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
@@ -94,8 +96,18 @@ def write_rows(
                 ],
             }
         )
+    auxiliary: list[str] = []
+    if boundary is not None:
+        payload = boundary.isoformat().encode()
+        (out_dir / BOUNDARY_PATH).write_bytes(payload)
+        files.append(RevisionFile(path=BOUNDARY_PATH, size=len(payload), digest=_digest(payload)))
+        auxiliary.append(BOUNDARY_PATH)
     manifest = json.dumps(
-        {"format_version": _FORMAT_VERSION, "partitions": manifest_partitions},
+        {
+            "format_version": _FORMAT_VERSION,
+            "partitions": manifest_partitions,
+            "auxiliary_files": auxiliary,
+        },
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
@@ -111,7 +123,7 @@ def write_rows(
         source=spec.source,
         revision_id=digest,
         content_digest=digest,
-        files=files,
+        files=tuple(files),
     )
 
 
@@ -158,6 +170,6 @@ def iter_rows(
             stamp = (
                 datetime.fromisoformat(known)
                 if isinstance(known, str)
-                else datetime.combine(cell.day, time.min, UTC)
+                else datetime.combine(_cell_day(cell), time.min, UTC)
             )
             yield cell, stamp, row

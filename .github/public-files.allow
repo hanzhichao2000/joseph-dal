@@ -72,6 +72,7 @@ src/joseph_dal/quickstart.py
 src/joseph_dal/ranked_futures.py
 src/joseph_dal/republication.py
 src/joseph_dal/row_provider.py
+src/joseph_dal/row_registration.py
 src/joseph_dal/row_store.py
 src/joseph_dal/streaming.py
 src/joseph_dal/universe.py
@@ -147,7 +148,9 @@ tests/test_republication.py
 tests/test_request_journal.py
 tests/test_revision.py
 tests/test_revision_publish.py
+tests/test_row_discovery.py
 tests/test_row_provider.py
+tests/test_row_registration.py
 tests/test_row_store.py
 tests/test_streaming.py
 tests/test_transport.py

@@ -41,6 +41,7 @@ from joseph_dal.protocols import (
     ReadPolicy,
     Transport,
 )
+from joseph_dal.row_provider import RowProviderSpec, SchemaRegistry
 from joseph_dal.streaming import _decode_scoped
 from joseph_dal.verify import AdmittedRevision, _AdmissionMemo, admit_receipt_file
 
@@ -213,9 +214,11 @@ def discover_batch_providers(
     controlled: bool = False,
     offline_config: Mapping[str, str] | None = None,
     provider_ids: set[str] | frozenset[str] | None = None,
+    schemas: SchemaRegistry | None = None,
 ) -> dict[str, BatchProviderRegistration]:
     """Read module registrations without activation, optionally selecting provider IDs."""
     exports: dict[str, type[Any]] = {}
+    specs: dict[str, RowProviderSpec] = {}
     for module in modules:
         entries = vars(module).get("DAL_PROVIDERS", {})
         if not isinstance(entries, Mapping):
@@ -226,9 +229,23 @@ def discover_batch_providers(
             _validate_provider_id(name)
             if name in exports:
                 raise ProviderDiscoveryError(f"conflicting batch provider registration {name!r}")
+            if isinstance(provider, RowProviderSpec):
+                if provider.provider_id != name:
+                    raise ProviderDiscoveryError(
+                        f"row provider {name!r} must register with a matching provider_id"
+                    )
+                specs[name] = provider
+                continue
             if not isinstance(provider, type) or getattr(provider, "provider_id", None) != name:
                 raise ProviderDiscoveryError(
                     f"provider {name!r} must register a class with a matching provider_id"
+                )
+            if callable(getattr(provider, "fetch", None)) and callable(
+                getattr(provider, "acquire", None)
+            ):
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} exposes both fetch and acquire: "
+                    "a row provider delivers rows and DAL publishes"
                 )
             exports[name] = provider
 
@@ -316,6 +333,14 @@ def discover_batch_providers(
             MappingProxyType(dict(offline_config or {})),
             _maintenance=maintenance,
         )
+    for name, spec in specs.items():
+        if schemas is None:
+            raise ProviderDiscoveryError(
+                f"row provider {name!r} requires a capability schema registry"
+            )
+        from joseph_dal.row_registration import register_row_provider
+
+        providers[name] = register_row_provider(spec, registry=schemas)
     return providers
 
 
