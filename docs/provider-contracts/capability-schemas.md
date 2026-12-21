@@ -3,17 +3,21 @@
 DAL declares one row schema per capability id (`joseph_dal.schemas`). A provider
 references the capability and supplies a subset of its fields; DAL supplies the
 schema version. Row keys (`symbol`, `day`, `timestamp`, `known_at`) are never schema
-fields. Every schema is version `"1"`. Fields listed as point-in-time carry a
-`known_at` rule.
+fields. Every schema listed here is version `"1"`. Fields marked (PIT) below are
+point-in-time and carry a `known_at` rule; unmarked fields are identity, label or
+diagnostic fields with none.
 
-| Capability | Fields |
+| Capability | Fields (PIT marked) |
 | --- | --- |
-| `contract-day` | `product`, `open`, `high`, `low`, `close`, `volume`, `open_interest`, `settle`, `amount`, amount basis fields, `listing_date`, `maturity_date`, `multiplier`, `margin_rate`, `missing` |
-| `contract-catalog` | `product`, `listing_date`, `maturity_date` |
-| `trading_calendar` | `is_trading` |
-| `execution-costs` | `rate`, `fixed_per_lot`, `multiplier`, `close_rate`, `close_today_rate`, `close_fixed_per_lot`, `close_today_fixed_per_lot` |
-| `contract-observation` | `open_interest`, `volume`, `close` |
-| `contract-bars-5m`, `index-bars-5m` | `bar_timestamp`, `instrument`, `open`, `high`, `low`, `close`, `volume` |
+| `contract-day` | `product`, `open` (PIT), `high` (PIT), `low` (PIT), `close` (PIT), `volume` (PIT), `open_interest` (PIT), `settle` (PIT), `amount` (PIT), `amount_basis`, `amount_derived_from`, `amount_estimator`, `amount_estimator_version`, `amount_exact`, `listing_date` (PIT), `maturity_date` (PIT), `multiplier` (PIT), `margin_rate` (PIT), `missing` |
+| `contract-catalog` | `product` (PIT), `listing_date` (PIT), `maturity_date` (PIT) |
+| `trading_calendar` | `is_trading` (PIT) |
+| `execution-costs` | `rate`, `fixed_per_lot`, `multiplier`, `close_rate`, `close_today_rate`, `close_fixed_per_lot`, `close_today_fixed_per_lot` (all PIT) |
+| `contract-observation` | `open_interest`, `volume`, `close` (all PIT) |
+| `contract-bars-5m`, `index-bars-5m` | `bar_timestamp`, `instrument`, `open` (PIT), `high` (PIT), `low` (PIT), `close` (PIT), `volume` (PIT) |
+
+For the bar capabilities the row key `timestamp` is the availability time of the bar
+and `bar_timestamp` is the bar's own (bar-end) label; they are different values.
 
 ## `contract-day.amount`
 
@@ -26,14 +30,19 @@ records its basis in `amount_basis`:
 An estimate is computed as `volume × multiplier × (high + low + close) / 3`. Its row
 sets `amount_derived_from` to `["volume", "multiplier", "high", "low", "close"]`,
 names `amount_estimator` (`typical_price_notional`) and `amount_estimator_version`,
-and sets `amount_exact` to `false`. `volume` is in lots, so multiplier is required;
+and sets `amount_exact` to `false`. For `vendor_reported` rows `amount_exact`, the
+estimate fields and `amount_derived_from` are `None`. `volume` is in lots, so multiplier is required;
 an estimate without it is not a money figure and must not be produced.
 
 A row is never allowed to present an estimate as vendor-reported. A consumer that
 requires vendor-reported turnover can refuse estimated rows by `amount_basis`.
 
-When neither basis is available, `amount` is absent and `missing` names it
-(`"missing"` or `"unsupported"`). A consumer that requires `amount` must treat the
+When neither basis is available, `amount` and `amount_basis` are `None` and `missing` names it.
+
+`missing` is stored as canonical JSON text of `{field: "missing" | "unsupported"}`
+(sorted keys, compact), or `None` when no field is missing; it is never `{}`.
+`joseph_dal.schemas.encode_missing` and `decode_missing` convert between the
+mapping and the stored value, so the column type is the same in every partition. A consumer that requires `amount` must treat the
 product as excluded for that session, with a reason, and must not invent a value.
-The same `missing` diagnostic names any other field a provider cannot supply, for
+The same diagnostic names any other field a provider cannot supply, for
 example `margin_rate`.
