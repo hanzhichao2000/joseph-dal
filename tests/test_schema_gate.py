@@ -510,3 +510,136 @@ def test_configured_previous_reader_preflight(tmp_path: Path, compatible):
         ("decode", "old-config"),
         ("decode", "old-config"),
     ]
+
+
+@pytest.mark.parametrize("boundary_mode", ["valid", "not_closed", "invalid"])
+def test_published_cache_uses_configured_previous_revision_boundary(tmp_path: Path, boundary_mode):
+    import hashlib
+    import json
+    from datetime import UTC, datetime
+
+    from joseph_api import RevisionFile, RevisionRecord
+    from joseph_api.env import Declaration
+
+    from joseph_dal.coverage import Coverage
+    from joseph_dal.preflight import GapError
+    from joseph_dal.preflight_cache import cached_preflight
+    from joseph_dal.publish import publish_revision
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    payload = json.dumps({"closed_before": "2024-01-08", "margin_rate": 0.2}).encode()
+
+    class Exporter:
+        def export(self, capability, window, out_dir):
+            (out_dir / "legacy.json").write_bytes(payload)
+            files = (
+                RevisionFile(
+                    path="legacy.json",
+                    size=len(payload),
+                    digest=hashlib.sha256(payload).hexdigest(),
+                ),
+            )
+            digest = RevisionRecord.compute_content_digest(CAP, "2", "fixture", files)
+            return RevisionRecord(
+                capability_id=CAP,
+                schema_version="2",
+                source="fixture",
+                revision_id=digest,
+                content_digest=digest,
+                files=files,
+            )
+
+    root = cache / "legacy"
+    publish_revision(Exporter(), CAP, None, root, receipt_name="receipt.json")
+    calls = []
+
+    @dataclass(frozen=True)
+    class Session:
+        mode: str
+
+        def compatible(self, revision):
+            return True
+
+        def coverage(self, revision):
+            return Coverage("fixture", "2", frozenset({CELL}), True)
+
+        def iter_events(self, revision, capability):
+            doc = json.loads(revision.read_bytes("legacy.json"))
+            yield CELL, datetime(2024, 1, 2, tzinfo=UTC), {"margin_rate": doc["margin_rate"]}
+
+        def closed_week_before_for_revision(self, revision):
+            calls.append(self.mode)
+            if self.mode == "invalid":
+                return "2024-01-08"
+            if self.mode == "not_closed":
+                return date(2024, 1, 2)
+            return date.fromisoformat(
+                json.loads(revision.read_bytes("legacy.json"))["closed_before"]
+            )
+
+    class Legacy:
+        provider_id = "fixture"
+        transports = ("file",)
+        published_only = True
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id=CAP, schema_version="2", source="fixture", history_mode="by_date"
+            ),
+        )
+        offline_declarations = (Declaration(owner="test", name="MODE", required=True),)
+
+        @staticmethod
+        def offline_session(values):
+            return Session(values["MODE"])
+
+    old = discover_batch_providers(
+        [module_with({"fixture": Legacy})], offline_config={"MODE": boundary_mode}
+    )["fixture"]
+    new = register_row_provider(
+        spec(fields=("close", "margin_rate", "amount")),
+        registry=registry(V1, V2, V3),
+        previous_reader=old,
+        transports=("file",),
+        published_only=True,
+        week=lambda: date(2024, 1, 8),
+    )
+    source = _BatchSource(
+        new, new.capabilities[CAP], "local_first", tmp_path / "work", cache, on_gap="reject"
+    )
+    if boundary_mode == "invalid":
+        with pytest.raises(ValueError, match="reliable closed week boundary"):
+            cached_preflight({CELL}, source, cache)
+    elif boundary_mode == "not_closed":
+        with pytest.raises(GapError):
+            cached_preflight({CELL}, source, cache)
+    else:
+        result = cached_preflight({CELL}, source, cache)
+        assert result.revisions[0].revision.record.schema_version == "2"
+        assert result.manifest["host_counters"]["dispatch_attempts"] == 0
+        revision = result.revisions[0].revision
+        assert next(source.iter_events(revision, CAP))[2]["margin_rate"] == 0.2
+        v4 = replace(V3, schema_version="4", bump=SchemaBump("3", ("amount",)))
+        latest = register_row_provider(
+            spec(fields=("close", "margin_rate", "amount")), registry=registry(V1, V2, V3, v4)
+        )
+        with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'2'"):
+            latest.provider.closed_week_before_for_revision(revision)
+        current = register_row_provider(
+            spec(), registry=registry(V1, V2), week=lambda: date(2024, 1, 8)
+        )
+        assert current.provider.closed_week_before_for_revision(revision) == date.min
+        row = {"day": "2024-01-02", "symbol": "IF2401", "close": 1.0, "margin_rate": 0.2}
+        stamped = register_row_provider(
+            spec(fetch=lambda cells: [row]),
+            registry=registry(V1, V2),
+            week=lambda: date(2024, 1, 15),
+        )
+        producer = _BatchSource(
+            stamped, stamped.capabilities[CAP], "local_first", tmp_path / "w", tmp_path / "t"
+        )
+        (stamped_root,) = producer.acquire(frozenset({CELL}))
+        assert current.provider.closed_week_before_for_revision(
+            admit_receipt_file(stamped_root, "receipt.json")
+        ) == date(2024, 1, 8)
+    assert calls == [boundary_mode]

@@ -195,6 +195,9 @@ def register_row_provider(
 
         @staticmethod
         def closed_week_before_for_revision(revision: AdmittedRevision) -> date:
+            registry.admit_version(spec.capability_id, revision.record.schema_version)
+            if revision.record.schema_version != schema_version:
+                return cast(date, previous_offline().closed_week_before_for_revision(revision))
             # Unstamped snapshots remain replayable but never become automatic hits.
             if not any(f.path == BOUNDARY_PATH for f in revision.record.files):
                 return date.min
