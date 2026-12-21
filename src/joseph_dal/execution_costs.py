@@ -1,4 +1,4 @@
-"""Read execution-cost records from one admitted, receipt-pinned JSON revision."""
+"""Read execution-cost records from one admitted, receipt-pinned revision."""
 
 import json
 import math
@@ -8,6 +8,8 @@ from typing import Any
 
 from joseph_api import RevisionRecord
 
+from joseph_dal.row_store import MANIFEST_PATH, ROW_FORMAT_PATH, iter_rows
+from joseph_dal.schemas import EXECUTION_COSTS
 from joseph_dal.verify import AdmittedRevision
 
 
@@ -93,6 +95,52 @@ class ExecutionCostInputs:
         return self._revision.record
 
     def _read(self) -> tuple[CostRecord, ...]:
+        files = {item.path for item in self._revision.record.files}
+        if files & {MANIFEST_PATH, ROW_FORMAT_PATH}:
+            if "execution-costs.json" in files or not {MANIFEST_PATH, ROW_FORMAT_PATH} <= files:
+                raise ValueError("ambiguous or incomplete execution cost layout")
+            result = []
+            for cell, stamp, row in iter_rows(self._revision, spec=EXECUTION_COSTS):
+                raw = dict(row)
+                missing = raw.pop("missing", ())
+                if "provenance" in raw and not isinstance(raw.pop("provenance"), dict):
+                    raise ValueError("invalid execution cost provenance")
+                optional = {
+                    "close_rate",
+                    "close_today_rate",
+                    "close_fixed_per_lot",
+                    "close_today_fixed_per_lot",
+                }
+                if not isinstance(missing, (list, tuple)) or set(missing) - optional:
+                    raise ValueError("missing execution cost fields")
+                day = raw.pop("day", None)
+                if cell.day is None or day != cell.day or cell.capability_id != "execution-costs":
+                    raise ValueError("invalid execution cost cell")
+                if raw.pop("cell_symbol", cell.symbol) != cell.symbol:
+                    raise ValueError("invalid execution cost cell symbol")
+                timestamp = raw.pop("timestamp", stamp)
+                if isinstance(timestamp, str):
+                    timestamp = datetime.fromisoformat(timestamp)
+                if timestamp != stamp:
+                    raise ValueError("invalid execution cost timestamp")
+                if cell.symbol is not None and raw.get("symbol") != cell.symbol:
+                    raise ValueError("invalid execution cost instrument")
+                if "trading_date" in raw and raw["trading_date"] != cell.day.isoformat():
+                    raise ValueError("invalid execution cost date")
+                raw["trading_date"] = cell.day.isoformat()
+                known_at = raw.get("known_at")
+                if isinstance(known_at, datetime):
+                    raw["known_at"] = known_at.isoformat()
+                if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+                    raise ValueError("invalid execution cost clock")
+                for name in optional:
+                    if raw.get(name) is None:
+                        raw.pop(name, None)
+                result.append(_record(raw))
+            return tuple(result)
+        return self._read_legacy()
+
+    def _read_legacy(self) -> tuple[CostRecord, ...]:
         try:
             raw = json.loads(
                 self._revision.read_bytes("execution-costs.json"), object_pairs_hook=_object

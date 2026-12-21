@@ -6,6 +6,7 @@ import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from functools import cache, partial
 from hashlib import sha256
 from inspect import getattr_static
 from pathlib import Path
@@ -14,7 +15,7 @@ from threading import Lock
 from types import MappingProxyType, ModuleType
 from typing import Any, cast
 
-from joseph_api import AuthDeclaration, RevisionRecord
+from joseph_api import AuthDeclaration, Credentials, RevisionRecord
 from joseph_api.env import Declaration, Registry
 
 from joseph_dal._cache_index import CacheIndex
@@ -24,6 +25,7 @@ from joseph_dal._cache_store import (
     record_access,
     retire_corrupt,
 )
+from joseph_dal.cache_policy import check_uncached_features, resolve_cache_policy
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -31,8 +33,13 @@ from joseph_dal.exceptions import (
     ProviderDiscoveryError,
     UnsupportedDemand,
 )
-from joseph_dal.host import _construct_declaring, _refuse_storage_requirement
-from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, preflight
+from joseph_dal.host import (
+    _construct_declaring,
+    _refuse_mixed_provider,
+    _refuse_storage_requirement,
+)
+from joseph_dal.memory_batch import admit_memory
+from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, _preflight
 from joseph_dal.preflight_cache import _cached_preflight
 from joseph_dal.protocols import (
     AuthDeclaring,
@@ -41,7 +48,13 @@ from joseph_dal.protocols import (
     ReadPolicy,
     Transport,
 )
-from joseph_dal.row_provider import RowProviderSpec, SchemaRegistry
+from joseph_dal.row_provider import (
+    RowProviderFactory,
+    RowProviderSpec,
+    SchemaReaderMissing,
+    SchemaRegistry,
+    SchemaVersionRefused,
+)
 from joseph_dal.streaming import _decode_scoped
 from joseph_dal.verify import AdmittedRevision, _AdmissionMemo, admit_receipt_file
 
@@ -97,11 +110,19 @@ def cache_publication_hook(
             before.st_size,
         ) != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size):
             raise DalHostError("published receipt changed during verification")
-        if (record.source, record.schema_version, record.capability_id) != (
-            declaration.source,
-            declaration.schema_version,
-            capability,
-        ) or not source.compatible(revision):
+        if (record.source, record.capability_id) != (declaration.source, capability):
+            raise DalHostError("published revision is incompatible with the cache index")
+        if record.schema_version != declaration.schema_version:
+            if declaration.previous_schema_version is None:
+                raise DalHostError("published revision is incompatible with the cache index")
+            if record.schema_version != declaration.previous_schema_version:
+                raise SchemaVersionRefused(
+                    capability,
+                    record.schema_version,
+                    declaration.schema_version,
+                    declaration.previous_schema_version,
+                )
+        if not source.compatible(revision):
             raise DalHostError("published revision is incompatible with the cache index")
         coverage = source.coverage(revision)
         if not coverage.supported:
@@ -210,6 +231,18 @@ class BatchProviderRegistration:
             ) from None
 
 
+def _check_rejected_environment(provider: object, offline_config: Mapping[str, str] | None) -> None:
+    rejected = getattr(provider, "rejected_environment_names", ())
+    if not isinstance(rejected, tuple) or any(
+        not isinstance(item, str) or fullmatch(r"[A-Z][A-Z0-9_]*", item) is None
+        for item in rejected
+    ):
+        raise ProviderDiscoveryError("invalid rejected environment field names")
+    for item in rejected:
+        if item in os.environ or (offline_config is not None and item in offline_config):
+            raise ProviderDiscoveryError(f"rejected environment field {item}")
+
+
 def discover_batch_providers(
     modules: Sequence[ModuleType],
     *,
@@ -220,10 +253,22 @@ def discover_batch_providers(
     offline_config: Mapping[str, str] | None = None,
     provider_ids: set[str] | frozenset[str] | None = None,
     schemas: SchemaRegistry | None = None,
+    provider_settings: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, BatchProviderRegistration]:
     """Read module registrations without activation, optionally selecting provider IDs."""
     exports: dict[str, type[Any]] = {}
     specs: dict[str, RowProviderSpec] = {}
+    declarations: dict[str, AuthDeclaration] = {}
+    selected: dict[str, Any] = {}
+    ready = False
+
+    def credentials_for(auth: AuthDeclaration) -> Credentials:
+        from joseph_api import resolve_auth
+
+        if not ready:
+            raise ProviderDiscoveryError("credentials are unavailable during discovery")
+        return resolve_auth(auth, registry=registry, explicit=explicit, controlled=controlled)
+
     for module in modules:
         entries = vars(module).get("DAL_PROVIDERS", {})
         if not isinstance(entries, Mapping):
@@ -232,46 +277,99 @@ def discover_batch_providers(
             if provider_ids is not None and name not in provider_ids:
                 continue
             _validate_provider_id(name)
-            if name in exports or name in specs:
+            if name in selected:
                 raise ProviderDiscoveryError(f"conflicting batch provider registration {name!r}")
-            if isinstance(provider, RowProviderSpec):
-                if provider.provider_id != name:
-                    raise ProviderDiscoveryError(
-                        f"row provider {name!r} must register with a matching provider_id"
-                    )
-                specs[name] = provider
-                continue
-            if not isinstance(provider, type) or getattr(provider, "provider_id", None) != name:
-                raise ProviderDiscoveryError(
-                    f"provider {name!r} must register a class with a matching provider_id"
-                )
-            if callable(getattr(provider, "fetch", None)) and callable(
-                getattr(provider, "acquire", None)
+            _refuse_mixed_provider(name, provider)
+            _refuse_storage_requirement(name, provider)
+            _check_rejected_environment(provider, offline_config)
+            selected[name] = provider
+
+    for name, provider in selected.items():
+        if isinstance(provider, RowProviderFactory):
+            from inspect import Parameter, signature
+
+            if (
+                provider.provider_id != name
+                or not provider.capability_id
+                or not callable(provider.create)
             ):
                 raise ProviderDiscoveryError(
-                    f"provider {name!r} exposes both fetch and acquire: "
-                    "a row provider delivers rows and DAL publishes"
+                    f"row factory {name!r} has invalid identity or callable"
                 )
-            exports[name] = provider
-
-    for name, provider in exports.items():
-        _refuse_storage_requirement(name, provider)
-
-    # Reject obsolete environment fields before any provider or credential activation.
-    for provider in exports.values():
-        rejected = getattr(provider, "rejected_environment_names", ())
-        if not isinstance(rejected, tuple) or any(
-            not isinstance(item, str) or fullmatch(r"[A-Z][A-Z0-9_]*", item) is None
-            for item in rejected
-        ):
-            raise ProviderDiscoveryError("invalid rejected environment field names")
-        for item in rejected:
-            if item in os.environ or (offline_config is not None and item in offline_config):
-                raise ProviderDiscoveryError(f"rejected environment field {item}")
+            factory_settings = (provider_settings or {}).get(name, {})
+            if not isinstance(factory_settings, Mapping) or any(
+                not isinstance(key, str) for key in factory_settings
+            ):
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} capability {provider.capability_id!r} settings must be a mapping"
+                )
+            values = dict(factory_settings)
+            if provider.credential_declaration is not None:
+                auth = provider.credential_declaration
+                if not isinstance(auth, AuthDeclaration) or "credentials" in values:
+                    raise ProviderDiscoveryError(
+                        f"provider {name!r} requires host-managed credentials"
+                    )
+                previous = declarations.get(auth.provider)
+                if previous is not None and previous.disagreeing_keys(auth):
+                    raise ProviderDiscoveryError(
+                        f"provider {name!r} has conflicting credential declarations"
+                    )
+                declarations[auth.provider] = auth
+                values["credentials"] = cache(partial(credentials_for, auth))
+            cache_setting = values.pop("cache", True)
+            if type(cache_setting) is not bool:
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} capability {provider.capability_id!r} setting 'cache' must be bool"
+                )
+            try:
+                factory_signature = signature(provider.create)
+                if any(
+                    p.kind == Parameter.VAR_KEYWORD for p in factory_signature.parameters.values()
+                ):
+                    raise TypeError("factory must declare its settings explicitly")
+                factory_signature.bind(**values)
+            except TypeError as exc:
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} capability {provider.capability_id!r} setting error: {exc}"
+                ) from None
+            try:
+                spec = provider.create(**values)
+            except (TypeError, ValueError) as exc:
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} capability {provider.capability_id!r} invalid settings {sorted(values)} ({type(exc).__name__})"
+                ) from None
+            if not isinstance(spec, RowProviderSpec) or (
+                spec.provider_id,
+                spec.capability_id,
+            ) != (name, provider.capability_id):
+                raise ProviderDiscoveryError(
+                    f"row factory {name!r} capability {provider.capability_id!r} returned invalid spec"
+                )
+            _refuse_storage_requirement(name, spec)
+            _check_rejected_environment(spec, offline_config)
+            _refuse_mixed_provider(name, spec)
+            _refuse_row_schema_version(name, spec, spec.capability_id)
+            specs[name] = spec
+            continue
+        if isinstance(provider, RowProviderSpec):
+            if provider.provider_id != name:
+                raise ProviderDiscoveryError(
+                    f"row provider {name!r} must register with a matching provider_id"
+                )
+            _refuse_row_schema_version(name, provider, provider.capability_id)
+            specs[name] = provider
+            continue
+        if not isinstance(provider, type) or getattr(provider, "provider_id", None) != name:
+            raise ProviderDiscoveryError(
+                f"provider {name!r} must register a class with a matching provider_id"
+            )
+        if callable(getattr(provider, "fetch", None)):
+            _refuse_row_schema_version(name, provider, getattr(provider, "capability_id", None))
+        exports[name] = provider
 
     providers: dict[str, BatchProviderRegistration] = {}
     maintenance = _BatchMaintenance()
-    declarations: dict[str, AuthDeclaration] = {}
     offline_declarations: dict[str, Declaration] = {}
     for name, provider in exports.items():
         settings = getattr(provider, "offline_declarations", ())
@@ -313,6 +411,15 @@ def discover_batch_providers(
             memory_batch and not callable(getattr(provider, "memory_sources", None))
         ):
             raise ProviderDiscoveryError(f"provider {name!r} has invalid in-memory declaration")
+        for item in capabilities:
+            if item.projected_from is not None and (
+                not item.projected_from
+                or any(not upstream.strip() for upstream in item.projected_from)
+            ):
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} capability {item.capability_id!r} has an invalid "
+                    "projected_from: a projection names its upstream capabilities"
+                )
         capabilities_by_id = {item.capability_id: item for item in capabilities}
         if len(capabilities_by_id) != len(capabilities):
             raise ProviderDiscoveryError(f"provider {name!r} repeats a capability ID")
@@ -348,7 +455,22 @@ def discover_batch_providers(
         providers[name] = register_row_provider(
             spec, registry=schemas, controlled=controlled, offline_config=offline_config
         )
+    ready = True
     return providers
+
+
+def _refuse_row_schema_version(name: str, provider: object, capability: object) -> None:
+    """A row provider references a capability; DAL alone supplies its schema version."""
+    missing = object()
+    if getattr_static(provider, "schema_version", missing) is missing:
+        declared = getattr(provider, "capabilities", None)
+        if not declared:
+            return
+        capability = capability or getattr(next(iter(declared)), "capability_id", None)
+    raise ProviderDiscoveryError(
+        f"row provider {name!r} declares a schema_version for capability {capability!r}; "
+        "DAL supplies the schema version from its registry"
+    )
 
 
 @dataclass
@@ -404,6 +526,10 @@ class _BatchSource:
                 f"provider {self.registration.provider_id!r} requires an immutable offline session"
             )
         self.configured = True
+
+    @property
+    def legacy_adapter(self) -> dict[str, str] | None:
+        return getattr(self.registration.provider, "legacy_adapter", None)
 
     @property
     def single_revision(self) -> bool:
@@ -499,9 +625,17 @@ class _BatchSource:
         except Exception as exc:  # noqa: BLE001
             raise self._failed("closed-week check", exc) from None
 
+    def admit_schema_version(self, version: str) -> None:
+        method = getattr(self.registration.provider, "admit_schema_version", None)
+        if method is None:
+            raise ValueError("revision identity mismatch")
+        method(version)
+
     def compatible(self, revision: AdmittedRevision) -> bool:
         try:
             compatible = self.offline.compatible(revision)
+        except (SchemaVersionRefused, SchemaReaderMissing):
+            raise
         except Exception as exc:  # noqa: BLE001
             raise self._failed("compatibility check", exc) from None
         if type(compatible) is not bool:
@@ -521,7 +655,7 @@ class _BatchSource:
         except Exception as exc:  # noqa: BLE001
             raise self._failed("coverage check", exc) from None
         if not isinstance(value, Coverage) or (
-            (value.source, value.schema_version) != (self.source, self.schema_version)
+            (value.source, value.schema_version) != (self.source, revision.record.schema_version)
             or any(cell.capability_id != self.declaration.capability_id for cell in value.cells)
         ):
             raise DalHostError(
@@ -531,22 +665,22 @@ class _BatchSource:
         return value
 
     def covered_empty(self, revision: AdmittedRevision) -> frozenset[CoverageCell]:
-        """Return only empty cells attested by this admitted partition manifest."""
+        """Return verified empty cells from a partition or trusted legacy decoder."""
         method = getattr(self.offline, "covered_empty", None)
         if method is None:
             return frozenset()
         try:
-            from joseph_dal.partitioned import read_partition_manifest
+            from joseph_dal.partitioned import _MANIFEST_PATH, read_partition_manifest
 
             value = method(revision)
-            manifest = read_partition_manifest(revision)
             coverage = self.coverage(revision)
-            if (
-                not isinstance(value, frozenset)
-                or not value <= manifest.empty_cells
-                or not value <= coverage.cells
-            ):
+            if not isinstance(value, frozenset) or not value <= coverage.cells:
                 raise ValueError("invalid empty coverage proof")
+            has_manifest = any(f.path == _MANIFEST_PATH for f in revision.record.files)
+            if has_manifest or self.legacy_adapter is None:
+                manifest = read_partition_manifest(revision)
+                if not value <= manifest.empty_cells:
+                    raise ValueError("invalid empty coverage proof")
             return value
         except Exception as exc:  # noqa: BLE001
             raise self._failed("empty coverage proof", exc) from None
@@ -647,8 +781,17 @@ def select_preflight(
     allow_partial: bool = False,
     persist_manifest: bool = True,
     expected_record: RevisionRecord | None = None,
+    provider_settings: Mapping[str, Mapping[str, Any]] | None = None,
+    corporate_actions: bool = False,
+    contract_authority: bool = False,
 ) -> tuple[str, PreflightResult]:
-    """Resolve one nonempty capability demand, trying each provider for the whole demand."""
+    """Resolve one nonempty capability demand, trying each provider for the whole demand.
+
+    ``provider_settings`` is ``dal.providers``: its ``cache`` key (else the provider's declared
+    default, else ``True``) is resolved per provider and recorded in ``manifest["cache"]``. A
+    provider resolving to ``cache=False`` is served from rows in memory and refuses the pin-dependent
+    features before it activates.
+    """
     if type(persist_manifest) is not bool:
         raise TypeError("persist_manifest must be bool")
     requested = frozenset(demand)
@@ -669,6 +812,18 @@ def select_preflight(
                 "persistent caches and pinned revisions are refused"
             )
     pinned = bool(revisions) or manifest is not None
+    policies = {
+        pid: resolve_cache_policy(providers[pid], provider_settings) for pid in provider_ids
+    }
+    for provider_id, policy in policies.items():
+        check_uncached_features(
+            provider_id,
+            policy,
+            expected_record=expected_record,
+            pinned_revisions=pinned,
+            corporate_actions=corporate_actions,
+            contract_authority=contract_authority,
+        )
     if allow_partial and (
         pinned
         or read_policy != "local_first"
@@ -697,6 +852,36 @@ def select_preflight(
             and expected_record is None
         ):
             raise ValueError("provider requires a caller expected record")
+        policy = policies[provider_id]
+        if not policy.effective:
+            row_spec = getattr(registration.provider, "row_spec", None)
+            if getattr(registration.provider, "published_only", False):
+                raise ProviderDiscoveryError(
+                    f"provider {provider_id!r} is published-only and cannot resolve cache=False "
+                    f"from {policy.source}"
+                )
+            if row_spec is None or registration.transports == ("file",):
+                raise ProviderDiscoveryError(
+                    f"provider {provider_id!r} resolves cache=False from {policy.source} "
+                    "but is not a live row provider"
+                )
+            from joseph_dal.row_registration import RowMemorySource
+
+            try:
+                admitted = admit_memory(
+                    requested,
+                    RowMemorySource(
+                        row_spec,
+                        declaration,
+                        registration.provider.row_conditional_fields,
+                        registration.provider.row_covered_empty,
+                    ),
+                )
+            except GapError as exc:
+                last_gap = exc.gaps
+                continue
+            admitted.manifest["cache"] = policy.provenance()
+            return provider_id, admitted
         provider_cache = None
         if cache_dir is not None:
             provider_cache = (
@@ -725,13 +910,15 @@ def select_preflight(
                     allow_partial=allow_partial,
                     persist_manifest=persist_manifest,
                     expected_record=expected_record,
+                    cache_provenance=policy.provenance(),
                 )
                 if provider_cache is not None
-                else preflight(
+                else _preflight(
                     requested,
                     spec,
                     persist_manifest=persist_manifest,
                     expected_record=expected_record,
+                    cache_provenance=policy.provenance(),
                 )
             )
         except GapError as exc:

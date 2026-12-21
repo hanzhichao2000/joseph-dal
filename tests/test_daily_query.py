@@ -858,3 +858,27 @@ def test_example_capability_hint_uses_explicit_module(plugin, monkeypatch, capsy
         runpy.run_path(str(SCRIPT), run_name="__main__")
     assert exc.value.code == 1
     assert json.loads(capsys.readouterr().out)["suggestions"] == [CAP]
+
+
+def test_list_includes_row_schema_without_activating_factory(daily, plugin, monkeypatch):
+    from joseph_dal.row_provider import RowProviderFactory
+
+    def create(*, source_record):
+        pytest.fail("listing must not activate the source")
+
+    factory = RowProviderFactory("costs", "execution-costs", create)
+    monkeypatch.setattr(plugin, "factory", factory, raising=False)
+    monkeypatch.setitem(plugin.DAL_PROVIDERS, "costs", factory)
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group),
+            EntryPoint(name="costs", value=f"{plugin.__name__}:factory", group=group),
+        ],
+    )
+    listing = daily("--list")
+    assert "sample" in listing["installed_capabilities"]
+    assert listing["capability_details"]["costs"]["execution-costs"] == {
+        "schema": "1",
+        "query": None,
+    }

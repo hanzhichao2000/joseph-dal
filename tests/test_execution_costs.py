@@ -173,3 +173,53 @@ def test_fee_reads_the_revision_once(tmp_path, monkeypatch):
         assert costs.fee("IF", date(2026, 1, 2), at).rate == 0.001
         assert costs.fee("IC", date(2026, 1, 2), at).rate == 0.002
     assert reads == []
+
+
+def test_row_registration_matches_legacy_cost_demand(tmp_path):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.execution_costs import ExecutionCostInputs
+    from joseph_dal.row_provider import RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    day = date(2026, 1, 2)
+    cell = CoverageCell("execution-costs", day, None)
+    records = [row(), row(known_at="2026-01-02T03:00:00+00:00", rate=0.003)]
+    fields = ("rate", "fixed_per_lot", "multiplier")
+
+    def fetch(cells):
+        return [
+            {
+                "day": item["trading_date"],
+                **item,
+                "cell_symbol": None,
+                "timestamp": item["known_at"],
+            }
+            for item in records
+        ]
+
+    spec = RowProviderSpec("cost-test", "execution-costs", fields, fields, lambda r: cell, fetch)
+    reg = register_row_provider(spec, registry=default_registry())
+    _, result = select_preflight(
+        {cell},
+        ["cost-test"],
+        {"cost-test": reg},
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+    )
+    admitted = result.revisions[0].revision
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    legacy = ExecutionCostInputs(revision(legacy_dir, records))
+    modern = ExecutionCostInputs(admitted)
+    for hour in (2, 4):
+        at = datetime(2026, 1, 2, hour, tzinfo=UTC)
+        assert modern.fee("IF", day, at) == legacy.fee("IF", day, at)
+    for symbol, at in (
+        ("OTHER", datetime(2026, 1, 2, 2, tzinfo=UTC)),
+        ("IF", datetime(2026, 1, 2, 0, tzinfo=UTC)),
+    ):
+        for costs in (legacy, modern):
+            with pytest.raises(ValueError, match="missing or unavailable execution costs"):
+                costs.fee(symbol, day, at)

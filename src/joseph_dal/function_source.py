@@ -185,6 +185,7 @@ def _registration(
 
 def _legacy_registration(identity: str) -> BatchProviderRegistration:
     """Read-only reader for pinned local-daily-v1 revisions (whole-file JSON); v2 is written only."""
+    default_registry().admit_version(_CAP, _V1_SCHEMA)
 
     class Provider:
         provider_id = identity

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Iterable, Iterator
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -21,14 +22,28 @@ from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.partitioned import (
     Partition,
     PartitionManifest,
+    _read_partition_manifest,
     iter_partitioned_rows,
-    read_partition_manifest,
 )
-from joseph_dal.row_provider import Row, RowProviderError, RowProviderSpec
+from joseph_dal.row_provider import (
+    MISSING_KEY,
+    CapabilitySchema,
+    Row,
+    RowProviderError,
+    RowProviderSpec,
+    check_missing,
+    normalize_row,
+)
 from joseph_dal.verify import AdmittedRevision
 
 MANIFEST_PATH = "partitions.json"
 BOUNDARY_PATH = "boundary.txt"
+# Written only when a row names a missing field, so revisions without diagnostics keep their ids.
+MISSING_PATH = "missing.json"
+PAYLOAD_PATH = "row-metadata.json"
+ROW_FORMAT_PATH = "row-format.json"
+ROW_METADATA_COLUMN = "_dal_metadata"
+ROW_MISSING_COLUMN = "_dal_missing"
 FIELDS_PATH = "row-fields.json"
 _FORMAT_VERSION = 2
 
@@ -47,9 +62,57 @@ def _cell_day(cell: CoverageCell) -> date:
     return cell.day
 
 
-def _timestamp(cell: CoverageCell) -> datetime:
-    # Daily stream order is (day, symbol); known_at is availability evidence, never the stamp.
-    return datetime.combine(_cell_day(cell), time.min, UTC)
+def _timestamp(cell: CoverageCell, row: Row | None = None) -> datetime:
+    value = None if row is None else row.get("timestamp")
+    if value is None:
+        return datetime.combine(_cell_day(cell), time.min, UTC)
+    try:
+        stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+        if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+            raise ValueError
+        return stamp.astimezone(UTC)
+    except (ValueError, TypeError):
+        raise RowProviderError("row timestamp must be timezone-aware") from None
+
+
+def _pack(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return ["datetime", value.isoformat()]
+    if isinstance(value, date):
+        return ["date", value.isoformat()]
+    if type(value) is float and math.isnan(value):
+        return ["nan", None]
+    if value is None or type(value) in (bool, int, float, str):
+        return ["scalar", value]
+    if isinstance(value, (list, tuple)):
+        return ["tuple" if isinstance(value, tuple) else "list", [_pack(v) for v in value]]
+    if isinstance(value, dict) and all(isinstance(k, str) for k in value):
+        return ["dict", {k: _pack(v) for k, v in value.items()}]
+    raise RowProviderError(f"unsupported row metadata type: {type(value).__name__}")
+
+
+def _has_mapping(value: Any) -> bool:
+    return isinstance(value, dict) or (
+        isinstance(value, (list, tuple)) and any(_has_mapping(item) for item in value)
+    )
+
+
+def _unpack(value: Any) -> Any:
+    tag, payload = value
+    if tag == "datetime":
+        return datetime.fromisoformat(payload)
+    if tag == "date":
+        return date.fromisoformat(payload)
+    if tag == "nan" and payload is None:
+        return float("nan")
+    if tag == "scalar":
+        return payload
+    if tag in ("list", "tuple"):
+        values = [_unpack(item) for item in payload]
+        return tuple(values) if tag == "tuple" else values
+    if tag == "dict":
+        return {k: _unpack(v) for k, v in payload.items()}
+    raise RowProviderError("invalid row metadata type")
 
 
 def write_rows(
@@ -59,23 +122,35 @@ def write_rows(
     schema_version: str,
     out_dir: Path,
     boundary: date | None = None,
+    conditional_fields: tuple[str, ...] = (),
+    empty_cells: frozenset[CoverageCell] = frozenset(),
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
+    ordinals: dict[CoverageCell, int] = {}
     for cell, row in pairs:
+        row = normalize_row(spec, row)
         if cell.capability_id != spec.capability_id:
             raise RowProviderError(
                 f"row provider {spec.provider_id!r} produced {cell.capability_id!r}"
             )
-        missing = [name for name in spec.fields if name not in row]
-        if missing:
-            raise RowProviderError(
-                f"row provider {spec.provider_id!r} row for {cell} "
-                f"is missing declared fields: {missing}"
-            )
+        check_missing(spec, cell, row, conditional_fields=conditional_fields)
+        _timestamp(cell, row)
+        ordinals[cell] = ordinals.get(cell, 0) + 1
         by_partition.setdefault(_partition_path(_cell_day(cell)), []).append((cell, row))
+    for cell in empty_cells:
+        if cell.capability_id != spec.capability_id or cell in ordinals:
+            raise RowProviderError("invalid covered empty cells")
+        by_partition.setdefault(_partition_path(_cell_day(cell)), [])
     if not by_partition:
         raise RowProviderError(f"row provider {spec.provider_id!r} returned no rows")
+    encoded_fields = {
+        name
+        for entries in by_partition.values()
+        for _, row in entries
+        for name in spec.fields
+        if _has_mapping(row.get(name))
+    }
 
     files: list[RevisionFile] = []
     manifest_partitions: list[dict[str, Any]] = []
@@ -86,10 +161,16 @@ def write_rows(
     except ImportError as exc:
         raise RowProviderError("row storage needs pyarrow; install the parquet extra") from exc
 
+    last_stamp: datetime | None = None
     for path in sorted(by_partition):
         entries = sorted(
-            by_partition[path], key=lambda item: (_cell_day(item[0]), item[0].symbol or "")
+            by_partition[path], key=lambda item: (_timestamp(*item), item[0].symbol or "")
         )
+        if entries:
+            first_stamp = _timestamp(*entries[0])
+            if last_stamp is not None and first_stamp < last_stamp:
+                raise RowProviderError("row timestamps overlap partition order")
+            last_stamp = _timestamp(*entries[-1])
 
         def column(name: str, values: list[Any], arrow_type: Any = None, *, at: str = path) -> Any:
             try:
@@ -105,20 +186,63 @@ def write_rows(
             "day": column("day", [_cell_day(cell) for cell, _ in entries], pa.date32()),
             "timestamp": column(
                 "timestamp",
-                [_timestamp(cell) for cell, _ in entries],
+                [_timestamp(cell, row) for cell, row in entries],
                 pa.timestamp("us", tz="UTC"),
             ),
             "known_at": column("known_at", [row.get("known_at") for _, row in entries]),
         }
+        columns[ROW_METADATA_COLUMN] = column(
+            ROW_METADATA_COLUMN,
+            [
+                json.dumps(
+                    _pack(
+                        {
+                            k: v
+                            for k, v in row.items()
+                            if k not in (*spec.fields, "day", "known_at", MISSING_KEY)
+                            and (k != "symbol" or v != cell.symbol)
+                        }
+                    ),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                for cell, row in entries
+            ],
+            pa.string(),
+        )
+        columns[ROW_MISSING_COLUMN] = column(
+            ROW_MISSING_COLUMN,
+            [
+                json.dumps(
+                    check_missing(spec, cell, row, conditional_fields=conditional_fields),
+                    separators=(",", ":"),
+                )
+                for cell, row in entries
+            ],
+            pa.string(),
+        )
         for name in spec.fields:
-            columns[name] = column(name, [row.get(name) for _, row in entries])
+            values = [row.get(name) for _, row in entries]
+            if name in encoded_fields:
+                values = [
+                    json.dumps(_pack(value), sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    if value is not None
+                    else None
+                    for value in values
+                ]
+                columns[name] = column(name, values, pa.string())
+            else:
+                columns[name] = column(name, values)
         table = pa.table(columns)
         target = out_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(table, target, compression="zstd")
         data = target.read_bytes()
         files.append(RevisionFile(path=path, size=len(data), digest=_digest(data)))
-        days = sorted(_cell_day(cell) for cell, _ in entries)
+        month_empty = {cell for cell in empty_cells if _partition_path(_cell_day(cell)) == path}
+        covered = {cell for cell, _ in entries} | month_empty
+        days = sorted(_cell_day(cell) for cell in covered)
         manifest_partitions.append(
             {
                 "start": days[0].isoformat(),
@@ -127,16 +251,29 @@ def write_rows(
                 "digest": _digest(data),
                 "cells": [
                     [_cell_day(cell).isoformat(), cell.symbol]
-                    for cell, _ in sorted(
-                        entries, key=lambda item: (_cell_day(item[0]), item[0].symbol or "")
+                    for cell in sorted(
+                        covered,
+                        key=lambda cell: (
+                            _cell_day(cell),
+                            cell.symbol is not None,
+                            cell.symbol or "",
+                        ),
                     )
                 ],
             }
         )
+    payload = json.dumps(
+        {"version": 1, "encoded_fields": sorted(encoded_fields)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    (out_dir / ROW_FORMAT_PATH).write_bytes(payload)
+    files.append(RevisionFile(path=ROW_FORMAT_PATH, size=len(payload), digest=_digest(payload)))
+    auxiliary = [ROW_FORMAT_PATH]
     payload = json.dumps(spec.fields, separators=(",", ":")).encode()
     (out_dir / FIELDS_PATH).write_bytes(payload)
     files.append(RevisionFile(path=FIELDS_PATH, size=len(payload), digest=_digest(payload)))
-    auxiliary = [FIELDS_PATH]
+    auxiliary.append(FIELDS_PATH)
     if boundary is not None:
         payload = boundary.isoformat().encode()
         (out_dir / BOUNDARY_PATH).write_bytes(payload)
@@ -147,6 +284,19 @@ def write_rows(
             "format_version": _FORMAT_VERSION,
             "partitions": manifest_partitions,
             "auxiliary_files": auxiliary,
+            **(
+                {
+                    "empty_cells": [
+                        [_cell_day(cell).isoformat(), cell.symbol]
+                        for cell in sorted(
+                            empty_cells,
+                            key=lambda c: (_cell_day(c), c.symbol is not None, c.symbol or ""),
+                        )
+                    ]
+                }
+                if empty_cells
+                else {}
+            ),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -176,7 +326,7 @@ def supplies_fields(revision: AdmittedRevision, fields: tuple[str, ...]) -> bool
     # Older revisions only record column names in the Parquet footers.
     import pyarrow.parquet as pq
 
-    for part in read_partition_manifest(revision).partitions:
+    for part in _read_partition_manifest(revision, verify_empty=False).partitions:
         with revision.open_verified(part.path) as stream:
             if not set(fields).issubset(pq.read_schema(stream).names):
                 return False
@@ -202,11 +352,97 @@ def select_partitions(
 def iter_rows(
     revision: AdmittedRevision,
     *,
-    spec: RowProviderSpec,
+    spec: RowProviderSpec | CapabilitySchema,
     cells: frozenset[CoverageCell] | None = None,
 ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
     """Decode only the partitions that overlap ``cells`` and yield ``(cell, stamp, row)``."""
-    manifest = read_partition_manifest(revision)
+    manifest = _read_partition_manifest(revision, verify_empty=False)
     wanted = manifest.coverage.cells if cells is None else cells
-    columns = tuple(dict.fromkeys(("day", "symbol", "known_at", *spec.fields)))
-    yield from iter_partitioned_rows(revision, cells=wanted, columns=columns)
+    fields = spec.fields
+    if isinstance(spec, CapabilitySchema) and manifest.partitions:
+        # A provider may supply only a subset of the capability columns.
+        import pyarrow.parquet as pq
+
+        supplied = None
+        for part in manifest.partitions:
+            if part.cells.isdisjoint(wanted):
+                continue
+            with revision.open_verified(part.path) as stream:
+                names = pq.read_schema(stream).names
+            present = tuple(field for field in spec.fields if field in names)
+            if supplied is not None and present != supplied:
+                raise RowProviderError("inconsistent capability fields across partitions")
+            supplied = present
+        if supplied is not None:
+            fields = supplied
+    columns = tuple(dict.fromkeys(("day", "symbol", "known_at", *fields)))
+    if any(entry.path == ROW_FORMAT_PATH for entry in revision.record.files):
+        format_info = json.loads(revision.read_bytes(ROW_FORMAT_PATH))
+        if format_info.get("version") != 1:
+            raise RowProviderError("unsupported row format")
+        encoded_fields = format_info["encoded_fields"]
+        projection = (*columns, ROW_METADATA_COLUMN, ROW_MISSING_COLUMN)
+        for cell, stamp, row in iter_partitioned_rows(revision, cells=wanted, columns=projection):
+            metadata = _unpack(json.loads(row.pop(ROW_METADATA_COLUMN)))
+            missing_names = json.loads(row.pop(ROW_MISSING_COLUMN))
+            for field in encoded_fields:
+                if row.get(field) is not None:
+                    row[field] = _unpack(json.loads(row[field]))
+            metadata.pop("day", None)
+            row.update(metadata)
+            if missing_names:
+                row[MISSING_KEY] = missing_names
+            yield cell, stamp, row
+        return
+    if (
+        cells is not None
+        and cells != manifest.coverage.cells
+        and any(entry.path in (PAYLOAD_PATH, MISSING_PATH) for entry in revision.record.files)
+    ):
+        raise RowProviderError("legacy global metadata cannot be read with bounded scope")
+    missing = read_missing(revision, spec=spec)
+    metadata = {}
+    encoded_fields = []
+    if any(entry.path == PAYLOAD_PATH for entry in revision.record.files):
+        raw = json.loads(revision.read_bytes(PAYLOAD_PATH))
+        encoded_fields = raw.get("encoded_fields", [])
+        metadata = {
+            (CoverageCell(spec.capability_id, date.fromisoformat(day), symbol), ordinal): _unpack(
+                payload
+            )
+            for day, symbol, ordinal, payload in raw["rows"]
+        }
+    ordinals: dict[CoverageCell, int] = {}
+    for cell, stamp, row in iter_partitioned_rows(revision, cells=wanted, columns=columns):
+        ordinal = ordinals.get(cell, 0)
+        ordinals[cell] = ordinal + 1
+        for field in encoded_fields:
+            if row.get(field) is not None:
+                row[field] = _unpack(json.loads(row[field]))
+        extra = dict(metadata.get((cell, ordinal), {}))
+        extra.pop("day", None)
+        row.update(extra)
+        named = missing.get((cell, ordinal))
+        if named:
+            row[MISSING_KEY] = list(named)
+        yield cell, stamp, row
+
+
+def read_missing(
+    revision: AdmittedRevision, *, spec: RowProviderSpec | CapabilitySchema
+) -> dict[tuple[CoverageCell, int], tuple[str, ...]]:
+    """The admitted revision's missing diagnostics by cell and row ordinal."""
+    if not any(entry.path == MISSING_PATH for entry in revision.record.files):
+        return {}
+    raw = json.loads(revision.read_bytes(MISSING_PATH))
+    result = {}
+    for entry in raw["missing"]:
+        if len(entry) == 3:
+            day, symbol, names = entry
+            ordinal = 0
+        else:
+            day, symbol, ordinal, names = entry
+        result[(CoverageCell(spec.capability_id, date.fromisoformat(day), symbol), ordinal)] = (
+            tuple(names)
+        )
+    return result

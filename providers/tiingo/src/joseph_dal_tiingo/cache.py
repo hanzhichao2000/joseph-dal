@@ -200,7 +200,7 @@ class TiingoRows:
     capability_id = CAPABILITY
     fields = ("open", "high", "low", "close", "adj_close", "volume")
     pit_fields = ("close", "adj_close")
-    cache_default = True
+    cache_default = False
 
     def __init__(
         self,
