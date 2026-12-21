@@ -171,7 +171,10 @@ def write_rows(
             if named:
                 diagnostics.append([_cell_day(cell).isoformat(), cell.symbol, ordinal, list(named)])
             extra = {
-                k: v for k, v in row.items() if k not in (*spec.fields, "known_at", MISSING_KEY)
+                k: v
+                for k, v in row.items()
+                if k not in (*spec.fields, "day", "known_at", MISSING_KEY)
+                and (k != "symbol" or v != cell.symbol)
             }
             if extra:
                 metadata.append([_cell_day(cell).isoformat(), cell.symbol, ordinal, _pack(extra)])
