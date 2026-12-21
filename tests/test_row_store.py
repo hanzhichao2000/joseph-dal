@@ -1,8 +1,9 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from time import perf_counter
 
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.partitioned import read_partition_manifest
+from joseph_dal.partitioned import iter_partitioned_rows, read_partition_manifest
 from joseph_dal.publish import publish_revision
 from joseph_dal.row_provider import CapabilitySchema, RowProviderSpec, SchemaRegistry
 from joseph_dal.row_store import (
@@ -114,3 +115,89 @@ def test_registry_still_validates_the_spec_used_for_storage():
     registry = SchemaRegistry()
     registry.register(SCHEMA)
     assert registry.validate(spec()).provider_id == "fixture"
+
+
+def test_existing_partition_reader_decodes_written_rows(tmp_path):
+    revision = published(tmp_path)
+    cell = CoverageCell("daily_bars", date(2015, 3, 15), "AAA")
+    ((seen, stamp, payload),) = iter_partitioned_rows(
+        revision, cells=frozenset({cell}), columns=("close",)
+    )
+    assert seen == cell
+    assert stamp == datetime(2015, 3, 15, tzinfo=UTC)
+    assert payload == {"close": 63.0}
+
+
+def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, capsys):
+    days = []
+    day = date(2010, 1, 1)
+    while day < date(2022, 1, 1):
+        if day.weekday() < 5:
+            days.append(day)
+        day += timedelta(days=1)
+    entries = [
+        (CoverageCell("daily_bars", day, symbol), {"close": float(i), "amount": float(i * 10)})
+        for i, day in enumerate(days)
+        for symbol in ("AAA", "BBB")
+    ]
+    record = publish_revision(
+        Export(entries), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+    )
+    revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
+    manifest = read_partition_manifest(revision)
+    chosen = days[1300:1553]
+    assert len(chosen) == 253
+    cells = frozenset(
+        CoverageCell("daily_bars", day, symbol) for day in chosen for symbol in ("AAA", "BBB")
+    )
+    expected_paths = {part.path for part in manifest.partitions if part.cells & cells}
+    opened = []
+    original = revision.open_verified
+
+    def record_open(path):
+        if path.startswith("partitions/"):
+            opened.append(path)
+        return original(path)
+
+    monkeypatch.setattr(revision, "open_verified", record_open)
+    started = perf_counter()
+    scoped = list(iter_rows(revision, spec=spec(), cells=cells))
+    scoped_seconds = perf_counter() - started
+    assert set(opened) == expected_paths
+    assert len(opened) == len(expected_paths) < len(manifest.partitions)
+    started = perf_counter()
+    full = list(iter_rows(revision, spec=spec()))
+    full_seconds = perf_counter() - started
+    assert scoped == [entry for entry in full if entry[0] in cells]
+    assert len(scoped) == 506
+    print(
+        f"12-year rows={len(full)}, months={len(manifest.partitions)}, scoped_sessions=253, scoped_months={len(expected_paths)}, scoped_seconds={scoped_seconds:.3f}, full_seconds={full_seconds:.3f}"
+    )
+
+
+def test_uncovered_cell_does_not_open_same_month_partition(tmp_path, monkeypatch):
+    revision = published(tmp_path)
+    opened = []
+    original = revision.open_verified
+
+    def record_open(path):
+        if path.startswith("partitions/"):
+            opened.append(path)
+        return original(path)
+
+    monkeypatch.setattr(revision, "open_verified", record_open)
+    missing = CoverageCell("daily_bars", date(2015, 3, 16), "AAA")
+    assert list(iter_rows(revision, spec=spec(), cells=frozenset({missing}))) == []
+    assert opened == []
+
+
+def test_datetime_known_at_is_used_as_event_timestamp(tmp_path):
+    stamp = datetime(2020, 1, 2, 15, tzinfo=UTC)
+    cell = CoverageCell("daily_bars", date(2020, 1, 2), "AAA")
+    entries = [(cell, {"close": 1.0, "amount": 2.0, "known_at": stamp})]
+    record = publish_revision(
+        Export(entries), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+    )
+    revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
+    ((_, actual, _),) = list(iter_rows(revision, spec=spec()))
+    assert actual == stamp

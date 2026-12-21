@@ -18,7 +18,12 @@ from typing import Any
 from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal.coverage import Coverage, CoverageCell
-from joseph_dal.partitioned import Partition, PartitionManifest, read_partition_manifest
+from joseph_dal.partitioned import (
+    Partition,
+    PartitionManifest,
+    iter_partitioned_rows,
+    read_partition_manifest,
+)
 from joseph_dal.row_provider import Row, RowProviderError, RowProviderSpec
 from joseph_dal.verify import AdmittedRevision
 
@@ -41,6 +46,15 @@ def _cell_day(cell: CoverageCell) -> date:
     return cell.day
 
 
+def _timestamp(cell: CoverageCell, row: Row) -> datetime:
+    known = row.get("known_at")
+    if isinstance(known, str):
+        return datetime.fromisoformat(known)
+    if isinstance(known, datetime):
+        return known
+    return datetime.combine(_cell_day(cell), time.min, UTC)
+
+
 def write_rows(
     pairs: Iterable[tuple[CoverageCell, Row]],
     *,
@@ -56,6 +70,12 @@ def write_rows(
             raise RowProviderError(
                 f"row provider {spec.provider_id!r} produced {cell.capability_id!r}"
             )
+        missing = [name for name in spec.fields if name not in row]
+        if missing:
+            raise RowProviderError(
+                f"row provider {spec.provider_id!r} row for {cell} "
+                f"is missing declared fields: {missing}"
+            )
         by_partition.setdefault(_partition_path(_cell_day(cell)), []).append((cell, row))
     if not by_partition:
         raise RowProviderError(f"row provider {spec.provider_id!r} returned no rows")
@@ -63,18 +83,27 @@ def write_rows(
     files: list[RevisionFile] = []
     manifest_partitions: list[dict[str, Any]] = []
     out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise RowProviderError("row storage needs pyarrow; install the parquet extra") from exc
+
     for path in sorted(by_partition):
-        entries = by_partition[path]
+        entries = sorted(
+            by_partition[path], key=lambda item: (_cell_day(item[0]), item[0].symbol or "")
+        )
         columns: dict[str, list[Any]] = {
-            "symbol": [cell.symbol for cell, _ in entries],
-            "day": [_cell_day(cell).isoformat() for cell, _ in entries],
+            "symbol": pa.array([cell.symbol for cell, _ in entries], type=pa.string()),
+            "day": pa.array([_cell_day(cell) for cell, _ in entries], type=pa.date32()),
+            "timestamp": pa.array(
+                [_timestamp(cell, row) for cell, row in entries],
+                type=pa.timestamp("us", tz="UTC"),
+            ),
             "known_at": [row.get("known_at") for _, row in entries],
         }
         for name in spec.fields:
             columns[name] = [row.get(name) for _, row in entries]
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
         table = pa.table(columns)
         target = out_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -140,12 +169,7 @@ def select_partitions(
     """Partitions overlapping the requested cells; all of them when cells is None."""
     if cells is None:
         return manifest.partitions
-    days = {_cell_day(cell) for cell in cells}
-    return tuple(
-        part
-        for part in manifest.partitions
-        if any(part.start.year == day.year and part.start.month == day.month for day in days)
-    )
+    return tuple(part for part in manifest.partitions if part.cells & cells)
 
 
 def iter_rows(
@@ -155,21 +179,7 @@ def iter_rows(
     cells: frozenset[CoverageCell] | None = None,
 ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
     """Decode only the partitions that overlap ``cells`` and yield ``(cell, stamp, row)``."""
-    import pyarrow.parquet as pq
-
     manifest = read_partition_manifest(revision)
-    wanted = cells
-    for part in select_partitions(manifest, cells):
-        with revision.open_verified(part.path) as stream:
-            table = pq.read_table(stream)
-        for row in table.to_pylist():
-            cell = CoverageCell(spec.capability_id, date.fromisoformat(row["day"]), row["symbol"])
-            if wanted is not None and cell not in wanted:
-                continue
-            known = row.get("known_at")
-            stamp = (
-                datetime.fromisoformat(known)
-                if isinstance(known, str)
-                else datetime.combine(_cell_day(cell), time.min, UTC)
-            )
-            yield cell, stamp, row
+    wanted = manifest.coverage.cells if cells is None else cells
+    columns = tuple(dict.fromkeys(("day", "symbol", "known_at", *spec.fields)))
+    yield from iter_partitioned_rows(revision, cells=wanted, columns=columns)
