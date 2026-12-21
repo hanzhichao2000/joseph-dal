@@ -788,7 +788,10 @@ def select_preflight(
                 admitted = admit_memory(
                     requested,
                     RowMemorySource(
-                        row_spec, declaration, registration.provider.row_conditional_fields
+                        row_spec,
+                        declaration,
+                        registration.provider.row_conditional_fields,
+                        registration.provider.row_covered_empty,
                     ),
                 )
             except GapError as exc:

@@ -140,3 +140,79 @@ def test_shared_authority_and_constituent_schemas_have_contract_fields():
     membership = registry.for_capability("index_constituents")
     assert {"observed_at", "fields"} <= set(authority.fields)
     assert {"provider_code", "membership", "weights"} <= set(membership.fields)
+
+
+def test_contract_day_amount_basis_and_nan_admission():
+    from dataclasses import replace
+    from datetime import date
+    from math import nan
+
+    import pytest
+
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.row_provider import RowProviderError, RowProviderSpec, check_missing, iter_cells
+    from joseph_dal.schemas import (
+        AMOUNT_ESTIMATOR_ID,
+        AMOUNT_ESTIMATOR_INPUTS,
+        AMOUNT_ESTIMATOR_VERSION,
+    )
+
+    cell = CoverageCell("contract-day", date(2024, 1, 2), "X")
+    fields = (
+        "amount",
+        "amount_basis",
+        "amount_derived_from",
+        "amount_estimator",
+        "amount_estimator_version",
+        "amount_exact",
+    )
+    spec = RowProviderSpec("test", "contract-day", fields, (), lambda row: cell, lambda cells: ())
+    conditional = fields[1:]
+    reported = {
+        "amount": 1.0,
+        "amount_basis": "vendor_reported",
+        "amount_derived_from": None,
+        "amount_estimator": None,
+        "amount_estimator_version": None,
+        "amount_exact": None,
+    }
+    assert check_missing(spec, cell, reported, conditional_fields=conditional) == ()
+    estimate = {
+        **reported,
+        "amount_basis": "estimated",
+        "amount_derived_from": list(AMOUNT_ESTIMATOR_INPUTS),
+        "amount_estimator": AMOUNT_ESTIMATOR_ID,
+        "amount_estimator_version": AMOUNT_ESTIMATOR_VERSION,
+        "amount_exact": False,
+    }
+    assert check_missing(spec, cell, estimate, conditional_fields=conditional) == ()
+    with pytest.raises(RowProviderError, match="amount"):
+        check_missing(
+            spec, cell, {**estimate, "amount_estimator": None}, conditional_fields=conditional
+        )
+    with pytest.raises(RowProviderError, match="amount"):
+        check_missing(
+            spec, cell, {**reported, "amount_basis": None}, conditional_fields=conditional
+        )
+    missing = {**reported, "amount": nan, "amount_basis": None, "missing": ["amount"]}
+    _, normalized = next(iter_cells(replace(spec, fetch=lambda cells: [missing]), [missing]))
+    assert normalized["amount"] is None
+    assert check_missing(spec, cell, normalized, conditional_fields=conditional) == ("amount",)
+
+
+def test_approved_index_and_member_position_schemas():
+    from joseph_dal.schemas import default_registry
+
+    registry = default_registry()
+    assert set(registry.for_capability("index_bars").fields) == {
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+    }
+    assert {"observed_at", "report_at", "available_at", "evidence_sha256", "long", "short"} <= set(
+        registry.for_capability("futures-member-positions").fields
+    )
+    assert "futures_bars" not in registry

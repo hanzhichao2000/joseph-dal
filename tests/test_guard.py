@@ -116,7 +116,7 @@ NON_PROVIDER_PROBES = {
     "daily.py": {"bars", "module", "provider_priority", "require_field"},
     "function_source.py": {"__name__"},
     "ingest.py": {"DAL_PROVIDERS"},
-    "memory_batch.py": {"availability"},
+    "memory_batch.py": {"availability", "allow_multiple_rows", "empty"},
     "preflight.py": {"close", "declaration", "previous_schema_version"},
     "streaming.py": {"close"},
     "universe.py": {
