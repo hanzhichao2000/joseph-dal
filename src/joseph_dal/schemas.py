@@ -160,6 +160,24 @@ INDEX_BARS_5M = CapabilitySchema(
 )
 
 
+# Authority rows retain per-field value, known-at and source evidence in ``fields``.
+CONTRACT_AUTHORITY = CapabilitySchema(
+    capability_id="contract-authority",
+    schema_version="1",
+    fields=("observed_at", "fields"),
+    pit_fields=("observed_at", "fields"),
+)
+
+# Membership is the existing snapshot/change-series observation; weights are optional.
+INDEX_CONSTITUENTS = CapabilitySchema(
+    capability_id="index_constituents",
+    schema_version="1",
+    fields=("provider_code", "membership", "weights"),
+    pit_fields=("membership", "weights"),
+    conditional_fields=("weights",),
+)
+
+
 def default_registry() -> SchemaRegistry:
     """The registry DAL supplies: one schema per capability id it owns."""
     registry = SchemaRegistry()
@@ -173,6 +191,8 @@ def default_registry() -> SchemaRegistry:
         CONTRACT_OBSERVATION,
         CONTRACT_BARS_5M,
         INDEX_BARS_5M,
+        CONTRACT_AUTHORITY,
+        INDEX_CONSTITUENTS,
     ):
         registry.register(
             schema,

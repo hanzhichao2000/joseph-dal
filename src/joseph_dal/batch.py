@@ -445,6 +445,10 @@ class _BatchSource:
         self.configured = True
 
     @property
+    def legacy_adapter(self) -> dict[str, str] | None:
+        return getattr(self.registration.provider, "legacy_adapter", None)
+
+    @property
     def single_revision(self) -> bool:
         return getattr(self.registration.provider, "single_revision", False) is True
 

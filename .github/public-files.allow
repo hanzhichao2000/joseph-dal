@@ -62,7 +62,9 @@ src/joseph_dal/futures_member_positions.py
 src/joseph_dal/futures_universe.py
 src/joseph_dal/host.py
 src/joseph_dal/index_constituents.py
+src/joseph_dal/ingest.py
 src/joseph_dal/journal.py
+src/joseph_dal/legacy_adapter.py
 src/joseph_dal/memory_batch.py
 src/joseph_dal/partitioned.py
 src/joseph_dal/preflight.py
@@ -130,6 +132,8 @@ tests/test_guard.py
 tests/test_host.py
 tests/test_host_credentials.py
 tests/test_index_constituents.py
+tests/test_ingest_cli.py
+tests/test_legacy_adapter.py
 tests/test_local.py
 tests/test_local_rows.py
 tests/test_memory_batch.py

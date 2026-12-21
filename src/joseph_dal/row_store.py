@@ -67,19 +67,27 @@ def write_rows(
     out_dir: Path,
     boundary: date | None = None,
     conditional_fields: tuple[str, ...] = (),
+    empty_cells: frozenset[CoverageCell] = frozenset(),
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
     diagnostics: list[list[Any]] = []
+    ordinals: dict[CoverageCell, int] = {}
     for cell, row in pairs:
         if cell.capability_id != spec.capability_id:
             raise RowProviderError(
                 f"row provider {spec.provider_id!r} produced {cell.capability_id!r}"
             )
         named = check_missing(spec, cell, row, conditional_fields=conditional_fields)
+        ordinal = ordinals.get(cell, 0)
+        ordinals[cell] = ordinal + 1
         if named:
-            diagnostics.append([_cell_day(cell).isoformat(), cell.symbol, list(named)])
+            diagnostics.append([_cell_day(cell).isoformat(), cell.symbol, ordinal, list(named)])
         by_partition.setdefault(_partition_path(_cell_day(cell)), []).append((cell, row))
+    for cell in empty_cells:
+        if cell.capability_id != spec.capability_id or cell in ordinals:
+            raise RowProviderError("invalid covered empty cells")
+        by_partition.setdefault(_partition_path(_cell_day(cell)), [])
     if not by_partition:
         raise RowProviderError(f"row provider {spec.provider_id!r} returned no rows")
 
@@ -124,7 +132,9 @@ def write_rows(
         pq.write_table(table, target, compression="zstd")
         data = target.read_bytes()
         files.append(RevisionFile(path=path, size=len(data), digest=_digest(data)))
-        days = sorted(_cell_day(cell) for cell, _ in entries)
+        month_empty = {cell for cell in empty_cells if _partition_path(_cell_day(cell)) == path}
+        covered = {cell for cell, _ in entries} | month_empty
+        days = sorted(_cell_day(cell) for cell in covered)
         manifest_partitions.append(
             {
                 "start": days[0].isoformat(),
@@ -133,14 +143,17 @@ def write_rows(
                 "digest": _digest(data),
                 "cells": [
                     [_cell_day(cell).isoformat(), cell.symbol]
-                    for cell, _ in sorted(
-                        entries, key=lambda item: (_cell_day(item[0]), item[0].symbol or "")
+                    for cell in sorted(
+                        covered,
+                        key=lambda cell: (_cell_day(cell), cell.symbol or ""),
                     )
                 ],
             }
         )
     auxiliary: list[str] = []
     if diagnostics:
+        if all(count == 1 for count in ordinals.values()):
+            diagnostics = [[day, symbol, names] for day, symbol, _, names in diagnostics]
         payload = json.dumps(
             {"missing": sorted(diagnostics, key=lambda item: (item[0], item[1] or ""))},
             sort_keys=True,
@@ -159,6 +172,18 @@ def write_rows(
             "format_version": _FORMAT_VERSION,
             "partitions": manifest_partitions,
             "auxiliary_files": auxiliary,
+            **(
+                {
+                    "empty_cells": [
+                        [_cell_day(cell).isoformat(), cell.symbol]
+                        for cell in sorted(
+                            empty_cells, key=lambda c: (_cell_day(c), c.symbol or "")
+                        )
+                    ]
+                }
+                if empty_cells
+                else {}
+            ),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -206,8 +231,11 @@ def iter_rows(
     wanted = manifest.coverage.cells if cells is None else cells
     columns = tuple(dict.fromkeys(("day", "symbol", "known_at", *spec.fields)))
     missing = read_missing(revision, spec=spec)
+    ordinals: dict[CoverageCell, int] = {}
     for cell, stamp, row in iter_partitioned_rows(revision, cells=wanted, columns=columns):
-        named = missing.get(cell)
+        ordinal = ordinals.get(cell, 0)
+        ordinals[cell] = ordinal + 1
+        named = missing.get((cell, ordinal))
         if named:
             row[MISSING_KEY] = list(named)
         yield cell, stamp, row
@@ -215,12 +243,19 @@ def iter_rows(
 
 def read_missing(
     revision: AdmittedRevision, *, spec: RowProviderSpec
-) -> dict[CoverageCell, tuple[str, ...]]:
-    """The admitted revision's missing diagnostics by cell; empty when it records none."""
+) -> dict[tuple[CoverageCell, int], tuple[str, ...]]:
+    """The admitted revision's missing diagnostics by cell and row ordinal."""
     if not any(entry.path == MISSING_PATH for entry in revision.record.files):
         return {}
     raw = json.loads(revision.read_bytes(MISSING_PATH))
-    return {
-        CoverageCell(spec.capability_id, date.fromisoformat(day), symbol): tuple(names)
-        for day, symbol, names in raw["missing"]
-    }
+    result = {}
+    for entry in raw["missing"]:
+        if len(entry) == 3:
+            day, symbol, names = entry
+            ordinal = 0
+        else:
+            day, symbol, ordinal, names = entry
+        result[(CoverageCell(spec.capability_id, date.fromisoformat(day), symbol), ordinal)] = (
+            tuple(names)
+        )
+    return result

@@ -130,3 +130,13 @@ def test_iter_cells_pairs_rows_with_declared_cells():
     rows = [{"day": "2024-01-02", "symbol": "X"}]
     pairs = list(iter_cells(good, rows))
     assert pairs == [(CoverageCell("daily_bars", date(2024, 1, 2), "X"), rows[0])]
+
+
+def test_shared_authority_and_constituent_schemas_have_contract_fields():
+    from joseph_dal.schemas import default_registry
+
+    registry = default_registry()
+    authority = registry.for_capability("contract-authority")
+    membership = registry.for_capability("index_constituents")
+    assert {"observed_at", "fields"} <= set(authority.fields)
+    assert {"provider_code", "membership", "weights"} <= set(membership.fields)

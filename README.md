@@ -962,3 +962,30 @@ not applicable. The capability review must document each field's availability ru
 when it does not apply. An omitted key is still missing and needs a `missing` diagnostic, as
 does `None` for an ordinary field. `missing` is a reserved row key; use
 `row.get("missing") or []` when reading a row.
+
+### Ingesting rows and reading older layouts
+
+`joseph-dal ingest --provider ID --capability ID --cells '[{"day":"2024-01-02","symbol":"EXAMPLE"}]'`
+fetches the exact JSON array of dated cells and publishes one DAL-layout revision under
+`dal-revisions/ID`. A `null` symbol names a non-symbol cell. `--cache` publishes to the
+standard DAL provider cache and indexes the admitted revision. The command verifies the
+complete result through preflight; missing cells fail. Providers must be installed row
+registrations. Layout selection belongs to DAL and no layout option is accepted.
+
+`register_row_provider(..., covered_empty=callback)` optionally accepts an explicit empty-cell
+attestation: `callback(requested_cells, fetched_rows)` returns the subset proved empty by the
+provider's acquisition evidence. It must not infer emptiness merely from absent rows. DAL
+rejects unrequested or populated cells, records the evidence in the revision's partition
+manifest and verifies it on admission. Without the callback absent cells remain gaps. This
+option applies to cached file acquisition; in-memory admission does not use the attestation.
+Multiple rows may share a coverage cell; coverage is a set of cells and event rows remain distinct.
+
+For already pinned layouts, `LegacyAdapter(adapter_id, provider_id, source, schema_version,
+capability_id, coverage, decode, receipt_name="receipt.json")` and
+`register_legacy_adapter(adapter)` construct a read-only file registration. `coverage` receives
+an `AdmittedRevision` and returns `Coverage`; `decode` receives that revision and a frozen set
+of requested cells and yields `(CoverageCell, UTC datetime, row)` triples for that scope. Read
+only through the admitted revision's verified methods. The caller supplies the complete trusted
+`expected_record` to preflight, which verifies all receipt files before either callback. The
+manifest records `legacy_adapter: {"id": adapter_id}`; replay requires the same adapter identity.
+Callbacks are trusted local code, not a sandbox. The registration cannot acquire or publish.
