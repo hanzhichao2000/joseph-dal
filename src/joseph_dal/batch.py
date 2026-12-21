@@ -41,6 +41,7 @@ from joseph_dal.protocols import (
     ReadPolicy,
     Transport,
 )
+from joseph_dal.row_provider import RowProviderSpec, SchemaRegistry
 from joseph_dal.streaming import _decode_scoped
 from joseph_dal.verify import AdmittedRevision, _AdmissionMemo, admit_receipt_file
 
@@ -150,6 +151,11 @@ class BatchProviderRegistration:
     )
 
     @property
+    def cache_default(self) -> bool:
+        """The provider's declared cache default; providers that declare none cache."""
+        return getattr(self.provider, "cache_default", True) is not False
+
+    @property
     def memory_batch(self) -> bool:
         """A live provider whose rows are admitted in memory; file preflight refuses it."""
         return getattr(self.provider, "memory_batch", False) is True
@@ -213,9 +219,11 @@ def discover_batch_providers(
     controlled: bool = False,
     offline_config: Mapping[str, str] | None = None,
     provider_ids: set[str] | frozenset[str] | None = None,
+    schemas: SchemaRegistry | None = None,
 ) -> dict[str, BatchProviderRegistration]:
     """Read module registrations without activation, optionally selecting provider IDs."""
     exports: dict[str, type[Any]] = {}
+    specs: dict[str, RowProviderSpec] = {}
     for module in modules:
         entries = vars(module).get("DAL_PROVIDERS", {})
         if not isinstance(entries, Mapping):
@@ -224,11 +232,25 @@ def discover_batch_providers(
             if provider_ids is not None and name not in provider_ids:
                 continue
             _validate_provider_id(name)
-            if name in exports:
+            if name in exports or name in specs:
                 raise ProviderDiscoveryError(f"conflicting batch provider registration {name!r}")
+            if isinstance(provider, RowProviderSpec):
+                if provider.provider_id != name:
+                    raise ProviderDiscoveryError(
+                        f"row provider {name!r} must register with a matching provider_id"
+                    )
+                specs[name] = provider
+                continue
             if not isinstance(provider, type) or getattr(provider, "provider_id", None) != name:
                 raise ProviderDiscoveryError(
                     f"provider {name!r} must register a class with a matching provider_id"
+                )
+            if callable(getattr(provider, "fetch", None)) and callable(
+                getattr(provider, "acquire", None)
+            ):
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} exposes both fetch and acquire: "
+                    "a row provider delivers rows and DAL publishes"
                 )
             exports[name] = provider
 
@@ -315,6 +337,16 @@ def discover_batch_providers(
             trusted_local_providers is not None and trusted_local_providers.get(name) is provider,
             MappingProxyType(dict(offline_config or {})),
             _maintenance=maintenance,
+        )
+    for name, spec in specs.items():
+        if schemas is None:
+            raise ProviderDiscoveryError(
+                f"row provider {name!r} requires a capability schema registry"
+            )
+        from joseph_dal.row_registration import register_row_provider
+
+        providers[name] = register_row_provider(
+            spec, registry=schemas, controlled=controlled, offline_config=offline_config
         )
     return providers
 
@@ -408,6 +440,12 @@ class _BatchSource:
 
     def _start_cache(self) -> None:
         self.registration._maintenance.start(self.target_dir.parent)
+
+    @property
+    def auth_source(self) -> Mapping[str, Any] | None:
+        """Credential provenance a row provider declared; never the credential itself."""
+        hook = getattr(self.registration.provider, "auth_source", None)
+        return hook() if callable(hook) else None
 
     @property
     def source(self) -> str:

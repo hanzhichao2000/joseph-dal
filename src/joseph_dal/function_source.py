@@ -17,8 +17,6 @@ from types import ModuleType
 from typing import Any, ClassVar, get_args, is_typeddict
 from uuid import uuid4
 
-from joseph_api import RevisionFile, RevisionRecord
-
 from joseph_dal.batch import (
     BatchProviderRegistration,
     _BatchSource,
@@ -29,8 +27,10 @@ from joseph_dal.batch import (
 )
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.preflight import PreflightResult, _preflight
-from joseph_dal.protocols import CapabilityDeclaration, Window
-from joseph_dal.publish import publish_revision
+from joseph_dal.protocols import CapabilityDeclaration
+from joseph_dal.row_provider import RowProviderSpec
+from joseph_dal.row_registration import register_row_provider
+from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
@@ -38,9 +38,9 @@ Key = tuple[str, date]
 Row = dict[str, Any]
 DailyFunction = Callable[..., Iterable[Mapping[str, Any]]]
 _CAP = "local-daily"
-_SCHEMA = "local-daily-v1"
-_DATA = "rows.json"
-_BOUNDARY = "closed-week-before.txt"
+_V1_SCHEMA = "local-daily-v1"
+_V1_DATA = "rows.json"
+_V1_BOUNDARY = "closed-week-before.txt"
 
 
 @dataclass(frozen=True)
@@ -138,47 +138,64 @@ def _fetch(fn: DailyFunction, params: str, gaps: frozenset[CoverageCell]) -> lis
     return [rows[key] for key in sorted(rows, key=lambda pair: (pair[1], pair[0]))]
 
 
-@dataclass(frozen=True)
-class _Export:
-    source: str
-    data: bytes
-    boundary: bytes
-
-    def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
-        (out_dir / _DATA).write_bytes(self.data)
-        (out_dir / _BOUNDARY).write_bytes(self.boundary)
-        files = (
-            RevisionFile(
-                path=_BOUNDARY, size=len(self.boundary), digest=sha256(self.boundary).hexdigest()
-            ),
-            RevisionFile(path=_DATA, size=len(self.data), digest=sha256(self.data).hexdigest()),
-        )
-        digest = RevisionRecord.compute_content_digest(capability, _SCHEMA, self.source, files)
-        return RevisionRecord(
-            capability_id=capability,
-            schema_version=_SCHEMA,
-            source=self.source,
-            revision_id=digest,
-            content_digest=digest,
-            files=files,
-        )
-
-
 def _week() -> date:
     today = datetime.now(UTC).date()
     return today - timedelta(days=today.weekday())
 
 
+def _row_spec(
+    identity: str, fetch: Callable[[frozenset[CoverageCell]], list[Row]]
+) -> RowProviderSpec:
+    def rows(gaps: frozenset[CoverageCell]) -> list[Row]:
+        return [
+            {
+                "day": row["day"],
+                "symbol": row["symbol"],
+                "payload": _json(
+                    {k: v for k, v in row.items() if k not in ("day", "symbol")}
+                ).decode(),
+            }
+            for row in fetch(gaps)
+        ]
+
+    return RowProviderSpec(
+        provider_id=identity,
+        capability_id=_CAP,
+        fields=("payload",),
+        pit_fields=(),
+        cell_key=lambda row: _cell(row["symbol"], date.fromisoformat(row["day"])),
+        fetch=rows,
+    )
+
+
 def _registration(
     identity: str, fetch: Callable[[frozenset[CoverageCell]], list[Row]] | None = None
 ) -> BatchProviderRegistration:
+    def refuse(gaps: frozenset[CoverageCell]) -> list[Row]:
+        raise PermissionError("local replay cannot acquire")
+
+    return register_row_provider(
+        _row_spec(identity, refuse if fetch is None else fetch),
+        registry=default_registry(),
+        transports=("file",) if fetch is None else ("live",),
+        published_only=fetch is None,
+        week=lambda: _week(),
+    )
+
+
+def _legacy_registration(identity: str) -> BatchProviderRegistration:
+    """Read-only reader for pinned local-daily-v1 revisions (whole-file JSON); v2 is written only."""
+
     class Provider:
         provider_id = identity
-        transports = ("file",) if fetch is None else ("live",)
-        published_only = fetch is None
+        transports = ("file",)
+        published_only = True
         capabilities = (
             CapabilityDeclaration(
-                capability_id=_CAP, schema_version=_SCHEMA, source=identity, history_mode="by_date"
+                capability_id=_CAP,
+                schema_version=_V1_SCHEMA,
+                source=identity,
+                history_mode="by_date",
             ),
         )
 
@@ -192,48 +209,43 @@ def _registration(
 
         @staticmethod
         def closed_week_before_for_revision(revision: AdmittedRevision) -> date:
-            # Unstamped snapshots remain replayable but never become automatic hits.
-            if not any(f.path == _BOUNDARY for f in revision.record.files):
+            if not any(f.path == _V1_BOUNDARY for f in revision.record.files):
                 return date.min
-            return min(_week(), date.fromisoformat(revision.read_bytes(_BOUNDARY).decode()))
+            raw = revision.read_bytes(_V1_BOUNDARY)
+            return min(_week(), date.fromisoformat(raw.decode()))
 
         @staticmethod
         def coverage(revision: AdmittedRevision) -> Coverage:
-            rows = json.loads(revision.read_bytes(_DATA))
+            rows = json.loads(revision.read_bytes(_V1_DATA))
             cells = frozenset(_cell(*_key(row)) for row in rows)
             if len(cells) != len(rows):
                 raise DuplicateLocalRow
-            return Coverage(identity, _SCHEMA, cells, True)
+            return Coverage(identity, _V1_SCHEMA, cells, True)
 
         @staticmethod
         def iter_events(
             revision: AdmittedRevision, capability: str
         ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
-            for row in json.loads(revision.read_bytes(_DATA)):
-                symbol, day = _key(row)
-                # Daily stream order is independent of the row's availability evidence.
+            for raw in json.loads(revision.read_bytes(_V1_DATA)):
+                symbol, day = _key(raw)
+                payload = {k: v for k, v in raw.items() if k not in ("day", "symbol")}
+                row = {"day": day, "symbol": symbol, "payload": _json(payload).decode()}
                 yield _cell(symbol, day), datetime.combine(day, time.min, UTC), row
 
-        def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
-            if fetch is None:
-                raise PermissionError("local replay cannot acquire")
-            boundary = _week().isoformat().encode()
-            rows = fetch(gaps)
-            if rows:
-                payload = _json(rows)
-                destination = target_dir / sha256(boundary + payload).hexdigest()
-                publish_revision(
-                    _Export(identity, payload, boundary),
-                    _CAP,
-                    None,
-                    destination,
-                    receipt_name="receipt.json",
-                )
-                yield destination
-
-    module = ModuleType("local_daily")
+    module = ModuleType("local_daily_v1")
     vars(module)["DAL_PROVIDERS"] = {identity: Provider}
     return discover_batch_providers([module], controlled=True)[identity]
+
+
+def _has_v1(cache: Path) -> bool:
+    return cache.is_dir() and any(
+        _V1_SCHEMA.encode() in receipt.read_bytes()
+        for receipt in cache.glob("*/receipt.json")
+        if not receipt.parent.name.startswith(".")
+        and not receipt.parent.is_symlink()
+        and not receipt.is_symlink()
+        and receipt.is_file()
+    )
 
 
 @dataclass(kw_only=True)
@@ -258,6 +270,10 @@ def _result(selection: PreflightResult, declared: tuple[str, ...] = ()) -> Local
         with closing(stream):
             while stream.peek() is not None:
                 rows.append(stream.next())
+    rows = [
+        {"symbol": row["symbol"], "day": row["day"].isoformat(), **json.loads(row["payload"])}
+        for row in rows
+    ]
     rows.sort(key=lambda row: (row["day"], row["symbol"]))
     return LocalResult(
         tuple(rows), frozenset(map(_cell_key, selection.gaps)), selection.manifest, declared
@@ -292,6 +308,28 @@ class LocalSource:
             "provider-" + sha256(identity.encode()).hexdigest()
         )
         _check_cache_namespace(cache)
+        if _has_v1(cache):
+            with TemporaryDirectory() as work:
+                legacy = _legacy_registration(identity)
+                old = _PreparingSource(
+                    legacy,
+                    legacy.capabilities[_CAP],
+                    "local_first",
+                    Path(work),
+                    cache,
+                    on_gap="reject",
+                    fetch=None,
+                )
+                selection = _preflight(
+                    demand,
+                    old,
+                    cache_dir=cache,
+                    allow_partial=True,
+                    dispatch_partial=False,
+                    persist_manifest=False,
+                )
+                if not selection.gaps:
+                    return _result(selection, self.fields)
         with TemporaryDirectory() as work:
             source = _PreparingSource(
                 reg,
@@ -355,7 +393,11 @@ def replay_local(manifest: Mapping[str, Any]) -> LocalResult:
     identity = manifest["source"]
     if not isinstance(identity, str) or not re.fullmatch(r"local-[0-9a-f]{64}", identity):
         raise ValueError("expected a local daily manifest")
-    reg = _registration(identity)
+    reg = (
+        _legacy_registration(identity)
+        if manifest.get("schema_version") == _V1_SCHEMA
+        else _registration(identity)
+    )
     demand = {_cell(*_key(row)) for row in manifest["demand"]}
     with TemporaryDirectory() as work:
         _, selection = select_preflight(

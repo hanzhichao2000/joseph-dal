@@ -1,0 +1,234 @@
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from time import perf_counter
+
+import pytest
+
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.partitioned import iter_partitioned_rows, read_partition_manifest
+from joseph_dal.publish import publish_revision
+from joseph_dal.row_provider import (
+    CapabilitySchema,
+    RowProviderError,
+    RowProviderSpec,
+    SchemaRegistry,
+)
+from joseph_dal.row_store import (
+    coverage_from_manifest,
+    iter_rows,
+    select_partitions,
+    write_rows,
+)
+from joseph_dal.verify import admit_receipt_file
+
+SCHEMA = CapabilitySchema(
+    capability_id="daily_bars",
+    schema_version="1",
+    fields=("close", "amount"),
+    pit_fields=("close",),
+)
+
+
+def spec():
+    return RowProviderSpec(
+        provider_id="fixture",
+        capability_id="daily_bars",
+        fields=("close", "amount"),
+        pit_fields=("close",),
+        cell_key=lambda row: CoverageCell(
+            "daily_bars", date.fromisoformat(row["day"]), row["symbol"]
+        ),
+        fetch=lambda cells: (),
+    )
+
+
+def months():
+    for year in range(2010, 2022):
+        for month in range(1, 13):
+            yield date(year, month, 15)
+
+
+def pairs():
+    result = []
+    for symbol in ("AAA", "BBB"):
+        for index, day in enumerate(months()):
+            cell = CoverageCell("daily_bars", day, symbol)
+            row = {
+                "day": day.isoformat(),
+                "symbol": symbol,
+                "close": float(index + 1),
+                "amount": float((index + 1) * 10),
+                "known_at": None,
+            }
+            result.append((cell, row))
+    return result
+
+
+class Export:
+    def __init__(self, entries):
+        self.entries = entries
+
+    def export(self, capability, window, out_dir):
+        return write_rows(self.entries, spec=spec(), schema_version="1", out_dir=out_dir)
+
+
+def published(tmp_path: Path):
+    record = publish_revision(
+        Export(pairs()), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+    )
+    return admit_receipt_file(tmp_path / "revision", "receipt.json", record)
+
+
+def test_layout_is_readable_by_the_existing_partition_parser(tmp_path):
+    revision = published(tmp_path)
+    manifest = read_partition_manifest(revision)
+    assert len(manifest.partitions) == 144
+    coverage = coverage_from_manifest(manifest, spec=spec(), schema_version="1")
+    assert len(coverage.cells) == 288
+    assert coverage.source == "fixture"
+
+
+def test_window_read_touches_only_overlapping_partitions(tmp_path):
+    revision = published(tmp_path)
+    manifest = read_partition_manifest(revision)
+    window = {
+        CoverageCell("daily_bars", day, symbol)
+        for symbol in ("AAA", "BBB")
+        for day in months()
+        if day.year == 2015
+    }
+    selected = select_partitions(manifest, frozenset(window))
+    assert len(selected) == 12
+    assert {part.start.year for part in selected} == {2015}
+
+    scoped = list(iter_rows(revision, spec=spec(), cells=frozenset(window)))
+    full = [entry for entry in iter_rows(revision, spec=spec()) if entry[0] in window]
+    assert len(scoped) == 24
+    assert sorted(scoped, key=lambda e: (e[0].day, e[0].symbol)) == sorted(
+        full, key=lambda e: (e[0].day, e[0].symbol)
+    )
+
+
+def test_default_stamp_is_the_day_start(tmp_path):
+    revision = published(tmp_path)
+    cell = CoverageCell("daily_bars", date(2015, 3, 15), "AAA")
+    ((seen, stamp, row),) = list(iter_rows(revision, spec=spec(), cells=frozenset({cell})))
+    assert seen == cell
+    assert stamp == datetime(2015, 3, 15, 0, 0, tzinfo=UTC)
+    assert row["close"] > 0
+
+
+def test_registry_still_validates_the_spec_used_for_storage():
+    registry = SchemaRegistry()
+    registry.register(SCHEMA)
+    assert registry.validate(spec()).provider_id == "fixture"
+
+
+def test_existing_partition_reader_decodes_written_rows(tmp_path):
+    revision = published(tmp_path)
+    cell = CoverageCell("daily_bars", date(2015, 3, 15), "AAA")
+    ((seen, stamp, payload),) = iter_partitioned_rows(
+        revision, cells=frozenset({cell}), columns=("close",)
+    )
+    assert seen == cell
+    assert stamp == datetime(2015, 3, 15, tzinfo=UTC)
+    assert payload == {"close": 63.0}
+
+
+def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, capsys):
+    days = []
+    day = date(2010, 1, 1)
+    while day < date(2022, 1, 1):
+        if day.weekday() < 5:
+            days.append(day)
+        day += timedelta(days=1)
+    entries = [
+        (CoverageCell("daily_bars", day, symbol), {"close": float(i), "amount": float(i * 10)})
+        for i, day in enumerate(days)
+        for symbol in ("AAA", "BBB")
+    ]
+    record = publish_revision(
+        Export(entries), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+    )
+    revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
+    manifest = read_partition_manifest(revision)
+    chosen = days[1300:1553]
+    assert len(chosen) == 253
+    cells = frozenset(
+        CoverageCell("daily_bars", day, symbol) for day in chosen for symbol in ("AAA", "BBB")
+    )
+    expected_paths = {part.path for part in manifest.partitions if part.cells & cells}
+    opened = []
+    original = revision.open_verified
+
+    def record_open(path):
+        if path.startswith("partitions/"):
+            opened.append(path)
+        return original(path)
+
+    monkeypatch.setattr(revision, "open_verified", record_open)
+    started = perf_counter()
+    scoped = list(iter_rows(revision, spec=spec(), cells=cells))
+    scoped_seconds = perf_counter() - started
+    assert set(opened) == expected_paths
+    assert len(opened) == len(expected_paths) < len(manifest.partitions)
+    started = perf_counter()
+    full = list(iter_rows(revision, spec=spec()))
+    full_seconds = perf_counter() - started
+    assert scoped == [entry for entry in full if entry[0] in cells]
+    assert len(scoped) == 506
+    print(
+        f"12-year rows={len(full)}, months={len(manifest.partitions)}, scoped_sessions=253, scoped_months={len(expected_paths)}, scoped_seconds={scoped_seconds:.3f}, full_seconds={full_seconds:.3f}"
+    )
+
+
+def test_uncovered_cell_does_not_open_same_month_partition(tmp_path, monkeypatch):
+    revision = published(tmp_path)
+    opened = []
+    original = revision.open_verified
+
+    def record_open(path):
+        if path.startswith("partitions/"):
+            opened.append(path)
+        return original(path)
+
+    monkeypatch.setattr(revision, "open_verified", record_open)
+    missing = CoverageCell("daily_bars", date(2015, 3, 16), "AAA")
+    assert list(iter_rows(revision, spec=spec(), cells=frozenset({missing}))) == []
+    assert opened == []
+
+
+def test_late_known_at_does_not_reorder_or_break_the_daily_stream(tmp_path):
+    first = CoverageCell("daily_bars", date(2024, 1, 2), "AAA")
+    second = CoverageCell("daily_bars", date(2024, 1, 3), "AAA")
+    entries = [
+        (first, {"close": 1.0, "amount": 2.0, "known_at": datetime(2024, 1, 10, tzinfo=UTC)}),
+        (second, {"close": 1.0, "amount": 2.0, "known_at": datetime(2024, 1, 4, tzinfo=UTC)}),
+    ]
+    record = publish_revision(
+        Export(entries), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+    )
+    revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
+    events = list(iter_rows(revision, spec=spec()))
+    assert [(cell, stamp) for cell, stamp, _ in events] == [
+        (first, datetime(2024, 1, 2, tzinfo=UTC)),
+        (second, datetime(2024, 1, 3, tzinfo=UTC)),
+    ]
+    assert events[0][2]["known_at"] == datetime(2024, 1, 10, tzinfo=UTC)
+
+
+def test_row_missing_a_declared_field_is_refused(tmp_path):
+    entries = pairs()
+    cell, row = entries[0]
+    entries[0] = (cell, {k: v for k, v in row.items() if k != "amount"})
+    with pytest.raises(RowProviderError, match="amount"):
+        write_rows(entries, spec=spec(), schema_version="1", out_dir=tmp_path / "r")
+
+
+def test_arrow_type_failure_is_a_row_provider_error_with_context(tmp_path):
+    entries = pairs()
+    cell, row = entries[0]
+    entries[0] = (cell, {**row, "close": "not-a-number"})
+    with pytest.raises(RowProviderError, match=r"fixture.*close|close.*fixture") as caught:
+        write_rows(entries, spec=spec(), schema_version="1", out_dir=tmp_path / "r")
+    assert "2010-01" in str(caught.value)

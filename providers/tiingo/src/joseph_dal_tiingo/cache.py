@@ -6,17 +6,16 @@ import hashlib
 import heapq
 import json
 import math
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
-from uuid import uuid4
 
 from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
 
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.protocols import Window
-from joseph_dal.publish import publish_revision
+from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 from joseph_dal_tiingo import InstrumentMapping, TiingoProvider
@@ -46,10 +45,7 @@ class TiingoLocalReader:
             raise ValueError("explicit mappings are required")
 
     def _mapping(self, symbol: str, day: date) -> InstrumentMapping:
-        matches = [m for m in self.mappings if m.symbol == symbol and m.start <= day <= m.end]
-        if len(matches) != 1:
-            raise ValueError("unmapped or ambiguous instrument")
-        return matches[0]
+        return _mapping_for(self.mappings, symbol, day)
 
     def _rows(
         self, revision: AdmittedRevision
@@ -188,17 +184,28 @@ class _Batch:
         )
 
 
-class TiingoAcquisition(TiingoLocalReader):
-    read_policy = "local_first"
-    on_gap = "dispatch"
+def _mapping_for(
+    mappings: tuple[InstrumentMapping, ...], symbol: str, day: date
+) -> InstrumentMapping:
+    matches = [m for m in mappings if m.symbol == symbol and m.start <= day <= m.end]
+    if len(matches) != 1:
+        raise ValueError("unmapped or ambiguous instrument")
+    return matches[0]
+
+
+class TiingoRows:
+    """Row provider for cached daily bars: DAL packages, admits and reads what ``fetch`` returns."""
+
+    provider_id = SOURCE
+    capability_id = CAPABILITY
+    fields = ("open", "high", "low", "close", "adj_close", "volume")
+    pit_fields = ("close", "adj_close")
+    cache_default = True
 
     def __init__(
         self,
         provider: TiingoProvider,
         mappings: Iterable[InstrumentMapping],
-        revision_dir: Path,
-        work_dir: Path,
-        closed_week_before: Callable[[], date],
         *,
         enable_persistent_cache: bool = False,
         interval: float = 1.0,
@@ -207,19 +214,29 @@ class TiingoAcquisition(TiingoLocalReader):
             raise ValueError(
                 "persistent Tiingo cache requires explicit opt-in and appropriate source rights"
             )
-        super().__init__(mappings)
         self.provider = provider
-        self.revision_dir = Path(revision_dir)
-        self.work_dir = Path(work_dir)
-        self.closed_week_before = closed_week_before
+        self.mappings = tuple(mappings)
+        if not self.mappings or any(
+            not isinstance(item, InstrumentMapping) for item in self.mappings
+        ):
+            raise ValueError("explicit mappings are required")
         self.interval = interval
 
     @property
-    def auth_source(self) -> dict[str, Any]:
-        """Expose credential provenance without the credential value."""
-        return cast("dict[str, Any]", self.provider._credentials.auth_source.as_dict())
+    def mapping_digest(self) -> str:
+        """Cached rows are valid only for the mapping that chose their tickers."""
+        canonical = json.dumps(
+            sorted(
+                (m.symbol, m.ticker, m.start.isoformat(), m.end.isoformat()) for m in self.mappings
+            )
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
-    def acquire(self, cells: frozenset[CoverageCell]) -> Iterable[Path]:
+    @staticmethod
+    def cell_key(row: dict[str, Any]) -> CoverageCell:
+        return CoverageCell(CAPABILITY, date.fromisoformat(row["day"]), row["symbol"])
+
+    def fetch(self, cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
         groups: dict[InstrumentMapping, set[date]] = {}
         for cell in cells:
             if (
@@ -228,28 +245,56 @@ class TiingoAcquisition(TiingoLocalReader):
                 or not isinstance(cell.symbol, str)
             ):
                 raise ValueError("invalid daily demand")
-            mapping = self._mapping(cell.symbol, cell.day)
-            groups.setdefault(mapping, set()).add(cell.day)
+            groups.setdefault(_mapping_for(self.mappings, cell.symbol, cell.day), set()).add(
+                cell.day
+            )
         if not groups:
             raise ValueError("empty daily demand")
+        rows: list[dict[str, Any]] = []
         for mapping, days in groups.items():
-            rows = self.provider._daily(mapping, days, interval=self.interval, warn_no_cache=False)
-            for row in rows:
-                row["mapping"] = {
-                    "ticker": mapping.ticker,
-                    "start": mapping.start.isoformat(),
-                    "end": mapping.end.isoformat(),
-                }
-            self.revision_dir.mkdir(parents=True, exist_ok=True)
-            destination = self.revision_dir / uuid4().hex
-            publish_revision(
-                _Batch(rows), CAPABILITY, None, destination, receipt_name=self.receipt_name
-            )
-            yield destination
+            for raw in self.provider._daily(
+                mapping, days, interval=self.interval, warn_no_cache=False
+            ):
+                rows.append(
+                    {
+                        "day": raw["date"],
+                        "symbol": raw["symbol"],
+                        "adj_close": raw.get("adj_close", math.nan),
+                        **{name: raw[name] for name in ("open", "high", "low", "close", "volume")},
+                    }
+                )
+        return rows
+
+
+def row_provider(
+    provider: TiingoProvider,
+    mappings: Iterable[InstrumentMapping],
+    *,
+    enable_persistent_cache: bool = False,
+    interval: float = 1.0,
+) -> RowProviderSpec:
+    """Declare Tiingo daily bars as a row provider for ``register_row_provider``."""
+    rows = TiingoRows(
+        provider,
+        mappings,
+        enable_persistent_cache=enable_persistent_cache,
+        interval=interval,
+    )
+    return RowProviderSpec(
+        provider_id=rows.provider_id,
+        capability_id=rows.capability_id,
+        fields=rows.fields,
+        pit_fields=rows.pit_fields,
+        cell_key=rows.cell_key,
+        fetch=rows.fetch,
+        cache_default=rows.cache_default,
+        source_identity=f"{SOURCE}-{rows.mapping_digest}",
+        auth_source=lambda: provider._credentials.auth_source.as_dict(),
+    )
 
 
 def merged_rows(revisions: Iterable[ScopedRevision[AdmittedRevision]]) -> Iterator[dict[str, Any]]:
-    """Merge individually ordered scoped revisions without repeating cached cells."""
+    """Merge individually ordered scoped revisions (by day) without repeating cached cells."""
     streams: list[Stream[AdmittedRevision, dict[str, Any]]] = [
         open_stream((revision,), CAPABILITY) for revision in revisions
     ]
@@ -264,7 +309,7 @@ def merged_rows(revisions: Iterable[ScopedRevision[AdmittedRevision]]) -> Iterat
             _, index = heapq.heappop(pending)
             stream = streams[index]
             row = stream.next()
-            key = (row["symbol"], row["date"])
+            key = (row["symbol"], str(row.get("day", row.get("date"))))
             if key in seen:
                 raise ValueError("overlapping revision scopes")
             seen.add(key)
