@@ -31,3 +31,130 @@ def test_host_contains_no_provider_storage_path_literal():
 
 def test_storage_path_guard_detects_fixture():
     assert storage_path_hits("setting = 'EXAMPLE_STORAGE_PATH'")
+
+
+# Optional provider methods DAL or a consumer probes beyond the declared contract; each becomes
+# a registration option. `verified_daily_terms` stays until Mini reads admitted event rows.
+KNOWN_OPTIONAL_METHODS = frozenset(
+    {"covered_empty", "verified_daily_terms", "offline_session", "partition_digest_equivalence"}
+)
+# Attributes the declared provider and preflight-source contracts name.
+DECLARED_PROVIDER_ATTRIBUTES = frozenset(
+    {
+        "_admission_memo",
+        "_cache_index",
+        "_partition_digest_equivalence",
+        "_record_cache_access",
+        "_register_cache_revision",
+        "_retire_corrupt_revision",
+        "_start_cache",
+        "acquire",
+        "admit_schema_version",
+        "auth_source",
+        "cache_default",
+        "capabilities",
+        "capability_id",
+        "closed_week_before",
+        "closed_week_before_for_revision",
+        "compatible",
+        "exclusive_scopes",
+        "fetch",
+        "iter_events",
+        "iter_events_scoped",
+        "memory_batch",
+        "memory_sources",
+        "offline_declarations",
+        "on_gap",
+        "provider_id",
+        "published_only",
+        "read_policy",
+        "receipt_name",
+        "rejected_environment_names",
+        "requires_expected_record",
+        "schema_version",
+        "single_revision",
+        "source",
+        "storage_location_required",
+        "transports",
+        "work_dir",
+    }
+)
+
+
+def provider_probes(text):
+    """Attribute names the source probes on a provider object by literal name."""
+    import ast
+
+    probes = set()
+    for node in ast.walk(ast.parse(text)):
+        if not isinstance(node, ast.Call) or len(node.args) < 1:
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if name in ("getattr", "hasattr", "getattr_static") and len(node.args) >= 2:
+            literal = node.args[1]
+        elif (
+            name == "get"
+            and isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Call)
+            and getattr(func.value.func, "id", None) == "vars"
+            and func.value.args
+        ):
+            literal = node.args[0]
+        else:
+            continue
+        if isinstance(literal, ast.Constant) and isinstance(literal.value, str):
+            probes.add(literal.value)
+    return probes
+
+
+# Reviewed literal probes on non-provider objects, scoped to the host module.
+NON_PROVIDER_PROBES = {
+    "batch.py": {"DAL_PROVIDERS", "__dataclass_params__", "declaration", "field", "rows"},
+    "daily.py": {"bars", "module", "provider_priority", "require_field"},
+    "function_source.py": {"__name__"},
+    "memory_batch.py": {"availability"},
+    "preflight.py": {"close", "declaration", "previous_schema_version"},
+    "streaming.py": {"close"},
+    "universe.py": {
+        "_history_signatures",
+        "_identity_cache",
+        "_latest_cache",
+        "_resolution_indexes",
+        "_row_cache",
+    },
+    "universe_filter.py": {"dist", "matches_selector", "metadata", "value"},
+}
+
+
+def undeclared_provider_probes(sources):
+    known = DECLARED_PROVIDER_ATTRIBUTES | KNOWN_OPTIONAL_METHODS
+    return {
+        module: sorted(found - known - NON_PROVIDER_PROBES.get(module, set()))
+        for module, text in sources.items()
+        if (found := provider_probes(text)) - known - NON_PROVIDER_PROBES.get(module, set())
+    }
+
+
+def test_host_probes_no_undeclared_provider_method():
+    sources = {str(path.relative_to(ROOT)): path.read_text() for path in sorted(ROOT.rglob("*.py"))}
+    assert undeclared_provider_probes(sources) == {}
+
+
+def test_known_optional_methods_pass_the_probe_guard():
+    text = "\n".join(
+        f"getattr(self.registration.provider, {name!r}, None)" for name in KNOWN_OPTIONAL_METHODS
+    )
+    assert undeclared_provider_probes({"batch.py": text}) == {}
+
+
+def test_planted_private_provider_method_fails_naming_the_module():
+    planted = (
+        "def read(plugin):\n"
+        "    return getattr(plugin, '_planted_daily_terms', None)\n"
+        "def scoped(self):\n"
+        "    return vars(self.registration.provider).get('planted_option') is True\n"
+    )
+    assert undeclared_provider_probes({"planted.py": planted}) == {
+        "planted.py": ["_planted_daily_terms", "planted_option"]
+    }

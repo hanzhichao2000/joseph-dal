@@ -380,6 +380,25 @@ def _preflight(
         cache_dir=cache_dir,
         exclusive_scopes=getattr(provider, "exclusive_scopes", False),
     )
+
+    def check_identity(record: RevisionRecord) -> None:
+        if (record.source, record.capability_id) != (spec.source, spec.capability_id):
+            raise ValueError("revision identity mismatch")
+        declaration = getattr(provider, "declaration", None)
+        previous = getattr(declaration, "previous_schema_version", None)
+        if record.schema_version != spec.schema_version:
+            if previous is None:
+                admit_version = getattr(provider, "admit_schema_version", None)
+                if admit_version is not None:
+                    admit_version(record.schema_version)
+                raise ValueError("revision identity mismatch")
+            if record.schema_version != previous:
+                from joseph_dal.row_provider import SchemaVersionRefused
+
+                raise SchemaVersionRefused(
+                    spec.capability_id, record.schema_version, spec.schema_version, previous
+                )
+
     scoped: list[Any] = []
     remaining = set(requested)
     counters: dict[str, int] = {
@@ -673,12 +692,7 @@ def _preflight(
             )
             reader = admit(root, spec.receipt_name, expected, reuse=True)
             record = reader.record
-            if (record.source, record.schema_version, record.capability_id) != (
-                spec.source,
-                spec.schema_version,
-                spec.capability_id,
-            ):
-                raise ValueError("revision identity mismatch")
+            check_identity(record)
             compatible = getattr(spec.provider, "compatible", None)
             if (
                 compatible is not None
@@ -686,7 +700,7 @@ def _preflight(
             ):
                 raise ValueError("incompatible revision")
             value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
-            if (value.source, value.schema_version) != (spec.source, spec.schema_version) or any(
+            if (value.source, value.schema_version) != (spec.source, record.schema_version) or any(
                 cell.capability_id != spec.capability_id for cell in value.cells
             ):
                 raise ValueError("coverage identity mismatch")
@@ -737,12 +751,7 @@ def _preflight(
             for root in acquired:
                 reader = admit(root, spec.receipt_name)
                 record = reader.record
-                if (record.source, record.schema_version, record.capability_id) != (
-                    spec.source,
-                    spec.schema_version,
-                    spec.capability_id,
-                ):
-                    raise ValueError("revision identity mismatch")
+                check_identity(record)
                 compatible = getattr(spec.provider, "compatible", None)
                 if (
                     compatible is not None
@@ -752,7 +761,7 @@ def _preflight(
                 value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
                 if (value.source, value.schema_version) != (
                     spec.source,
-                    spec.schema_version,
+                    record.schema_version,
                 ) or any(cell.capability_id != spec.capability_id for cell in value.cells):
                     raise ValueError("coverage identity mismatch")
                 register = getattr(spec.provider, "_register_cache_revision", None)

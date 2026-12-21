@@ -2,12 +2,14 @@
 
 Schemas live here, not in providers. A provider references a capability id; DAL
 supplies the schema version. The registry is the single place new capabilities
-enter — adding one requires the recorded review the schema-gate spec describes.
+enter: ``SchemaRegistry.register`` requires a ``CapabilityReview`` for any id not in
+``ESTABLISHED_CAPABILITIES``, and ``SchemaRegistry.bump`` records the changed fields.
+Shared schemas are added here once, with their review, and referenced by providers.
 """
 
 from __future__ import annotations
 
-from joseph_dal.row_provider import CapabilitySchema, SchemaRegistry
+from joseph_dal.row_provider import CapabilitySchema, SchemaBump, SchemaRegistry
 
 DAILY_BARS = CapabilitySchema(
     capability_id="daily_bars",
@@ -38,6 +40,8 @@ LOCAL_DAILY = CapabilitySchema(
     # canonical JSON object; the cell keys (symbol, day) stay typed columns.
     fields=("payload",),
     pit_fields=(),
+    # v1 stored the function's columns flat; v2 carries them as the one ``payload`` field.
+    bump=SchemaBump(previous_version="local-daily-v1", changed_fields=("payload",)),
 )
 
 
