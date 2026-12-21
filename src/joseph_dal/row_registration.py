@@ -132,7 +132,7 @@ class RowMemorySource:
         for cell, row in pairs:
             missing = check_missing(spec, cell, row, conditional_fields=self.conditional_fields)
             shaped = dict(row)
-            shaped.setdefault("day", cell.day)
+            shaped["day"] = cell.day
             shaped.setdefault("symbol", cell.symbol)
             shaped.setdefault("known_at", None)
             if missing:

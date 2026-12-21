@@ -348,6 +348,7 @@ def iter_rows(
             for field in encoded_fields:
                 if row.get(field) is not None:
                     row[field] = _unpack(json.loads(row[field]))
+            metadata.pop("day", None)
             row.update(metadata)
             if missing_names:
                 row[MISSING_KEY] = missing_names
@@ -378,7 +379,9 @@ def iter_rows(
         for field in encoded_fields:
             if row.get(field) is not None:
                 row[field] = _unpack(json.loads(row[field]))
-        row.update(metadata.get((cell, ordinal), {}))
+        extra = dict(metadata.get((cell, ordinal), {}))
+        extra.pop("day", None)
+        row.update(extra)
         named = missing.get((cell, ordinal))
         if named:
             row[MISSING_KEY] = list(named)

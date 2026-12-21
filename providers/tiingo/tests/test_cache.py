@@ -393,3 +393,17 @@ def test_nan_rows_have_stable_cached_identity_and_round_trip(tmp_path, monkeypat
     )
     rows = list(registration.provider.iter_events(result.revisions[0].revision, "daily_bars"))
     assert math.isnan(rows[0][2]["adj_close"])
+
+
+def test_cached_replay_preserves_date_type_for_day(tmp_path, monkeypatch):
+    provider = tiingo(tmp_path)
+    mapping = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 10))
+    registration, source, cache = cached_source(provider, [mapping], tmp_path)
+    day = date(2024, 1, 2)
+    monkeypatch.setattr(provider, "_daily", lambda mapping, days, **kwargs: [raw_row(mapping, day)])
+    cell = CoverageCell("daily_bars", day, mapping.symbol)
+    result = cached_preflight({cell}, source, cache)
+    replay = preflight({cell}, SourceSpec(registration.provider, manifest=result.manifest))
+    rows = list(merged_rows(replay.revisions))
+    assert len(rows) == 1
+    assert type(rows[0]["day"]) is date and rows[0]["day"] == day
