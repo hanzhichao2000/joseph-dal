@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal, Self, cast
 
 from joseph_api import RevisionRecord
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from joseph_dal.batch import (
     BatchProviderRegistration,
@@ -377,6 +377,28 @@ def _observations(
             ):
                 if cell not in scoped.scope:
                     continue
+                if isinstance(observation, dict):
+                    try:
+                        observation = IndexConstituentObservation.model_validate(
+                            {
+                                name: value
+                                for name, value in observation.items()
+                                if name
+                                not in (
+                                    "day",
+                                    "symbol",
+                                    "timestamp",
+                                    "known_at",
+                                    "missing",
+                                    "field_known_at",
+                                    "field_evidence",
+                                )
+                            }
+                        )
+                    except ValidationError as exc:
+                        raise RevisionVerificationError(
+                            f"revision {revision.record.revision_id!r}: invalid constituent observation"
+                        ) from exc
                 if not isinstance(observation, IndexConstituentObservation):
                     raise RevisionVerificationError(
                         f"revision {revision.record.revision_id!r}: invalid constituent observation"

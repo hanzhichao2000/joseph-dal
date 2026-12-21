@@ -1004,4 +1004,8 @@ of requested cells and yields `(CoverageCell, UTC datetime, row)` triples for th
 only through the admitted revision's verified methods. The caller supplies the complete trusted
 `expected_record` to preflight, which verifies all receipt files before either callback. The
 manifest records `legacy_adapter: {"id": adapter_id}`; replay requires the same adapter identity.
-Callbacks are trusted local code, not a sandbox. The registration cannot acquire or publish.
+Optional `covered_empty` and `closed_week_before_for_revision` callbacks receive the admitted
+revision and return a frozen set of cells and a date, respectively; empty cells must also have
+a verified partition proof. Callbacks are trusted local code, not a sandbox. The registration
+cannot acquire or publish. The index-constituents reader also validates stored row dictionaries
+as observation models before applying its existing scope and availability rules.
