@@ -31,6 +31,7 @@ from joseph_dal.row_store import (
     BOUNDARY_PATH,
     coverage_from_manifest,
     iter_rows,
+    supplies_fields,
     write_rows,
 )
 from joseph_dal.verify import AdmittedRevision
@@ -114,6 +115,7 @@ def register_row_provider(
                 record.capability_id == spec.capability_id
                 and record.source == spec.source
                 and record.schema_version == schema_version
+                and supplies_fields(revision, spec.fields)
             )
 
         @staticmethod
@@ -169,6 +171,7 @@ def register_row_provider(
                     "source": spec.source,
                     "capability": spec.capability_id,
                     "schema_version": schema_version,
+                    "fields": spec.fields,
                     "boundary": boundary.isoformat(),
                     "rows": [
                         [cell.day.isoformat() if cell.day else None, cell.symbol, row]

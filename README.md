@@ -954,3 +954,6 @@ changes or authorize selling halted holdings.
 Row publication directories distinguish the source identity, capability, schema
 version, boundary and rows. Equal values from different source configurations
 can coexist. Local legacy detection skips staging directories and linked receipts.
+The receipt binds the supplied field names. A cached revision is reusable only
+when it contains every requested field. Older revisions use their Parquet
+column names for this check.

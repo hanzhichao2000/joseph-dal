@@ -187,3 +187,29 @@ def test_identical_rows_under_distinct_source_pins_coexist(tmp_path):
         assert pin.source == identity
         assert provider.compatible(admitted)
         assert [cell for cell, _, _ in provider.iter_events(admitted, "daily_bars")] == [CELL_A]
+
+
+def test_cache_reacquires_when_requested_fields_expand(tmp_path):
+    from joseph_dal.batch import select_preflight
+
+    def run(fields):
+        spec, calls = make_spec(fields=fields)
+        registration = register_row_provider(spec, registry=registry())
+        _, result = select_preflight(
+            {CELL_A},
+            ["fixture"],
+            {"fixture": registration},
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+        )
+        [item] = result.revisions
+        return item.revision, registration.provider, calls
+
+    narrow, reader, _ = run(("close",))
+    wide, provider, calls = run(("close", "amount"))
+    assert not provider.compatible(narrow)
+    assert reader.compatible(wide)
+    assert calls == [frozenset({CELL_A})]
+    [(_, _, row)] = provider.iter_events(wide, "daily_bars")
+    assert row["amount"] == 100
+    assert not run(("close", "amount"))[2]

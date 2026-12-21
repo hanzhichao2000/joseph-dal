@@ -1,9 +1,4 @@
-"""DAL-owned capability schemas: one row schema per capability id.
-
-Schemas live here, not in providers. A provider references a capability id; DAL
-supplies the schema version. The registry is the single place new capabilities
-enter — adding one requires the recorded review the schema-gate spec describes.
-"""
+"""DAL supplies the schema version for each capability referenced by a provider."""
 
 from __future__ import annotations
 

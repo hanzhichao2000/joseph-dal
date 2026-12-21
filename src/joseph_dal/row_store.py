@@ -29,6 +29,7 @@ from joseph_dal.verify import AdmittedRevision
 
 MANIFEST_PATH = "partitions.json"
 BOUNDARY_PATH = "boundary.txt"
+FIELDS_PATH = "row-fields.json"
 _FORMAT_VERSION = 2
 
 
@@ -132,7 +133,10 @@ def write_rows(
                 ],
             }
         )
-    auxiliary: list[str] = []
+    payload = json.dumps(spec.fields, separators=(",", ":")).encode()
+    (out_dir / FIELDS_PATH).write_bytes(payload)
+    files.append(RevisionFile(path=FIELDS_PATH, size=len(payload), digest=_digest(payload)))
+    auxiliary = [FIELDS_PATH]
     if boundary is not None:
         payload = boundary.isoformat().encode()
         (out_dir / BOUNDARY_PATH).write_bytes(payload)
@@ -161,6 +165,22 @@ def write_rows(
         content_digest=digest,
         files=tuple(files),
     )
+
+
+def supplies_fields(revision: AdmittedRevision, fields: tuple[str, ...]) -> bool:
+    """Check the pinned column list without opening unrelated partitions."""
+    if any(item.path == FIELDS_PATH for item in revision.record.files):
+        names = json.loads(revision.read_bytes(FIELDS_PATH))
+        return isinstance(names, list) and set(fields).issubset(names)
+
+    # Older revisions only record column names in the Parquet footers.
+    import pyarrow.parquet as pq
+
+    for part in read_partition_manifest(revision).partitions:
+        with revision.open_verified(part.path) as stream:
+            if not set(fields).issubset(pq.read_schema(stream).names):
+                return False
+    return True
 
 
 def coverage_from_manifest(
