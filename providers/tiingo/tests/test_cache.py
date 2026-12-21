@@ -370,3 +370,26 @@ def test_tiingo_defaults_to_uncached_and_keeps_its_settings(tmp_path, monkeypatc
     cached = run(override, "on")
     assert cached.manifest["cache"] == {"effective": True, "source": "configuration"}
     assert any((tmp_path / "on" / "cache").rglob("receipt.json"))
+
+
+def test_nan_rows_have_stable_cached_identity_and_round_trip(tmp_path, monkeypatch):
+    provider = tiingo(tmp_path)
+    mapping = InstrumentMapping("NASDAQ.MSFT", "MSFT", date(2024, 1, 1), date(2024, 1, 10))
+    registration, source, _ = cached_source(provider, [mapping], tmp_path)
+    day = date(2024, 1, 2)
+    monkeypatch.setattr(
+        provider,
+        "_daily",
+        lambda *args, **kwargs: [
+            raw_row(mapping, day, adj_close=math.nan, open_interest=math.nan, extra={})
+        ],
+    )
+    cell = CoverageCell("daily_bars", day, mapping.symbol)
+    (first,) = source.acquire(frozenset({cell}))
+    (second,) = source.acquire(frozenset({cell}))
+    assert first == second
+    result = preflight(
+        {cell}, SourceSpec(registration.provider, revisions=(first,)), persist_manifest=False
+    )
+    rows = list(registration.provider.iter_events(result.revisions[0].revision, "daily_bars"))
+    assert math.isnan(rows[0][2]["adj_close"])

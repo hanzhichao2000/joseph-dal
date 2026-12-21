@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Iterable, Iterator
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -77,6 +78,8 @@ def _pack(value: Any) -> Any:
         return ["datetime", value.isoformat()]
     if isinstance(value, date):
         return ["date", value.isoformat()]
+    if type(value) is float and math.isnan(value):
+        return ["nan", None]
     if value is None or type(value) in (bool, int, float, str):
         return ["scalar", value]
     if isinstance(value, (list, tuple)):
@@ -98,6 +101,8 @@ def _unpack(value: Any) -> Any:
         return datetime.fromisoformat(payload)
     if tag == "date":
         return date.fromisoformat(payload)
+    if tag == "nan" and payload is None:
+        return float("nan")
     if tag == "scalar":
         return payload
     if tag in ("list", "tuple"):

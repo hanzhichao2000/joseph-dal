@@ -676,3 +676,30 @@ def test_empty_only_acquisition_distinguishes_none_and_empty_symbol(tmp_path):
         both, SourceSpec(registration.provider, revisions=(both_root,)), persist_manifest=False
     )
     assert registration.provider.covered_empty(result.revisions[0].revision) == both
+
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_contract_day_nan_amount_without_diagnostic_is_refused(tmp_path, cache):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("contract-day", date(2024, 1, 2), "AAA")
+    spec = RowProviderSpec(
+        "fixture",
+        "contract-day",
+        ("amount", "amount_basis"),
+        ("amount",),
+        lambda row: cell,
+        lambda demand: [{"amount": float("nan"), "amount_basis": None}],
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    with pytest.raises((RowProviderError, DalHostError), match="missing diagnostic|acquisition"):
+        select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
