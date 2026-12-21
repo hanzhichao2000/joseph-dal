@@ -168,13 +168,12 @@ CONTRACT_AUTHORITY = CapabilitySchema(
     pit_fields=("observed_at", "fields"),
 )
 
-# Membership is the existing snapshot/change-series observation; weights are optional.
+# Membership is the existing snapshot/change-series observation; absent weights need a diagnostic.
 INDEX_CONSTITUENTS = CapabilitySchema(
     capability_id="index_constituents",
     schema_version="1",
     fields=("provider_code", "membership", "weights"),
     pit_fields=("membership", "weights"),
-    conditional_fields=("weights",),
 )
 
 
@@ -206,7 +205,6 @@ MEMBER_POSITIONS = CapabilitySchema(
         "long",
         "short",
     ),
-    conditional_fields=("report_at", "available_at", "availability_evidence_sha256"),
 )
 
 

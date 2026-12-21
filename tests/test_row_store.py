@@ -143,7 +143,15 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
             days.append(day)
         day += timedelta(days=1)
     entries = [
-        (CoverageCell("daily_bars", day, symbol), {"close": float(i), "amount": float(i * 10)})
+        (
+            CoverageCell("daily_bars", day, symbol),
+            {
+                "close": float(i),
+                "amount": None if i % 7 == 0 else float(i * 10),
+                "missing": ["amount"] if i % 7 == 0 else [],
+                "scope_marker": f"scope:{day.isoformat()}",
+            },
+        )
         for i, day in enumerate(days)
         for symbol in ("AAA", "BBB")
     ]
@@ -167,8 +175,39 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
         return original(path)
 
     monkeypatch.setattr(revision, "open_verified", record_open)
+    from joseph_dal import row_store
+
+    decoded_markers = []
+    unpack = row_store._unpack
+
+    def track_unpack(value):
+        if (
+            isinstance(value, list)
+            and len(value) == 2
+            and value[0] == "scalar"
+            and isinstance(value[1], str)
+            and value[1].startswith("scope:")
+        ):
+            decoded_markers.append(value[1])
+        return unpack(value)
+
+    monkeypatch.setattr(row_store, "_unpack", track_unpack)
+    decoded_diagnostics = []
+    loads = row_store.json.loads
+
+    def track_loads(value, *args, **kwargs):
+        if isinstance(value, str) and value in ("[]", '["amount"]'):
+            decoded_diagnostics.append(value)
+        return loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(row_store.json, "loads", track_loads)
+    assert "row-metadata.json" not in {file.path for file in record.files}
+    assert "missing.json" not in {file.path for file in record.files}
     started = perf_counter()
     scoped = list(iter_rows(revision, spec=spec(), cells=cells))
+    assert set(decoded_markers) == {f"scope:{day.isoformat()}" for day in chosen}
+    assert len(decoded_diagnostics) == len(cells)
+    assert any(row.get("missing") == ["amount"] for _, _, row in scoped)
     scoped_seconds = perf_counter() - started
     assert set(opened) == expected_paths
     assert len(opened) == len(expected_paths) < len(manifest.partitions)
