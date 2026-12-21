@@ -23,9 +23,11 @@ from joseph_dal.batch import (
 )
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import ProviderDiscoveryError
-from joseph_dal.host import _entry_points, _load_entry_point
+from joseph_dal.host import _entry_points, _load_entry_point, _refuse_mixed_provider
 from joseph_dal.preflight import GapError
 from joseph_dal.protocols import PROVIDER_ENTRY_POINT_GROUP, AuthDeclaring
+from joseph_dal.row_provider import RowProviderFactory, RowProviderSpec
+from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import Stream, open_stream
 
 CAPABILITY = "contract-day"
@@ -83,7 +85,9 @@ def add_bars_arguments(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(list=False, preflight=False, bars=True)
 
 
-def _registrations(args: argparse.Namespace) -> dict[str, BatchProviderRegistration]:
+def _registrations(
+    args: argparse.Namespace, row_capabilities: dict[str, str] | None = None
+) -> dict[str, BatchProviderRegistration]:
     # The checkout example also supports an explicitly selected local module.
     if getattr(args, "module", None):
         return discover_batch_providers([import_module(args.module)], controlled=True)
@@ -95,13 +99,29 @@ def _registrations(args: argparse.Namespace) -> dict[str, BatchProviderRegistrat
             raise ProviderDiscoveryError("duplicate installed provider")
         entries[ep.name] = ep
     modules = sorted({ep.module for ep in entries.values()})
-    registrations = discover_batch_providers([import_module(m) for m in modules], controlled=True)
+    loaded = {name: _load_entry_point(ep) for name, ep in entries.items()}
+    full = set(loaded)
+    for name, obj in loaded.items():
+        _refuse_mixed_provider(name, obj)
+        if isinstance(obj, (RowProviderFactory, RowProviderSpec)):
+            if (
+                obj.provider_id != name
+                or vars(import_module(entries[name].module)).get("DAL_PROVIDERS", {}).get(name)
+                is not obj
+            ):
+                raise ProviderDiscoveryError("entry point differs from batch registration")
+            full.remove(name)
+            if row_capabilities is not None:
+                row_capabilities[name] = obj.capability_id
+    registrations = discover_batch_providers(
+        [import_module(m) for m in modules], controlled=True, provider_ids=full
+    )
     selected = {}
     for name, ep in entries.items():
         reg = registrations.get(name)
         if reg is None:
             continue
-        if reg.provider is not _load_entry_point(ep):
+        if reg.provider is not loaded[name]:
             raise ProviderDiscoveryError("entry point differs from batch registration")
         selected[name] = reg
     return selected
@@ -132,8 +152,9 @@ def _lookup(
     cache: Path,
     registrations: dict[str, BatchProviderRegistration] | None = None,
 ) -> dict[str, Any]:
+    row_capabilities: dict[str, str] = {}
     if registrations is None:
-        registrations = _registrations(args)
+        registrations = _registrations(args, row_capabilities)
     readable = {
         name
         for name, reg in registrations.items()
@@ -163,6 +184,14 @@ def _lookup(
             }
             for name, reg in sorted(registrations.items())
         }
+        for name, cap in sorted(row_capabilities.items()):
+            result["installed_capabilities"][name] = [cap]
+            result["capability_details"][name] = {
+                cap: {
+                    "schema": default_registry().for_capability(cap).schema_version,
+                    "query": None,
+                }
+            }
         if not eligible:
             result["next_step"] = "Install a trusted published-only contract-day file provider."
         return result
@@ -365,10 +394,13 @@ def run(args: argparse.Namespace) -> int:
         context["cache_dir"] = str(cache)
         supported = "contract-bars-5m" if bars else CAPABILITY
         if args.capability != supported:
+            rows: dict[str, str] = {}
             registrations = _registrations(
-                argparse.Namespace(list=True, module=getattr(args, "module", None))
+                argparse.Namespace(list=True, module=getattr(args, "module", None)), rows
             )
-            installed = {name for reg in registrations.values() for name in reg.capabilities}
+            installed = {name for reg in registrations.values() for name in reg.capabilities} | set(
+                rows.values()
+            )
             result: dict[str, Any] = {
                 "status": "unsupported",
                 "reason": "unsupported_capability",

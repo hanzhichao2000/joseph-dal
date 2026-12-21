@@ -356,7 +356,9 @@ copies for independent owners, and never treat an in-progress copy as published.
 ## Execution cost inputs
 
 `ExecutionCostInputs` reads an admitted revision with capability `execution-costs` and schema
-version `1`. Its admitted `execution-costs.json` is a JSON array of records. Each record has
+version `1`. `ExecutionCostInputs(revision)` reads admitted row partitions using the DAL schema.
+Mixed or incomplete layouts are rejected. Legacy pinned revisions may
+contain an `execution-costs.json` array. Each record has
 `symbol`, ISO `trading_date`, timezone-aware ISO `known_at`, nonnegative `rate` and
 `fixed_per_lot`, and strictly positive `multiplier`. Optional nonnegative fields are `close_rate`,
 `close_today_rate`, `close_fixed_per_lot`, and `close_today_fixed_per_lot`. Rates are proportional
@@ -539,7 +541,10 @@ for this validation to govern their own coverage declarations.
 
 ### Scoped batch preflight
 
-`discover_providers()` uses installed entry points for eager discovery. For Batch,
+`discover_providers()` eagerly constructs full export providers only.
+`daily --list` also lists installed row capabilities and their DAL schema versions
+without activating source factories. A row entry that also declares `acquire` or
+`export` is rejected. For Batch,
 the caller imports the explicitly selected Python modules and passes them to
 `discover_batch_providers(modules)`. DAL checks their `DAL_PROVIDERS` mappings without
 constructing a provider. Only modules that supply providers need to export this mapping.
@@ -950,6 +955,88 @@ The provider uses a fixed 15:00 Asia/Shanghai close as an offline replay assumpt
 That timestamp is not evidence of actual historical receipt or publication time.
 The declared static candidate scope and listing dates do not prove dynamic membership
 changes or authorize selling halted holdings.
+
+### Schema version and missing values
+
+Row capabilities admit the current schema and its declared previous version. A previous-version
+revision requires a compatible reader registered with `register_row_provider(previous_reader=...)`;
+its recorded version remains in the revision provenance. Cached previous-version revisions are
+reused within the same window. A configured previous reader uses the offline settings supplied
+when that reader was registered. For published-only cache reuse, its per-revision boundary
+method determines whether an older revision is eligible. Older versions are refused by name.
+
+The registered `contract-day` amount metadata has explicit applicability rules for fields whose
+`None` means not applicable. Other absent or `None` fields require a `missing` diagnostic;
+a declaration alone does not establish an applicability rule. `missing` is a reserved row key; use
+`row.get("missing") or []` when reading a row. For `contract-day`, an amount requires
+`amount_basis`; an estimate additionally requires the declared input list, estimator and version,
+and `amount_exact=False`. An amount NaN is treated as missing and needs a diagnostic.
+
+### Ingesting rows and reading older layouts
+
+`joseph-dal ingest --provider ID --capability ID --cells '[{"day":"2024-01-02","symbol":"EXAMPLE"}]'`
+fetches the exact JSON array of dated cells and publishes one DAL-layout revision under
+`dal-revisions/ID`. A `null` symbol names a non-symbol cell. `--cache` publishes to the
+standard DAL provider cache and indexes the admitted revision. An explicit source
+setting of `cache: false` conflicts with `--cache` and is rejected before fetching. The command verifies the
+complete result through preflight; missing cells fail. Providers must be installed row
+registrations. Layout selection belongs to DAL and no layout option is accepted.
+
+`register_row_provider(..., covered_empty=callback)` optionally accepts an explicit empty-cell
+attestation: `callback(requested_cells, fetched_rows)` returns the subset proved empty by the
+provider's acquisition evidence. It must not infer emptiness merely from absent rows. DAL
+rejects unrequested or populated cells, records the evidence in the revision's partition
+manifest and verifies it on admission, including empty proofs in all partitions. Scoped row reads
+reverify only the partitions they select. Without the callback absent cells remain gaps. This
+option applies to file and in-memory admission. Alternatively, `fetch(cells)` may return
+`RowFetchResult(rows, covered_empty=frozenset(...))` to return the attestation with the rows;
+a plain iterable of rows remains valid. Multiple rows may share a coverage cell, including when
+the row symbol differs from the coverage subject. The reserved `day` returned on a row is the
+coverage cell's `datetime.date`; other string fields retain their original types. A row may carry
+an aware `timestamp` (datetime
+or ISO string); DAL orders events by that clock in UTC. Without it, DAL uses the cell-day start.
+`known_at` remains availability evidence and is not the event clock. Row metadata and nested
+field values use a receipt-bound encoded representation, including a distinct tagged NaN;
+unsupported metadata types fail closed.
+Row metadata and missing diagnostics are stored in each month partition, so scoped reads decode
+only selected cells. Older revisions with revision-wide metadata remain readable in full; a scoped
+subset is refused because it cannot satisfy bounded reading.
+
+For already pinned layouts, `LegacyAdapter(adapter_id, provider_id, source, schema_version,
+capability_id, coverage, decode, receipt_name="receipt.json")` and
+`register_legacy_adapter(adapter)` construct a read-only file registration. `coverage` receives
+an `AdmittedRevision` and returns `Coverage`; `decode` receives that revision and a frozen set
+of requested cells and yields `(CoverageCell, UTC datetime, row)` triples for that scope. Read
+only through the admitted revision's verified methods. The caller supplies the complete trusted
+`expected_record` to preflight, which verifies all receipt files before either callback. The
+manifest records `legacy_adapter: {"id": adapter_id}`; replay requires the same adapter identity.
+Optional `covered_empty` and `closed_week_before_for_revision` callbacks receive the admitted
+revision and return a frozen set of cells and a date, respectively. For partitioned revisions,
+empty cells must also have a verified partition proof; legacy non-partition decoders attest them
+from verified revision files. Callbacks are trusted local code, not a sandbox. The registration
+cannot acquire or publish. The index-constituents reader also validates stored row dictionaries
+as observation models before applying its existing scope and availability rules.
+
+Installed row sources may expose a `RowProviderFactory(provider_id, capability_id, create)`
+in `DAL_PROVIDERS` and as the matching entry point. Its provider-owned `create` callable
+accepts named source settings and returns a matching `RowProviderSpec`; it validates its own
+settings and binds source identity before any fetch. Python callers pass typed objects through
+`discover_batch_providers(..., schemas=default_registry(), provider_settings={"source": {...}})`.
+Import `default_registry` from `joseph_dal.schemas`. File-backed specs can declare
+`transports=("file",)`. Factory `rejected_environment_names` are checked before
+binding settings. For ingest,
+`--source-data source.json` reads JSON such as
+`{"dal":{"providers":{"source":{"root":"/data/input","mapping":{"A":"B"}}}}}`.
+The reserved `cache` setting belongs to DAL, and the spec retains its cache default. Factories
+requiring admitted revisions, governed records, or verifier callables must receive those typed
+objects from Python; JSON does not represent or validate those objects.
+
+A row factory with a `credential_declaration` receives a host-owned lazy
+`credentials()` callable. It uses the batch registry, explicit credentials and
+controlled mode. The factory must defer lookup until acquisition, and may return
+`credentials().auth_source.as_dict()` through the spec's `auth_source` hook.
+The reserved argument cannot be supplied in source settings.
+
 
 Row publication directories distinguish the source identity, capability, schema
 version, boundary and rows. Equal values from different source configurations

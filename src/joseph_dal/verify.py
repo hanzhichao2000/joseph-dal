@@ -322,18 +322,25 @@ def _admit_revision(
     revision = AdmittedRevision(
         root, record, identities, _identity(root_fd), signatures, _local_date()
     )
+    _admit_partition_evidence(revision)
+    return revision
+
+
+def _admit_partition_evidence(revision: AdmittedRevision) -> None:
+    record = revision.record
     if any(entry.path == "partitions.json" for entry in record.files):
         try:
             manifest = json.loads(revision.read_bytes("partitions.json"))
         except (ValueError, UnicodeDecodeError):
             manifest = None  # Legacy manifests retain their existing admission behavior.
         if isinstance(manifest, dict) and (
-            "first_observed" in manifest or "auxiliary_files" in manifest
+            (manifest.get("format_version") == 2 and "empty_cells" in manifest)
+            or "first_observed" in manifest
+            or "auxiliary_files" in manifest
         ):
             from joseph_dal.partitioned import read_partition_manifest
 
             read_partition_manifest(revision)
-    return revision
 
 
 def _admit_day(
@@ -376,7 +383,9 @@ def _admit_day(
             signatures[entry.path] = _signature(info)
     except OSError:
         return None
-    return AdmittedRevision(root, record, identities, _identity(root_fd), signatures, today)
+    revision = AdmittedRevision(root, record, identities, _identity(root_fd), signatures, today)
+    _admit_partition_evidence(revision)
+    return revision
 
 
 def _record_verification(
@@ -479,11 +488,7 @@ def _admit_receipt_file(
                 revision._verified_on,
             )
             proof = revision._partition_manifest
-            if (
-                proof is not None
-                and proof[0] is revision.record
-                and proof[1].first_observed is not None
-            ):
+            if proof is not None and proof[0] is revision.record:
                 reader._partition_manifest = proof
             return reader
     except (OSError, UnicodeError) as exc:

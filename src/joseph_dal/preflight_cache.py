@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,7 @@ def _cached_preflight(
     allow_partial: bool = False,
     persist_manifest: bool = True,
     expected_record: RevisionRecord | None = None,
+    cache_provenance: Mapping[str, Any] | None = None,
 ) -> PreflightResult:
     spec = source if isinstance(source, SourceSpec) else SourceSpec(source)
     if getattr(spec.source, "read_policy", "live") != "local_first":
@@ -52,4 +53,5 @@ def _cached_preflight(
         allow_partial=allow_partial,
         persist_manifest=persist_manifest,
         expected_record=expected_record,
+        cache_provenance=cache_provenance,
     )

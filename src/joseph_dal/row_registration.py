@@ -9,26 +9,33 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from types import ModuleType
+from typing import Any, cast
 
 from joseph_api import RevisionRecord
 
-from joseph_dal.batch import BatchProviderRegistration, discover_batch_providers
+from joseph_dal.batch import BatchProviderRegistration, _BatchSource, discover_batch_providers
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.protocols import CapabilityDeclaration, Transport, Window
 from joseph_dal.publish import publish_revision
 from joseph_dal.row_provider import (
     Row,
+    RowFetchResult,
     RowProviderError,
     RowProviderSpec,
+    SchemaReaderMissing,
     SchemaRegistry,
+    check_missing,
     iter_cells,
 )
 from joseph_dal.row_store import (
     BOUNDARY_PATH,
+    _pack,
+    _timestamp,
     coverage_from_manifest,
     iter_rows,
     supplies_fields,
@@ -49,7 +56,11 @@ class _Export:
         schema_version: str,
         pairs: list[tuple[CoverageCell, Row]],
         boundary: date,
+        conditional_fields: tuple[str, ...],
+        empty: frozenset[CoverageCell],
     ) -> None:
+        self.conditional_fields = conditional_fields
+        self.empty = empty
         self.spec, self.schema_version, self.pairs, self.boundary = (
             spec,
             schema_version,
@@ -64,7 +75,71 @@ class _Export:
             schema_version=self.schema_version,
             out_dir=out_dir,
             boundary=self.boundary,
+            conditional_fields=self.conditional_fields,
+            empty_cells=self.empty,
         )
+
+
+def _fetch(
+    spec: RowProviderSpec,
+    demand: frozenset[CoverageCell],
+    attestation: Callable[[frozenset[CoverageCell], tuple[Row, ...]], Iterable[CoverageCell]]
+    | None = None,
+) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell]]:
+    result = spec.fetch(demand)
+    if isinstance(result, RowFetchResult):
+        rows, empty = result.rows, frozenset(result.covered_empty)
+    else:
+        rows, empty = result, frozenset()
+    pairs = list(iter_cells(spec, rows))
+    if any(cell not in demand for cell, _ in pairs):
+        raise RowProviderError(f"row provider {spec.provider_id!r} returned an unrequested cell")
+    if attestation is not None:
+        empty |= frozenset(attestation(demand, tuple(row for _, row in pairs)))
+    if (
+        any(not isinstance(cell, CoverageCell) for cell in empty)
+        or not empty <= demand
+        or empty & {cell for cell, _ in pairs}
+    ):
+        raise RowProviderError("invalid covered empty cells")
+    return pairs, empty
+
+
+class RowMemorySource:
+    """Serve a row provider's fetched rows for one run, shaped like a stored revision's rows."""
+
+    availability = "fetched_rows_unreceipted"
+    allow_multiple_rows = True
+
+    def __init__(
+        self,
+        spec: RowProviderSpec,
+        declaration: CapabilityDeclaration,
+        conditional_fields: tuple[str, ...] = (),
+        covered_empty: Callable[[frozenset[CoverageCell], tuple[Row, ...]], Iterable[CoverageCell]]
+        | None = None,
+    ) -> None:
+        self.spec, self.declaration = spec, declaration
+        self.conditional_fields = conditional_fields
+        self.attestation = covered_empty
+        self.empty: frozenset[CoverageCell] = frozenset()
+
+    @property
+    def provider_id(self) -> str:
+        return self.spec.provider_id
+
+    def rows(self, demand: frozenset[CoverageCell]) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+        spec = self.spec
+        pairs, self.empty = _fetch(spec, demand, self.attestation)
+        for cell, row in pairs:
+            missing = check_missing(spec, cell, row, conditional_fields=self.conditional_fields)
+            shaped = dict(row)
+            shaped["day"] = cell.day
+            shaped.setdefault("symbol", cell.symbol)
+            shaped.setdefault("known_at", None)
+            if missing:
+                shaped["missing"] = list(missing)
+            yield cell, _timestamp(cell, row), shaped
 
 
 def register_row_provider(
@@ -73,9 +148,12 @@ def register_row_provider(
     registry: SchemaRegistry,
     controlled: bool = True,
     offline_config: Mapping[str, str] | None = None,
-    transports: tuple[Transport, ...] = ("live", "file"),
+    transports: tuple[Transport, ...] | None = None,
     published_only: bool = False,
     week: Callable[[], date] = _week,
+    previous_reader: BatchProviderRegistration | None = None,
+    covered_empty: Callable[[frozenset[CoverageCell], tuple[Row, ...]], Iterable[CoverageCell]]
+    | None = None,
 ) -> BatchProviderRegistration:
     """Wrap a validated row-provider specification into a batch provider registration.
 
@@ -83,9 +161,33 @@ def register_row_provider(
     file-only replay registration does; ``week`` supplies the current closed-week boundary.
     """
     registry.validate(spec)
-    schema_version = registry.for_capability(spec.capability_id).schema_version
+    schema = registry.for_capability(spec.capability_id)
+    schema_version = schema.schema_version
+    if previous_reader is not None:
+        previous = previous_reader.capabilities.get(spec.capability_id)
+        if (
+            previous is None
+            or previous.schema_version != schema.previous_version
+            or previous.source != spec.source
+        ):
+            raise RowProviderError(
+                f"previous reader for {spec.capability_id!r} does not match {schema.previous_version!r}"
+            )
 
-    declared_transports, replay_only = transports, published_only
+    @cache
+    def previous_offline() -> Any:
+        if previous_reader is None:
+            raise SchemaReaderMissing(
+                f"capability {spec.capability_id!r} schema version {schema.previous_version!r} has no registered compatible reader"
+            )
+        declaration = previous_reader.capabilities[spec.capability_id]
+        source = _BatchSource(previous_reader, declaration, "strict_local", Path(), Path())
+        source._check_offline_methods(cached=False)
+        return source.offline
+
+    declared_transports = spec.transports if transports is None else transports
+    replay_only = published_only
+    empty_attestation = covered_empty
 
     class Provider:
         provider_id = spec.provider_id
@@ -94,14 +196,21 @@ def register_row_provider(
         published_only = replay_only
         receipt_name = "receipt.json"
         cache_default = spec.cache_default
+        row_spec = spec
+        row_covered_empty = (
+            staticmethod(empty_attestation) if empty_attestation is not None else None
+        )
+        row_conditional_fields = schema.conditional_fields
 
         capabilities = (
             CapabilityDeclaration(
                 capability_id=spec.capability_id,
                 schema_version=schema_version,
+                previous_schema_version=schema.previous_version,
                 source=spec.source,
                 history_mode=spec.history_mode,
                 derived_from=spec.derived_from or None,
+                projected_from=spec.projected_from or None,
             ),
         )
 
@@ -109,14 +218,18 @@ def register_row_provider(
             auth_source = staticmethod(spec.auth_source)
 
         @staticmethod
+        def admit_schema_version(version: str) -> None:
+            registry.admit_version(spec.capability_id, version)
+
+        @staticmethod
         def compatible(revision: AdmittedRevision) -> bool:
             record = revision.record
-            return (
-                record.capability_id == spec.capability_id
-                and record.source == spec.source
-                and record.schema_version == schema_version
-                and supplies_fields(revision, spec.fields)
-            )
+            if record.capability_id != spec.capability_id or record.source != spec.source:
+                return False
+            registry.admit_version(spec.capability_id, record.schema_version)
+            if record.schema_version == schema_version:
+                return supplies_fields(revision, spec.fields)
+            return cast(bool, previous_offline().compatible(revision))
 
         @staticmethod
         def closed_week_before() -> date:
@@ -124,6 +237,9 @@ def register_row_provider(
 
         @staticmethod
         def closed_week_before_for_revision(revision: AdmittedRevision) -> date:
+            registry.admit_version(spec.capability_id, revision.record.schema_version)
+            if revision.record.schema_version != schema_version:
+                return cast(date, previous_offline().closed_week_before_for_revision(revision))
             # Unstamped snapshots remain replayable but never become automatic hits.
             if not any(f.path == BOUNDARY_PATH for f in revision.record.files):
                 return date.min
@@ -134,56 +250,85 @@ def register_row_provider(
         def coverage(revision: AdmittedRevision) -> Coverage:
             from joseph_dal.partitioned import read_partition_manifest
 
+            if revision.record.schema_version != schema_version:
+                return cast(Coverage, previous_offline().coverage(revision))
             return coverage_from_manifest(
                 read_partition_manifest(revision), spec=spec, schema_version=schema_version
             )
 
         @staticmethod
+        def covered_empty(revision: AdmittedRevision) -> frozenset[CoverageCell]:
+            from joseph_dal.partitioned import read_partition_manifest
+
+            return read_partition_manifest(revision).empty_cells
+
+        @staticmethod
         def iter_events(
             revision: AdmittedRevision, capability: str
         ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            if revision.record.schema_version != schema_version:
+                return cast(
+                    Iterator[tuple[CoverageCell, datetime, Row]],
+                    previous_offline().iter_events(revision, capability),
+                )
             return iter_rows(revision, spec=spec)
 
         @staticmethod
         def iter_events_scoped(
             revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
         ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            if revision.record.schema_version != schema_version:
+                return (
+                    event
+                    for event in previous_offline().iter_events(revision, capability)
+                    if event[0] in cells
+                )
             return iter_rows(revision, spec=spec, cells=cells)
 
         def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
-            pairs = list(iter_cells(spec, spec.fetch(gaps)))
-            seen: set[CoverageCell] = set()
-            for cell, _ in pairs:
-                if cell not in gaps:
-                    raise RowProviderError(
-                        f"row provider {spec.provider_id!r} returned an unrequested cell {cell}"
-                    )
-                if cell in seen:
-                    raise RowProviderError(
-                        f"row provider {spec.provider_id!r} returned a duplicate cell {cell}"
-                    )
-                seen.add(cell)
-            if not pairs:
+            pairs, empty = _fetch(spec, gaps, covered_empty)
+            if not pairs and not empty:
                 return
             boundary = week()
             canonical = json.dumps(
-                {
-                    "source": spec.source,
-                    "capability": spec.capability_id,
-                    "schema_version": schema_version,
-                    "fields": spec.fields,
-                    "boundary": boundary.isoformat(),
-                    "rows": [
-                        [cell.day.isoformat() if cell.day else None, cell.symbol, row]
-                        for cell, row in pairs
-                    ],
-                },
+                _pack(
+                    {
+                        "source": spec.source,
+                        "capability": spec.capability_id,
+                        "schema_version": schema_version,
+                        "fields": spec.fields,
+                        "boundary": boundary.isoformat(),
+                        **(
+                            {
+                                "empty": [
+                                    (cell.day.isoformat() if cell.day else None, cell.symbol)
+                                    for cell in sorted(
+                                        empty,
+                                        key=lambda c: (
+                                            c.day is not None,
+                                            c.day or date.min,
+                                            c.symbol is not None,
+                                            c.symbol or "",
+                                        ),
+                                    )
+                                ]
+                            }
+                            if empty
+                            else {}
+                        ),
+                        "rows": [
+                            [cell.day.isoformat() if cell.day else None, cell.symbol, row]
+                            for cell, row in pairs
+                        ],
+                    }
+                ),
                 sort_keys=True,
-                default=str,
+                separators=(",", ":"),
+                allow_nan=False,
             ).encode()
             destination = target_dir / hashlib.sha256(canonical).hexdigest()
             publish_revision(
-                _Export(spec, schema_version, pairs, boundary),
+                _Export(spec, schema_version, pairs, boundary, schema.conditional_fields, empty),
                 spec.capability_id,
                 None,
                 destination,

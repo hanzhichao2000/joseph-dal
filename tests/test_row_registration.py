@@ -134,20 +134,28 @@ def test_coverage_and_scoped_reads(tmp_path):
     assert [cell for cell, _, _ in events] == [CELL_A]
 
 
-def test_unrequested_and_duplicate_cells_are_refused(tmp_path):
+def test_unrequested_cells_are_refused(tmp_path):
     spec, _ = make_spec(fetch=lambda cells: rows_for({CELL_A, CELL_B}))
     registration = register_row_provider(spec, registry=registry())
     with pytest.raises(RowProviderError, match="unrequested"):
         list(registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path / "t1"))
 
-    def duplicated(cells):
-        rows = rows_for({CELL_A})
-        return rows + rows
 
-    spec2, _ = make_spec(fetch=duplicated)
-    registration2 = register_row_provider(spec2, registry=registry())
-    with pytest.raises(RowProviderError, match="duplicate"):
-        list(registration2.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path / "t2"))
+def test_multiple_events_per_cell_survive_scoped_and_full_reads(tmp_path):
+    (first,) = rows_for({CELL_A})
+    second = {**first, "close": 20.0}
+    spec, _ = make_spec(fetch=lambda cells: [first, second])
+    registration, roots, _ = acquire(tmp_path, {CELL_A}, spec=(spec, []))
+    result = preflight(
+        {CELL_A}, SourceSpec(registration.provider, revisions=tuple(roots)), persist_manifest=False
+    )
+    revision = result.revisions[0].revision
+    full = list(registration.provider.iter_events(revision, "daily_bars"))
+    scoped = list(
+        registration.provider.iter_events_scoped(revision, "daily_bars", cells=frozenset({CELL_A}))
+    )
+    assert full == scoped
+    assert [row["close"] for _, _, row in full] == [10.0, 20.0]
 
 
 def test_empty_fetch_publishes_nothing(tmp_path):
@@ -172,6 +180,556 @@ def test_requested_cell_missing_from_a_revision_fails_naming_it(tmp_path):
     assert caught.value.gaps == {CELL_B}
     assert "day=datetime.date(2024, 1, 3)" in str(caught.value)
     assert "AAA" in str(caught.value)
+
+
+def test_multiple_events_keep_individual_missing_diagnostics(tmp_path):
+    first = {**rows_for({CELL_A})[0], "close": None, "missing": ["close"]}
+    second = {**rows_for({CELL_A})[0], "amount": None, "missing": ["amount"]}
+    spec, _ = make_spec(fetch=lambda cells: [first, second])
+    registration, roots, _ = acquire(tmp_path, {CELL_A}, spec=(spec, []))
+    result = preflight(
+        {CELL_A}, SourceSpec(registration.provider, revisions=tuple(roots)), persist_manifest=False
+    )
+    revision = result.revisions[0].revision
+    events = list(registration.provider.iter_events(revision, "daily_bars"))
+    assert [row["missing"] for _, _, row in events] == [["close"], ["amount"]]
+
+
+def test_attested_empty_cells_are_published_and_admitted(tmp_path):
+    spec, _ = make_spec(fetch=lambda cells: rows_for({CELL_A}))
+    registration = register_row_provider(
+        spec, registry=registry(), covered_empty=lambda demand, rows: {CELL_B}
+    )
+    roots = list(registration.provider().acquire(frozenset({CELL_A, CELL_B}), target_dir=tmp_path))
+    result = preflight(
+        {CELL_A, CELL_B},
+        SourceSpec(registration.provider, revisions=tuple(roots)),
+        persist_manifest=False,
+    )
+    revision = result.revisions[0].revision
+    assert registration.provider.covered_empty(revision) == {CELL_B}
+    source = _BatchSource(
+        registration,
+        registration.capabilities["daily_bars"],
+        "local_first",
+        tmp_path / "work",
+        tmp_path,
+    )
+    assert source.covered_empty(revision) == {CELL_B}
+    assert [cell for cell, _, _ in registration.provider.iter_events(revision, "daily_bars")] == [
+        CELL_A
+    ]
+
+
+def test_empty_attestation_must_be_requested_and_disjoint_from_rows(tmp_path):
+    spec, _ = make_spec(fetch=lambda cells: rows_for({CELL_A}))
+    for empty in ({CELL_A}, {CELL_B}):
+        registration = register_row_provider(
+            spec, registry=registry(), covered_empty=lambda demand, rows, empty=empty: empty
+        )
+        with pytest.raises(RowProviderError, match="empty"):
+            list(registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path))
+
+
+def test_all_empty_revision_is_admitted(tmp_path):
+    spec, _ = make_spec(fetch=lambda cells: [])
+    registration = register_row_provider(
+        spec, registry=registry(), covered_empty=lambda demand, rows: demand
+    )
+    roots = list(registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path))
+    result = preflight(
+        {CELL_A}, SourceSpec(registration.provider, revisions=tuple(roots)), persist_manifest=False
+    )
+    revision = result.revisions[0].revision
+    assert registration.provider.covered_empty(revision) == {CELL_A}
+    assert list(registration.provider.iter_events(revision, "daily_bars")) == []
+
+
+def test_multiple_timestamped_events_in_one_cell(tmp_path):
+    from datetime import UTC, datetime
+
+    reg = SchemaRegistry()
+    reg.register(CapabilitySchema("daily_bars", "1", ("bar_timestamp", "close")))
+    stamps = [datetime(2024, 1, 2, 9, 30, tzinfo=UTC), datetime(2024, 1, 2, 9, 35, tzinfo=UTC)]
+    spec, _ = make_spec(
+        fields=("bar_timestamp", "close"),
+        pit_fields=(),
+        fetch=lambda cells: [
+            {"day": "2024-01-02", "symbol": "AAA", "bar_timestamp": stamp, "close": 1.0}
+            for stamp in stamps
+        ],
+    )
+    registration = register_row_provider(spec, registry=reg)
+    roots = tuple(registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path))
+    result = preflight(
+        {CELL_A}, SourceSpec(registration.provider, revisions=roots), persist_manifest=False
+    )
+    revision = result.revisions[0].revision
+    full = list(registration.provider.iter_events(revision, "daily_bars"))
+    scoped = list(
+        registration.provider.iter_events_scoped(revision, "daily_bars", cells=frozenset({CELL_A}))
+    )
+    assert full == scoped
+    assert [row["bar_timestamp"] for _, _, row in full] == stamps
+
+
+def test_row_timestamp_and_metadata_survive_scoped_read(tmp_path):
+    from datetime import UTC, datetime
+
+    late = datetime(2024, 1, 2, 10, tzinfo=UTC)
+    early = datetime(2024, 1, 2, 9, tzinfo=UTC)
+    common = rows_for({CELL_A})[0]
+    rows = [
+        {
+            **common,
+            "timestamp": late,
+            "known_at": early,
+            "field_known_at": {"close": late},
+            "field_evidence": {"close": "record"},
+            "symbol": "OTHER",
+        },
+        {**common, "timestamp": early, "known_at": late, "field_known_at": {"close": early}},
+    ]
+    spec, _ = make_spec(cell_key=lambda row: CELL_A, fetch=lambda cells: rows)
+    registration, roots, _ = acquire(tmp_path, {CELL_A}, spec=(spec, []))
+    result = preflight(
+        {CELL_A}, SourceSpec(registration.provider, revisions=tuple(roots)), persist_manifest=False
+    )
+    rev = result.revisions[0].revision
+    full = list(registration.provider.iter_events(rev, "daily_bars"))
+    scoped = list(
+        registration.provider.iter_events_scoped(rev, "daily_bars", cells=frozenset({CELL_A}))
+    )
+    assert full == scoped
+    assert [stamp for _, stamp, _ in full] == [early, late]
+    assert full[1][2]["field_known_at"] == {"close": late}
+    assert full[1][2]["field_evidence"] == {"close": "record"}
+    assert full[1][2]["symbol"] == "OTHER"
+
+
+def test_naive_event_timestamp_is_rejected(tmp_path):
+    from datetime import datetime
+
+    row = {**rows_for({CELL_A})[0], "timestamp": datetime(2024, 1, 2, 9)}
+    spec, _ = make_spec(fetch=lambda cells: [row])
+    registration = register_row_provider(spec, registry=registry())
+    with pytest.raises(RowProviderError, match="timestamp"):
+        list(registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path))
+
+
+def test_fetch_result_carries_empty_attestation_cached_and_memory(tmp_path):
+    from dataclasses import replace
+
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.row_provider import RowFetchResult
+
+    spec, _ = make_spec(fetch=lambda cells: RowFetchResult(rows_for({CELL_A}), frozenset({CELL_B})))
+    spec = replace(spec, cache_default=True)
+    registration = register_row_provider(spec, registry=registry())
+    (tmp_path / "revisions").mkdir()
+    roots = tuple(
+        registration.provider().acquire(
+            frozenset({CELL_A, CELL_B}), target_dir=tmp_path / "revisions"
+        )
+    )
+    revision = (
+        preflight(
+            {CELL_A, CELL_B},
+            SourceSpec(registration.provider, revisions=roots),
+            persist_manifest=False,
+        )
+        .revisions[0]
+        .revision
+    )
+    assert registration.provider.covered_empty(revision) == frozenset({CELL_B})
+    _, result = select_preflight(
+        {CELL_A, CELL_B},
+        ["fixture"],
+        {"fixture": registration},
+        work_dir=tmp_path / "work",
+        provider_settings={"fixture": {"cache": False}},
+    )
+    assert result.manifest["covered_empty"] == [
+        {"capability_id": "daily_bars", "day": "2024-01-03", "symbol": "AAA"}
+    ]
+    assert len(list(result.events())) == 1
+
+
+def test_memory_multi_event_time_and_row_payload(tmp_path):
+    from datetime import UTC, datetime
+
+    from joseph_dal.batch import select_preflight
+
+    late = datetime(2024, 1, 2, 10, tzinfo=UTC)
+    early = datetime(2024, 1, 2, 9, tzinfo=UTC)
+    base = rows_for({CELL_A})[0]
+    rows = [
+        {**base, "symbol": "OTHER", "timestamp": late, "field_known_at": {"close": late}},
+        {**base, "symbol": "OTHER", "timestamp": early},
+    ]
+    spec, _ = make_spec(cell_key=lambda row: CELL_A, fetch=lambda demand: rows)
+    registration = register_row_provider(spec, registry=registry())
+    _, result = select_preflight(
+        {CELL_A},
+        ["fixture"],
+        {"fixture": registration},
+        work_dir=tmp_path,
+        provider_settings={"fixture": {"cache": False}},
+    )
+    events = list(result.events())
+    assert [stamp for stamp, _ in events] == [early, late]
+    assert events[1][1]["field_known_at"] == {"close": late}
+    assert events[1][1]["symbol"] == "OTHER"
+
+
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize(
+    "variant", ["vendor", "estimate", "missing", "nan_missing", "unlabelled", "bad_estimate"]
+)
+def test_amount_admission_on_cached_and_memory_paths(tmp_path, cache, variant):
+    from math import nan
+
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("contract-day", date(2024, 1, 2), "AAA")
+    fields = (
+        "amount",
+        "amount_basis",
+        "amount_derived_from",
+        "amount_estimator",
+        "amount_estimator_version",
+        "amount_exact",
+    )
+    row = {
+        "day": cell.day.isoformat(),
+        "symbol": "AAA",
+        "amount": 10.0,
+        "amount_basis": "vendor_reported",
+        "amount_derived_from": None,
+        "amount_estimator": None,
+        "amount_estimator_version": None,
+        "amount_exact": None,
+    }
+    if variant in ("estimate", "bad_estimate"):
+        row.update(
+            amount_basis="estimated",
+            amount_derived_from=["volume", "multiplier", "high", "low", "close"],
+            amount_estimator="typical_price_notional",
+            amount_estimator_version="1",
+            amount_exact=False,
+        )
+    if variant == "bad_estimate":
+        row["amount_estimator"] = None
+    if variant == "unlabelled":
+        row["amount_basis"] = None
+    if variant in ("missing", "nan_missing"):
+        row.update(
+            amount=nan if variant == "nan_missing" else None, amount_basis=None, missing=["amount"]
+        )
+    spec = RowProviderSpec(
+        "fixture", "contract-day", fields, ("amount",), lambda value: cell, lambda cells: [row]
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+
+    def run():
+        return select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+
+    if variant in ("unlabelled", "bad_estimate"):
+        with pytest.raises((RowProviderError, DalHostError), match="amount|acquisition"):
+            run()
+    else:
+        _, result = run()
+        assert not result.gaps
+
+
+@pytest.mark.parametrize(
+    "field", ["amount_estimator", "amount_estimator_version", "amount_derived_from", "amount_exact"]
+)
+@pytest.mark.parametrize("cache", [True, False])
+def test_estimated_amount_refuses_each_missing_applicable_label(tmp_path, field, cache):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("contract-day", date(2024, 1, 2), "AAA")
+    fields = (
+        "amount",
+        "amount_basis",
+        "amount_derived_from",
+        "amount_estimator",
+        "amount_estimator_version",
+        "amount_exact",
+    )
+    row = {
+        "amount": 12.0,
+        "amount_basis": "estimated",
+        "amount_derived_from": ["volume", "multiplier", "high", "low", "close"],
+        "amount_estimator": "typical_price_notional",
+        "amount_estimator_version": "1",
+        "amount_exact": False,
+    }
+    row[field] = None
+    spec = RowProviderSpec(
+        "fixture", "contract-day", fields, ("amount",), lambda value: cell, lambda cells: [row]
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    with pytest.raises((RowProviderError, DalHostError), match="amount|acquisition"):
+        select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+
+
+def test_empty_only_memory_fetch_yields_no_events(tmp_path):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.row_provider import RowFetchResult
+
+    spec, _ = make_spec(fetch=lambda cells: RowFetchResult([], frozenset(cells)))
+    reg = register_row_provider(spec, registry=registry())
+    _, result = select_preflight(
+        {CELL_A},
+        ["fixture"],
+        {"fixture": reg},
+        work_dir=tmp_path,
+        provider_settings={"fixture": {"cache": False}},
+    )
+    assert list(result.events()) == []
+    assert result.revisions[0].scope == frozenset({CELL_A})
+    assert result.manifest["covered_empty"][0]["symbol"] == "AAA"
+
+
+def test_nested_fields_use_stable_encoding_across_different_keys(tmp_path):
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("contract-authority", CELL_A.day, CELL_A.symbol)
+    fields = ("observed_at", "fields")
+    rows = [
+        {
+            "observed_at": "2024-01-02T09:00:00+00:00",
+            "fields": {"listing_date": {"value": "2020-01-01", "source": "evidence"}},
+        },
+        {
+            "observed_at": "2024-01-02T10:00:00+00:00",
+            "fields": {"margin_rate": {"value": 0.1, "source": "evidence"}},
+        },
+    ]
+    spec = RowProviderSpec(
+        "fixture", "contract-authority", fields, fields, lambda row: cell, lambda demand: rows
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    roots = tuple(reg.provider().acquire(frozenset({cell}), target_dir=tmp_path))
+    rev = (
+        preflight({cell}, SourceSpec(reg.provider, revisions=roots), persist_manifest=False)
+        .revisions[0]
+        .revision
+    )
+    decoded = list(reg.provider.iter_events(rev, "contract-authority"))
+    assert [row["fields"] for _, _, row in decoded] == [row["fields"] for row in rows]
+
+
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize("basis", ["vendor_reported", None])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("amount_derived_from", ["volume"]),
+        ("amount_estimator", "stale"),
+        ("amount_estimator_version", "1"),
+        ("amount_exact", False),
+    ],
+)
+def test_non_estimate_rejects_stale_estimator_metadata(tmp_path, cache, basis, field, value):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("contract-day", date(2024, 1, 2), "AAA")
+    fields = (
+        "amount",
+        "amount_basis",
+        "amount_derived_from",
+        "amount_estimator",
+        "amount_estimator_version",
+        "amount_exact",
+    )
+    row = {
+        "amount": 3.0 if basis else None,
+        "amount_basis": basis,
+        "amount_derived_from": None,
+        "amount_estimator": None,
+        "amount_estimator_version": None,
+        "amount_exact": None,
+    }
+    row[field] = value
+    if basis is None:
+        row["missing"] = ["amount"]
+    spec = RowProviderSpec(
+        "fixture", "contract-day", fields, ("amount",), lambda row: cell, lambda demand: [row]
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    with pytest.raises((RowProviderError, DalHostError), match="amount|acquisition"):
+        select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+
+
+def test_acquisition_destination_distinguishes_typed_payload(tmp_path):
+    from datetime import UTC, datetime
+
+    value = {"extra": (1, 2)}
+
+    def fetch(cells):
+        return [{**rows_for({CELL_A})[0], "metadata": value["extra"]}]
+
+    spec, _ = make_spec(fetch=fetch)
+    registration = register_row_provider(spec, registry=registry())
+    (first,) = registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path)
+    value["extra"] = [1, 2]
+    (second,) = registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path)
+    assert first != second
+    instant = datetime(2024, 1, 2, 10, tzinfo=UTC)
+    value["extra"] = instant
+    (third,) = registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path)
+    value["extra"] = str(instant)
+    (fourth,) = registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path)
+    assert third != fourth
+
+
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize("diagnostic", [True, False])
+def test_absent_optional_weight_requires_diagnostic_on_both_paths(tmp_path, cache, diagnostic):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("index_constituents", date(2024, 1, 2), "INDEX")
+    row = {"weights": None}
+    if diagnostic:
+        row["missing"] = ["weights"]
+    spec = RowProviderSpec(
+        "fixture",
+        "index_constituents",
+        ("weights",),
+        ("weights",),
+        lambda row: cell,
+        lambda demand: [row],
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+
+    def run():
+        return select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+
+    if diagnostic:
+        assert not run()[1].gaps
+    else:
+        with pytest.raises(
+            (RowProviderError, DalHostError), match="missing diagnostic|acquisition"
+        ):
+            run()
+
+
+def test_empty_only_acquisition_distinguishes_none_and_empty_symbol(tmp_path):
+    from joseph_dal.row_provider import RowFetchResult
+
+    spec, _ = make_spec(fetch=lambda cells: RowFetchResult([], cells))
+    registration = register_row_provider(spec, registry=registry())
+    null_cell = CoverageCell("daily_bars", CELL_A.day, None)
+    blank_cell = CoverageCell("daily_bars", CELL_A.day, "")
+    (null_root,) = registration.provider().acquire(frozenset({null_cell}), target_dir=tmp_path)
+    (blank_root,) = registration.provider().acquire(frozenset({blank_cell}), target_dir=tmp_path)
+    assert null_root != blank_root
+    for root, cell in ((null_root, null_cell), (blank_root, blank_cell)):
+        result = preflight(
+            {cell}, SourceSpec(registration.provider, revisions=(root,)), persist_manifest=False
+        )
+        revision = result.revisions[0].revision
+        assert registration.provider.covered_empty(revision) == frozenset({cell})
+    both = frozenset({null_cell, blank_cell})
+    (both_root,) = registration.provider().acquire(both, target_dir=tmp_path)
+    assert both_root not in {null_root, blank_root}
+    result = preflight(
+        both, SourceSpec(registration.provider, revisions=(both_root,)), persist_manifest=False
+    )
+    assert registration.provider.covered_empty(result.revisions[0].revision) == both
+
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_contract_day_nan_amount_without_diagnostic_is_refused(tmp_path, cache):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("contract-day", date(2024, 1, 2), "AAA")
+    spec = RowProviderSpec(
+        "fixture",
+        "contract-day",
+        ("amount", "amount_basis"),
+        ("amount",),
+        lambda row: cell,
+        lambda demand: [{"amount": float("nan"), "amount_basis": None}],
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    with pytest.raises((RowProviderError, DalHostError), match="missing diagnostic|acquisition"):
+        select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+
+
+def test_day_is_typed_on_both_paths_without_changing_other_metadata(tmp_path):
+    from datetime import UTC, datetime
+
+    from joseph_dal.batch import select_preflight
+
+    stamp = datetime(2024, 1, 2, 12, tzinfo=UTC)
+    row = {**rows_for({CELL_A})[0], "label": "2024-01-02", "field_known_at": {"close": stamp}}
+    spec, _ = make_spec(fetch=lambda cells: [row])
+    reg = register_row_provider(spec, registry=registry())
+    for cache in (True, False):
+        _, result = select_preflight(
+            {CELL_A},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+        if cache:
+            output = next(reg.provider.iter_events(result.revisions[0].revision, "daily_bars"))[2]
+        else:
+            output = next(result.events())[1]
+        assert type(output["day"]) is date and output["day"] == CELL_A.day
+        assert output["label"] == "2024-01-02"
+        assert output["field_known_at"] == {"close": stamp}
 
 
 def test_identical_rows_under_distinct_source_pins_coexist(tmp_path):

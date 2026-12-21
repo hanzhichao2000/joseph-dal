@@ -19,6 +19,7 @@ from joseph_dal.protocols import (
     ReadPolicy,
     Transport,
 )
+from joseph_dal.row_provider import RowProviderFactory, RowProviderSpec
 
 TransportKey = tuple[str, str, str, str, str]
 
@@ -61,7 +62,13 @@ def discover_providers(
     loaded = [(ep, _load_entry_point(ep)) for ep in eps]
     for ep, obj in loaded:
         _refuse_storage_requirement(ep.name, obj)
+        _refuse_mixed_provider(ep.name, obj)
     for ep, obj in loaded:
+        if isinstance(obj, (RowProviderFactory, RowProviderSpec)):
+            # Row entries are activated by batch discovery with a schema and source settings.
+            if obj.provider_id != ep.name or isinstance(obj, DataProvider):
+                raise ProviderDiscoveryError(f"invalid row entry point {ep.name!r}")
+            continue
         if isinstance(obj, AuthDeclaring):
             obj = _construct_declaring(
                 ep.name, obj, read_policy, declarations, registry, explicit, controlled
@@ -86,6 +93,15 @@ def _load_entry_point(ep: EntryPoint) -> object:
         return ep.load()
     except Exception as exc:
         raise ProviderDiscoveryError(f"entry point {ep.name!r} failed to load: {exc}") from exc
+
+
+def _refuse_mixed_provider(name: str, provider: object) -> None:
+    if isinstance(provider, (RowProviderSpec, RowProviderFactory)) or callable(
+        getattr(provider, "fetch", None)
+    ):
+        for method in ("acquire", "export"):
+            if callable(getattr(provider, method, None)):
+                raise ProviderDiscoveryError(f"provider {name!r} exposes both fetch and {method}")
 
 
 def _refuse_storage_requirement(name: str, provider: object) -> None:

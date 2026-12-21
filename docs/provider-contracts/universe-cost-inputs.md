@@ -7,7 +7,9 @@ Coverage cells are matched exactly, including their symbol.
 ## Execution costs
 
 The capability is `execution-costs` and its schema version must be `"1"`.
-`execution-costs.json` is a bare JSON array. Each record contains:
+`ExecutionCostInputs(revision)` reads admitted row partitions directly. Rows use `day` for the
+trading date, `symbol` for the instrument, and `known_at` for the visibility time.
+Legacy pinned revisions use a bare `execution-costs.json` array. Each record contains:
 
 - `symbol`: nonempty string; `trading_date`: `YYYY-MM-DD` string.
 - `known_at`: ISO-8601 datetime with an offset.
@@ -56,3 +58,6 @@ field clock must be at or before the cutoff (`known_at <= cutoff`). A provider
 should report missing field clocks as coverage gaps rather than emit `None`.
 The futures filter rejects late or missing required field clocks. Admission of
 catalog and observation rows alone does not perform all field-clock checks.
+
+Cost rows can retain a `provenance` mapping for source evidence. It remains
+available through the row reader and is excluded from fee calculations.

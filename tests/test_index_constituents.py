@@ -672,3 +672,31 @@ def test_declined_acquisition_preserves_verified_hits_and_pinned_gaps(tmp_path):
             requests, DIRECTORY, offline, work_dir=tmp_path / "offline", pin=changed_pin
         )
     assert offline_calls == []
+
+
+def test_row_store_observations_are_validated_and_scoped(tmp_path):
+    from joseph_dal.batch import _BatchSource
+    from joseph_dal.row_provider import RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    observation = _observation().model_dump(mode="python")
+    row = {"day": DAY, "symbol": FIRST.index, **observation, "missing": ["weights"]}
+    spec = RowProviderSpec(
+        provider_id=SOURCE,
+        capability_id=INDEX_CONSTITUENTS,
+        fields=("provider_code", "membership", "weights"),
+        pit_fields=("membership", "weights"),
+        cell_key=lambda item: CoverageCell(INDEX_CONSTITUENTS, item["day"], item["symbol"]),
+        fetch=lambda cells: [row],
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    source = _BatchSource(
+        reg, reg.capabilities[INDEX_CONSTITUENTS], "local_first", tmp_path, tmp_path
+    )
+    (root,) = source.acquire(frozenset({_cell(FIRST)}))
+    result = read_index_constituents(
+        (FIRST, SECOND), DIRECTORY, reg, work_dir=tmp_path, revisions=(root,)
+    )
+    assert result.cells[0].members == ("SEC-A", "SEC-B")
+    assert result.cells[1].gap == "missing"
