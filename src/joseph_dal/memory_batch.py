@@ -82,19 +82,24 @@ def _canonical(cell: CoverageCell, stamp: datetime, row: Mapping[str, Any]) -> s
 
 
 def _check_cell(
-    cell: CoverageCell, requested: frozenset[CoverageCell], seen: set[CoverageCell]
+    cell: CoverageCell,
+    requested: frozenset[CoverageCell],
+    seen: set[CoverageCell],
+    allow_multiple: bool = False,
 ) -> None:
     if cell not in requested:
         raise ValueError("memory source returned an undemanded cell")
-    if cell in seen:
+    if cell in seen and not allow_multiple:
         raise ValueError("memory source returned a duplicate cell")
     seen.add(cell)
 
 
-def _check_row(cell: CoverageCell, row: Mapping[str, Any]) -> None:
+def _check_row(
+    cell: CoverageCell, row: Mapping[str, Any], allow_distinct_symbol: bool = False
+) -> None:
     if not isinstance(row, Mapping):
         raise TypeError("memory rows must be mappings")
-    if "symbol" in row and row["symbol"] != cell.symbol:
+    if not allow_distinct_symbol and "symbol" in row and row["symbol"] != cell.symbol:
         raise ValueError("memory row symbol does not match its cell")
     for key in ("day", "date"):
         if key not in row:
@@ -131,15 +136,21 @@ def admit_memory(demand: Iterable[CoverageCell], source: MemorySource) -> Memory
             raise ValueError("memory admission requires dated coverage cells")
         if not isinstance(stamp, datetime) or stamp.utcoffset() != timedelta(0):
             raise ValueError("memory row time must be timezone-aware UTC")
-        _check_cell(cell, requested, seen)
-        _check_row(cell, row)
+        _check_cell(cell, requested, seen, getattr(source, "allow_multiple_rows", False) is True)
+        _check_row(cell, row, getattr(source, "allow_multiple_rows", False) is True)
         collected.append((stamp, cell.symbol or "", cell, row))
-    if missing := requested - seen:
+    empty: frozenset[CoverageCell] = getattr(source, "empty", frozenset())
+    if not isinstance(empty, frozenset) or not empty <= requested or empty & seen:
+        raise ValueError("invalid empty coverage")
+    if missing := requested - seen - empty:
         raise GapError(missing)
     collected.sort(key=lambda item: (item[0], item[1], item[2].day))
     rows = tuple((stamp, row) for stamp, _, _, row in collected)
     digest = hashlib.sha256(
-        "\n".join(_canonical(cell, stamp, row) for stamp, _, cell, row in collected).encode()
+        (
+            "\n".join(_canonical(cell, stamp, row) for stamp, _, cell, row in collected)
+            + (json.dumps(_cells(empty), sort_keys=True) if empty else "")
+        ).encode()
     ).hexdigest()
     days = sorted(cell.day for cell in requested if cell.day is not None)
     record = RevisionRecord(
@@ -168,6 +179,7 @@ def admit_memory(demand: Iterable[CoverageCell], source: MemorySource) -> Memory
         "strict_local_zero_host_live": None,
         "strict_local_zero_live": None,
         "rows": len(rows),
+        "covered_empty": _cells(empty),
     }
     return MemoryPreflight((revision,), [], manifest, frozenset(), rows)
 

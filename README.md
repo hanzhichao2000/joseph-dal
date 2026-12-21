@@ -964,4 +964,39 @@ A capability schema may declare `conditional_fields` for fields whose explicit `
 not applicable. The capability review must document each field's availability rule, including
 when it does not apply. An omitted key is still missing and needs a `missing` diagnostic, as
 does `None` for an ordinary field. `missing` is a reserved row key; use
-`row.get("missing") or []` when reading a row.
+`row.get("missing") or []` when reading a row. For `contract-day`, an amount requires
+`amount_basis`; an estimate additionally requires the declared input list, estimator and version,
+and `amount_exact=False`. An amount NaN is treated as missing and needs a diagnostic.
+
+### Ingesting rows and reading older layouts
+
+`joseph-dal ingest --provider ID --capability ID --cells '[{"day":"2024-01-02","symbol":"EXAMPLE"}]'`
+fetches the exact JSON array of dated cells and publishes one DAL-layout revision under
+`dal-revisions/ID`. A `null` symbol names a non-symbol cell. `--cache` publishes to the
+standard DAL provider cache and indexes the admitted revision. The command verifies the
+complete result through preflight; missing cells fail. Providers must be installed row
+registrations. Layout selection belongs to DAL and no layout option is accepted.
+
+`register_row_provider(..., covered_empty=callback)` optionally accepts an explicit empty-cell
+attestation: `callback(requested_cells, fetched_rows)` returns the subset proved empty by the
+provider's acquisition evidence. It must not infer emptiness merely from absent rows. DAL
+rejects unrequested or populated cells, records the evidence in the revision's partition
+manifest and verifies it on admission. Without the callback absent cells remain gaps. This
+option applies to file and in-memory admission. Alternatively, `fetch(cells)` may return
+`RowFetchResult(rows, covered_empty=frozenset(...))` to return the attestation with the rows;
+a plain iterable of rows remains valid. Multiple rows may share a coverage cell, including when
+the row symbol differs from the coverage subject. A row may carry an aware `timestamp` (datetime
+or ISO string); DAL orders events by that clock in UTC. Without it, DAL uses the cell-day start.
+`known_at` remains availability evidence and is not the event clock. Row metadata and nested
+field values use a receipt-bound encoded representation; unsupported metadata types fail closed.
+The current row-store sidecar is read as a whole during a scoped read.
+
+For already pinned layouts, `LegacyAdapter(adapter_id, provider_id, source, schema_version,
+capability_id, coverage, decode, receipt_name="receipt.json")` and
+`register_legacy_adapter(adapter)` construct a read-only file registration. `coverage` receives
+an `AdmittedRevision` and returns `Coverage`; `decode` receives that revision and a frozen set
+of requested cells and yields `(CoverageCell, UTC datetime, row)` triples for that scope. Read
+only through the admitted revision's verified methods. The caller supplies the complete trusted
+`expected_record` to preflight, which verifies all receipt files before either callback. The
+manifest records `legacy_adapter: {"id": adapter_id}`; replay requires the same adapter identity.
+Callbacks are trusted local code, not a sandbox. The registration cannot acquire or publish.

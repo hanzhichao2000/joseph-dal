@@ -469,6 +469,21 @@ def _preflight(
         "strict_local_zero_host_live": None,
         "strict_local_zero_live": None,
     }
+    adapter_provenance = getattr(provider, "legacy_adapter", None)
+    if adapter_provenance is not None:
+        if (
+            not isinstance(adapter_provenance, dict)
+            or set(adapter_provenance) != {"id"}
+            or not isinstance(adapter_provenance["id"], str)
+            or not adapter_provenance["id"]
+        ):
+            raise ValueError("invalid legacy adapter provenance")
+        manifest["legacy_adapter"] = dict(adapter_provenance)
+    if (
+        supplied.manifest is not None
+        and supplied.manifest.get("legacy_adapter") != adapter_provenance
+    ):
+        raise ValueError("legacy adapter provenance mismatch")
     if cache_provenance is not None:
         manifest["cache"] = dict(cache_provenance)
     journal: list[dict[str, Any]] = []

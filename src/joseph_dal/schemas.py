@@ -160,6 +160,56 @@ INDEX_BARS_5M = CapabilitySchema(
 )
 
 
+# Authority rows retain per-field value, known-at and source evidence in ``fields``.
+CONTRACT_AUTHORITY = CapabilitySchema(
+    capability_id="contract-authority",
+    schema_version="1",
+    fields=("observed_at", "fields"),
+    pit_fields=("observed_at", "fields"),
+)
+
+# Membership is the existing snapshot/change-series observation; weights are optional.
+INDEX_CONSTITUENTS = CapabilitySchema(
+    capability_id="index_constituents",
+    schema_version="1",
+    fields=("provider_code", "membership", "weights"),
+    pit_fields=("membership", "weights"),
+    conditional_fields=("weights",),
+)
+
+
+INDEX_BARS = CapabilitySchema(
+    capability_id="index_bars",
+    schema_version="1",
+    fields=("open", "high", "low", "close", "volume", "amount"),
+    pit_fields=("open", "high", "low", "close", "volume", "amount"),
+)
+
+MEMBER_POSITIONS = CapabilitySchema(
+    capability_id="futures-member-positions",
+    schema_version="1",
+    fields=(
+        "observed_at",
+        "report_at",
+        "available_at",
+        "availability_evidence_sha256",
+        "evidence_sha256",
+        "long",
+        "short",
+    ),
+    pit_fields=(
+        "observed_at",
+        "report_at",
+        "available_at",
+        "availability_evidence_sha256",
+        "evidence_sha256",
+        "long",
+        "short",
+    ),
+    conditional_fields=("report_at", "available_at", "availability_evidence_sha256"),
+)
+
+
 def default_registry() -> SchemaRegistry:
     """The registry DAL supplies: one schema per capability id it owns."""
     registry = SchemaRegistry()
@@ -173,6 +223,10 @@ def default_registry() -> SchemaRegistry:
         CONTRACT_OBSERVATION,
         CONTRACT_BARS_5M,
         INDEX_BARS_5M,
+        CONTRACT_AUTHORITY,
+        INDEX_CONSTITUENTS,
+        INDEX_BARS,
+        MEMBER_POSITIONS,
     ):
         registry.register(
             schema,
@@ -182,7 +236,11 @@ def default_registry() -> SchemaRegistry:
                 kind="fact",
                 field_pit={
                     name: (
-                        "known_at: provider publication time for this observation"
+                        "required when amount is present; otherwise not applicable"
+                        if schema is CONTRACT_DAY and name == "amount_basis"
+                        else "required for estimated amount; otherwise not applicable"
+                        if schema is CONTRACT_DAY and name in CONTRACT_DAY.conditional_fields
+                        else "known_at: provider publication time for this observation"
                         if name in schema.pit_fields
                         else "availability: provided with the row at its publication time"
                     )

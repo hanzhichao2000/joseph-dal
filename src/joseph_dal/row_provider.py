@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from math import isnan
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -16,7 +17,17 @@ from joseph_dal.coverage import CoverageCell
 
 Row = dict[str, Any]
 CellKey = Callable[[Row], CoverageCell]
-FetchRows = Callable[[frozenset[CoverageCell]], Iterable[Row]]
+
+
+@dataclass(frozen=True)
+class RowFetchResult:
+    """Rows and explicitly attested empty cells from the same acquisition."""
+
+    rows: Iterable[Row]
+    covered_empty: frozenset[CoverageCell] = frozenset()
+
+
+FetchRows = Callable[[frozenset[CoverageCell]], Iterable[Row] | RowFetchResult]
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
 
 
@@ -351,7 +362,31 @@ def check_missing(
 
     A field is absent when its key is missing or its value is ``None``.
     """
+    row = normalize_row(spec, row)
     owner = f"row provider {spec.provider_id!r} row for {cell}"
+    if spec.capability_id == "contract-day" and "amount" in spec.fields:
+        from joseph_dal.schemas import (
+            AMOUNT_ESTIMATOR_ID,
+            AMOUNT_ESTIMATOR_INPUTS,
+            AMOUNT_ESTIMATOR_VERSION,
+        )
+
+        amount = row.get("amount")
+        absent_amount = amount is None or (isinstance(amount, float) and isnan(amount))
+        basis = row.get("amount_basis")
+        if not absent_amount:
+            if basis not in ("vendor_reported", "estimated"):
+                raise RowProviderError(f"{owner} amount requires amount_basis")
+            if basis == "estimated" and (
+                row.get("amount_estimator") != AMOUNT_ESTIMATOR_ID
+                or row.get("amount_estimator_version") != AMOUNT_ESTIMATOR_VERSION
+                or row.get("amount_derived_from")
+                not in (list(AMOUNT_ESTIMATOR_INPUTS), AMOUNT_ESTIMATOR_INPUTS)
+                or row.get("amount_exact") is not False
+            ):
+                raise RowProviderError(f"{owner} estimated amount requires estimator metadata")
+        elif basis is not None:
+            raise RowProviderError(f"{owner} missing amount cannot have an amount_basis")
     raw = row.get(MISSING_KEY, ())
     if not isinstance(raw, (list, tuple)) or any(not isinstance(n, str) for n in raw):
         raise RowProviderError(f"{owner} missing diagnostic must be a list of field names")
@@ -378,9 +413,18 @@ def check_missing(
     return tuple(sorted(named))
 
 
+def normalize_row(spec: RowProviderSpec, row: Row) -> Row:
+    """Normalize contract-day NaN amount before either storage or memory admission."""
+    amount = row.get("amount")
+    if spec.capability_id == "contract-day" and isinstance(amount, float) and isnan(amount):
+        return {**row, "amount": None}
+    return row
+
+
 def iter_cells(spec: RowProviderSpec, rows: Iterable[Row]) -> Iterator[tuple[CoverageCell, Row]]:
     """Pair each row with its declared cell, refusing rows outside the capability."""
     for row in rows:
+        row = normalize_row(spec, row)
         cell = spec.cell_key(row)
         if not isinstance(cell, CoverageCell) or cell.capability_id != spec.capability_id:
             raise RowProviderError(

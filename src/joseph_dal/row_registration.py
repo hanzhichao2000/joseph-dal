@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -24,6 +24,7 @@ from joseph_dal.protocols import CapabilityDeclaration, Transport, Window
 from joseph_dal.publish import publish_revision
 from joseph_dal.row_provider import (
     Row,
+    RowFetchResult,
     RowProviderError,
     RowProviderSpec,
     SchemaReaderMissing,
@@ -54,8 +55,10 @@ class _Export:
         pairs: list[tuple[CoverageCell, Row]],
         boundary: date,
         conditional_fields: tuple[str, ...],
+        empty: frozenset[CoverageCell],
     ) -> None:
         self.conditional_fields = conditional_fields
+        self.empty = empty
         self.spec, self.schema_version, self.pairs, self.boundary = (
             spec,
             schema_version,
@@ -71,22 +74,53 @@ class _Export:
             out_dir=out_dir,
             boundary=self.boundary,
             conditional_fields=self.conditional_fields,
+            empty_cells=self.empty,
         )
+
+
+def _fetch(
+    spec: RowProviderSpec,
+    demand: frozenset[CoverageCell],
+    attestation: Callable[[frozenset[CoverageCell], tuple[Row, ...]], Iterable[CoverageCell]]
+    | None = None,
+) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell]]:
+    result = spec.fetch(demand)
+    if isinstance(result, RowFetchResult):
+        rows, empty = result.rows, frozenset(result.covered_empty)
+    else:
+        rows, empty = result, frozenset()
+    pairs = list(iter_cells(spec, rows))
+    if any(cell not in demand for cell, _ in pairs):
+        raise RowProviderError(f"row provider {spec.provider_id!r} returned an unrequested cell")
+    if attestation is not None:
+        empty |= frozenset(attestation(demand, tuple(row for _, row in pairs)))
+    if (
+        any(not isinstance(cell, CoverageCell) for cell in empty)
+        or not empty <= demand
+        or empty & {cell for cell, _ in pairs}
+    ):
+        raise RowProviderError("invalid covered empty cells")
+    return pairs, empty
 
 
 class RowMemorySource:
     """Serve a row provider's fetched rows for one run, shaped like a stored revision's rows."""
 
     availability = "fetched_rows_unreceipted"
+    allow_multiple_rows = True
 
     def __init__(
         self,
         spec: RowProviderSpec,
         declaration: CapabilityDeclaration,
         conditional_fields: tuple[str, ...] = (),
+        covered_empty: Callable[[frozenset[CoverageCell], tuple[Row, ...]], Iterable[CoverageCell]]
+        | None = None,
     ) -> None:
         self.spec, self.declaration = spec, declaration
         self.conditional_fields = conditional_fields
+        self.attestation = covered_empty
+        self.empty: frozenset[CoverageCell] = frozenset()
 
     @property
     def provider_id(self) -> str:
@@ -94,17 +128,16 @@ class RowMemorySource:
 
     def rows(self, demand: frozenset[CoverageCell]) -> Iterator[tuple[CoverageCell, datetime, Row]]:
         spec = self.spec
-        for cell, row in iter_cells(spec, spec.fetch(demand)):
-            if cell not in demand:
-                raise RowProviderError(
-                    f"row provider {spec.provider_id!r} returned an unrequested cell {cell}"
-                )
+        pairs, self.empty = _fetch(spec, demand, self.attestation)
+        for cell, row in pairs:
             missing = check_missing(spec, cell, row, conditional_fields=self.conditional_fields)
-            shaped = {"day": cell.day, "symbol": cell.symbol, "known_at": row.get("known_at")}
-            shaped.update((name, row.get(name)) for name in spec.fields)
+            shaped = dict(row)
+            shaped.setdefault("day", cell.day)
+            shaped.setdefault("symbol", cell.symbol)
+            shaped.setdefault("known_at", None)
             if missing:
                 shaped["missing"] = list(missing)
-            yield cell, _timestamp(cell), shaped
+            yield cell, _timestamp(cell, row), shaped
 
 
 def register_row_provider(
@@ -117,6 +150,8 @@ def register_row_provider(
     published_only: bool = False,
     week: Callable[[], date] = _week,
     previous_reader: BatchProviderRegistration | None = None,
+    covered_empty: Callable[[frozenset[CoverageCell], tuple[Row, ...]], Iterable[CoverageCell]]
+    | None = None,
 ) -> BatchProviderRegistration:
     """Wrap a validated row-provider specification into a batch provider registration.
 
@@ -149,6 +184,7 @@ def register_row_provider(
         return source.offline
 
     declared_transports, replay_only = transports, published_only
+    empty_attestation = covered_empty
 
     class Provider:
         provider_id = spec.provider_id
@@ -158,6 +194,9 @@ def register_row_provider(
         receipt_name = "receipt.json"
         cache_default = spec.cache_default
         row_spec = spec
+        row_covered_empty = (
+            staticmethod(empty_attestation) if empty_attestation is not None else None
+        )
         row_conditional_fields = schema.conditional_fields
 
         capabilities = (
@@ -215,6 +254,12 @@ def register_row_provider(
             )
 
         @staticmethod
+        def covered_empty(revision: AdmittedRevision) -> frozenset[CoverageCell]:
+            from joseph_dal.partitioned import read_partition_manifest
+
+            return read_partition_manifest(revision).empty_cells
+
+        @staticmethod
         def iter_events(
             revision: AdmittedRevision, capability: str
         ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
@@ -238,24 +283,23 @@ def register_row_provider(
             return iter_rows(revision, spec=spec, cells=cells)
 
         def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
-            pairs = list(iter_cells(spec, spec.fetch(gaps)))
-            seen: set[CoverageCell] = set()
-            for cell, _ in pairs:
-                if cell not in gaps:
-                    raise RowProviderError(
-                        f"row provider {spec.provider_id!r} returned an unrequested cell {cell}"
-                    )
-                if cell in seen:
-                    raise RowProviderError(
-                        f"row provider {spec.provider_id!r} returned a duplicate cell {cell}"
-                    )
-                seen.add(cell)
-            if not pairs:
+            pairs, empty = _fetch(spec, gaps, covered_empty)
+            if not pairs and not empty:
                 return
             boundary = week()
             canonical = json.dumps(
                 {
                     "boundary": boundary.isoformat(),
+                    **(
+                        {
+                            "empty": sorted(
+                                (cell.day.isoformat() if cell.day else None, cell.symbol or "")
+                                for cell in empty
+                            )
+                        }
+                        if empty
+                        else {}
+                    ),
                     "rows": [
                         [cell.day.isoformat() if cell.day else None, cell.symbol, row]
                         for cell, row in pairs
@@ -266,7 +310,7 @@ def register_row_provider(
             ).encode()
             destination = target_dir / hashlib.sha256(canonical).hexdigest()
             publish_revision(
-                _Export(spec, schema_version, pairs, boundary, schema.conditional_fields),
+                _Export(spec, schema_version, pairs, boundary, schema.conditional_fields, empty),
                 spec.capability_id,
                 None,
                 destination,
