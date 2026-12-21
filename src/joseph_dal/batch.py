@@ -34,7 +34,7 @@ from joseph_dal.exceptions import (
 )
 from joseph_dal.host import _construct_declaring, _refuse_storage_requirement
 from joseph_dal.memory_batch import admit_memory
-from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, preflight
+from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, _preflight
 from joseph_dal.preflight_cache import _cached_preflight
 from joseph_dal.protocols import (
     AuthDeclaring,
@@ -723,6 +723,11 @@ def select_preflight(
         policy = policies[provider_id]
         if not policy.effective:
             row_spec = getattr(registration.provider, "row_spec", None)
+            if getattr(registration.provider, "published_only", False):
+                raise ProviderDiscoveryError(
+                    f"provider {provider_id!r} is published-only and cannot resolve cache=False "
+                    f"from {policy.source}"
+                )
             if row_spec is None or registration.transports == ("file",):
                 raise ProviderDiscoveryError(
                     f"provider {provider_id!r} resolves cache=False from {policy.source} "
@@ -765,13 +770,15 @@ def select_preflight(
                     allow_partial=allow_partial,
                     persist_manifest=persist_manifest,
                     expected_record=expected_record,
+                    cache_provenance=policy.provenance(),
                 )
                 if provider_cache is not None
-                else preflight(
+                else _preflight(
                     requested,
                     spec,
                     persist_manifest=persist_manifest,
                     expected_record=expected_record,
+                    cache_provenance=policy.provenance(),
                 )
             )
         except GapError as exc:
@@ -783,6 +790,5 @@ def select_preflight(
             if pinned:
                 raise
             continue
-        result.manifest["cache"] = policy.provenance()
         return provider_id, result
     raise GapError(last_gap)

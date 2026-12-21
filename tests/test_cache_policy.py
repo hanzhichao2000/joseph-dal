@@ -191,3 +191,36 @@ def test_cache_false_needs_a_row_provider(tmp_path):
     del legacy.row_spec
     with pytest.raises(ProviderDiscoveryError, match="row provider"):
         run(tmp_path, reg, {"fixture": {"cache": False}})
+
+
+def test_cached_run_persists_cache_provenance_in_the_on_disk_manifest(tmp_path):
+    import json
+
+    reg = registration()
+    _, result = run(tmp_path, reg, {"fixture": {"cache": True}})
+    on_disk = json.loads((tmp_path / "work" / "manifest.json").read_text())
+    assert on_disk["cache"] == {"effective": True, "source": "configuration"}
+    assert on_disk == json.loads(json.dumps(result.manifest))
+
+
+def test_cache_false_refuses_a_published_only_registration_with_live_transport(tmp_path):
+    reg = registration()
+    object.__setattr__(reg, "provider", type("Replay", (reg.provider,), {"published_only": True}))
+    with pytest.raises(ProviderDiscoveryError, match="published-only"):
+        run(tmp_path, reg, {"fixture": {"cache": False}})
+
+
+def test_non_bool_cache_default_on_a_custom_provider_is_refused():
+    from types import SimpleNamespace
+
+    from joseph_dal.cache_policy import resolve_cache_policy
+
+    bare = SimpleNamespace(provider_id="x", provider=type("P", (), {"cache_default": "no"}))
+    with pytest.raises(DalHostError, match="cache_default must be a bool"):
+        resolve_cache_policy(bare, None)
+
+
+@pytest.mark.parametrize("entry", ["off", ["cache"], None])
+def test_non_mapping_provider_entry_is_a_configuration_error(tmp_path, entry):
+    with pytest.raises(DalHostError, match=r"dal\.providers\.fixture must be a mapping"):
+        run(tmp_path, registration(), {"fixture": entry})

@@ -31,7 +31,10 @@ def resolve_cache_policy(
 ) -> CachePolicy:
     """Resolve ``cache`` for one provider registration; other settings are not touched."""
     provider_id = registration.provider_id
-    entry = (provider_settings or {}).get(provider_id)
+    settings = provider_settings or {}
+    entry = settings.get(provider_id)
+    if provider_id in settings and not isinstance(entry, Mapping):
+        raise DalHostError(f"dal.providers.{provider_id} must be a mapping")
     if entry is not None and "cache" in entry:
         value = entry["cache"]
         if type(value) is not bool:
@@ -39,7 +42,9 @@ def resolve_cache_policy(
         return CachePolicy(value, "configuration")
     declared = getattr(registration.provider, "cache_default", None)
     if declared is not None:
-        return CachePolicy(declared is not False, "provider")
+        if type(declared) is not bool:
+            raise DalHostError(f"provider {provider_id!r} cache_default must be a bool")
+        return CachePolicy(declared, "provider")
     return CachePolicy(True, "default")
 
 

@@ -337,6 +337,7 @@ def _preflight(
     retain_cache_overlaps: bool = False,
     persist_manifest: bool = True,
     expected_record: RevisionRecord | None = None,
+    cache_provenance: Mapping[str, Any] | None = None,
 ) -> PreflightResult:
     if type(persist_manifest) is not bool:
         raise TypeError("persist_manifest must be bool")
@@ -449,6 +450,8 @@ def _preflight(
         "strict_local_zero_host_live": None,
         "strict_local_zero_live": None,
     }
+    if cache_provenance is not None:
+        manifest["cache"] = dict(cache_provenance)
     journal: list[dict[str, Any]] = []
     pending_request: tuple[RequestJournal, str, frozenset[CoverageCell]] | None = None
     try:
