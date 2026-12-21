@@ -6,6 +6,7 @@
 AGENTS.md
 LICENSE
 README.md
+docs/provider-contracts/capability-schemas.md
 docs/provider-contracts/futures-member-positions.md
 docs/provider-contracts/index-constituents.md
 docs/provider-contracts/universe-cost-inputs.md
@@ -154,6 +155,7 @@ tests/test_row_discovery.py
 tests/test_row_provider.py
 tests/test_row_registration.py
 tests/test_row_store.py
+tests/test_shared_schemas.py
 tests/test_streaming.py
 tests/test_transport.py
 tests/test_universe.py

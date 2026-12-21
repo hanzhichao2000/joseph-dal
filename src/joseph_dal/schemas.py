@@ -41,9 +41,129 @@ LOCAL_DAILY = CapabilitySchema(
 )
 
 
+AMOUNT_BASES = ("vendor_reported", "estimated")
+# Estimated amount = volume (lots) x multiplier x (high + low + close) / 3.
+AMOUNT_ESTIMATOR_ID = "typical_price_notional"
+AMOUNT_ESTIMATOR_VERSION = "1"
+AMOUNT_ESTIMATOR_INPUTS = ("volume", "multiplier", "high", "low", "close")
+
+CONTRACT_DAY = CapabilitySchema(
+    capability_id="contract-day",
+    schema_version="1",
+    fields=(
+        "product",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "open_interest",
+        "settle",
+        "amount",
+        # Basis of amount: one of AMOUNT_BASES; an estimate also names its inputs,
+        # estimator id and version, and is marked inexact.
+        "amount_basis",
+        "amount_derived_from",
+        "amount_estimator",
+        "amount_estimator_version",
+        "amount_exact",
+        "listing_date",
+        "maturity_date",
+        "multiplier",
+        "margin_rate",
+        # Field name -> "missing" | "unsupported" for each field the provider cannot supply.
+        "missing",
+    ),
+    pit_fields=(
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "open_interest",
+        "settle",
+        "amount",
+        "listing_date",
+        "maturity_date",
+        "multiplier",
+        "margin_rate",
+    ),
+)
+
+CONTRACT_CATALOG = CapabilitySchema(
+    capability_id="contract-catalog",
+    schema_version="1",
+    fields=("product", "listing_date", "maturity_date"),
+    pit_fields=("product", "listing_date", "maturity_date"),
+)
+
+TRADING_CALENDAR = CapabilitySchema(
+    capability_id="trading_calendar",
+    schema_version="1",
+    fields=("is_trading",),
+    pit_fields=("is_trading",),
+)
+
+EXECUTION_COSTS = CapabilitySchema(
+    capability_id="execution-costs",
+    schema_version="1",
+    fields=(
+        "rate",
+        "fixed_per_lot",
+        "multiplier",
+        "close_rate",
+        "close_today_rate",
+        "close_fixed_per_lot",
+        "close_today_fixed_per_lot",
+    ),
+    pit_fields=(
+        "rate",
+        "fixed_per_lot",
+        "multiplier",
+        "close_rate",
+        "close_today_rate",
+        "close_fixed_per_lot",
+        "close_today_fixed_per_lot",
+    ),
+)
+
+CONTRACT_OBSERVATION = CapabilitySchema(
+    capability_id="contract-observation",
+    schema_version="1",
+    fields=("open_interest", "volume", "close"),
+    pit_fields=("open_interest", "volume", "close"),
+)
+
+_BAR_FIELDS = ("bar_timestamp", "instrument", "open", "high", "low", "close", "volume")
+
+CONTRACT_BARS_5M = CapabilitySchema(
+    capability_id="contract-bars-5m",
+    schema_version="1",
+    fields=_BAR_FIELDS,
+    pit_fields=("open", "high", "low", "close", "volume"),
+)
+
+INDEX_BARS_5M = CapabilitySchema(
+    capability_id="index-bars-5m",
+    schema_version="1",
+    fields=_BAR_FIELDS,
+    pit_fields=("open", "high", "low", "close", "volume"),
+)
+
+
 def default_registry() -> SchemaRegistry:
     """The registry DAL supplies: one schema per capability id it owns."""
     registry = SchemaRegistry()
     registry.register(DAILY_BARS)
     registry.register(LOCAL_DAILY)
+    for schema in (
+        CONTRACT_DAY,
+        CONTRACT_CATALOG,
+        TRADING_CALENDAR,
+        EXECUTION_COSTS,
+        CONTRACT_OBSERVATION,
+        CONTRACT_BARS_5M,
+        INDEX_BARS_5M,
+    ):
+        registry.register(schema)
     return registry
