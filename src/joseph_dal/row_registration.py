@@ -11,13 +11,14 @@ import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import cast
+from typing import Any, cast
 
 from joseph_api import RevisionRecord
 
-from joseph_dal.batch import BatchProviderRegistration, discover_batch_providers
+from joseph_dal.batch import BatchProviderRegistration, _BatchSource, discover_batch_providers
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.protocols import CapabilityDeclaration, Transport, Window
 from joseph_dal.publish import publish_revision
@@ -100,7 +101,17 @@ def register_row_provider(
             raise RowProviderError(
                 f"previous reader for {spec.capability_id!r} does not match {schema.previous_version!r}"
             )
-    old_provider = previous_reader.provider if previous_reader is not None else None
+
+    @cache
+    def previous_offline() -> Any:
+        if previous_reader is None:
+            raise SchemaReaderMissing(
+                f"capability {spec.capability_id!r} schema version {schema.previous_version!r} has no registered compatible reader"
+            )
+        declaration = previous_reader.capabilities[spec.capability_id]
+        source = _BatchSource(previous_reader, declaration, "strict_local", Path(), Path())
+        source._check_offline_methods(cached=False)
+        return source.offline
 
     declared_transports, replay_only = transports, published_only
 
@@ -139,11 +150,7 @@ def register_row_provider(
             registry.admit_version(spec.capability_id, record.schema_version)
             if record.schema_version == schema_version:
                 return True
-            if old_provider is None:
-                raise SchemaReaderMissing(
-                    f"capability {spec.capability_id!r} schema version {record.schema_version!r} has no registered compatible reader"
-                )
-            return bool(old_provider.compatible(revision))
+            return cast(bool, previous_offline().compatible(revision))
 
         @staticmethod
         def closed_week_before() -> date:
@@ -161,8 +168,8 @@ def register_row_provider(
         def coverage(revision: AdmittedRevision) -> Coverage:
             from joseph_dal.partitioned import read_partition_manifest
 
-            if revision.record.schema_version != schema_version and old_provider is not None:
-                return cast(Coverage, old_provider.coverage(revision))
+            if revision.record.schema_version != schema_version:
+                return cast(Coverage, previous_offline().coverage(revision))
             return coverage_from_manifest(
                 read_partition_manifest(revision), spec=spec, schema_version=schema_version
             )
@@ -171,10 +178,10 @@ def register_row_provider(
         def iter_events(
             revision: AdmittedRevision, capability: str
         ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
-            if revision.record.schema_version != schema_version and old_provider is not None:
+            if revision.record.schema_version != schema_version:
                 return cast(
                     Iterator[tuple[CoverageCell, datetime, Row]],
-                    old_provider.iter_events(revision, capability),
+                    previous_offline().iter_events(revision, capability),
                 )
             return iter_rows(revision, spec=spec)
 
@@ -182,10 +189,10 @@ def register_row_provider(
         def iter_events_scoped(
             revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
         ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
-            if revision.record.schema_version != schema_version and old_provider is not None:
+            if revision.record.schema_version != schema_version:
                 return (
                     event
-                    for event in old_provider.iter_events(revision, capability)
+                    for event in previous_offline().iter_events(revision, capability)
                     if event[0] in cells
                 )
             return iter_rows(revision, spec=spec, cells=cells)

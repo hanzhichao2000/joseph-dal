@@ -955,7 +955,9 @@ changes or authorize selling halted holdings.
 
 Row capabilities admit the current schema and its declared previous version. A previous-version
 revision requires a compatible reader registered with `register_row_provider(previous_reader=...)`;
-its recorded version remains in the revision provenance. Older versions are refused by name.
+its recorded version remains in the revision provenance. Cached previous-version revisions are
+reused within the same window. A configured previous reader uses the offline settings supplied
+when that reader was registered. Older versions are refused by name.
 
 A capability schema may declare `conditional_fields` for fields whose explicit `None` means
 not applicable. The capability review must document each field's availability rule, including

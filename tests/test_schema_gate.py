@@ -386,3 +386,127 @@ def test_blank_projected_from_on_a_class_declaration_is_refused():
 
     with pytest.raises(ProviderDiscoveryError, match="'blank'.*projected_from"):
         discover_batch_providers([module_with({"blank": Blank})])
+
+
+def test_previous_revision_is_acquired_and_reused_from_cache(tmp_path: Path):
+    from joseph_dal.preflight import GapError, preflight
+    from joseph_dal.preflight_cache import cached_preflight
+
+    row = {"day": "2024-01-02", "symbol": "IF2401", "close": 1.0, "margin_rate": 0.2}
+    from hashlib import sha256
+
+    cache = tmp_path / "cache" / ("provider-" + sha256(b"fixture").hexdigest())
+    old = register_row_provider(
+        spec(fetch=lambda cells: [row]), registry=registry(V1, V2), week=lambda: date(2024, 1, 8)
+    )
+    old_source = _BatchSource(old, old.capabilities[CAP], "local_first", tmp_path / "w", cache)
+    first = cached_preflight({CELL}, old_source, cache)
+    root = first.revisions[0].revision._root
+    new = register_row_provider(
+        spec(fields=("close", "margin_rate", "amount")),
+        registry=registry(V1, V2, V3),
+        previous_reader=old,
+        week=lambda: date(2024, 1, 8),
+    )
+
+    class AcquiredSource(_BatchSource):
+        def acquire(self, demand):
+            return iter((root,))
+
+    acquired = AcquiredSource(new, new.capabilities[CAP], "live", tmp_path / "w2", cache)
+    result = preflight({CELL}, acquired)
+    assert result.revisions[0].revision.record.schema_version == "2"
+    source = _BatchSource(
+        new, new.capabilities[CAP], "local_first", tmp_path / "w3", cache, on_gap="reject"
+    )
+    reused = cached_preflight({CELL}, source, cache)
+    assert reused.revisions[0].revision.record.schema_version == "2"
+    assert reused.manifest["host_counters"]["dispatch_attempts"] == 0
+    assert next(source.iter_events(reused.revisions[0].revision, CAP))[2]["margin_rate"] == 0.2
+    v4 = replace(V3, schema_version="4", bump=SchemaBump("3", ("amount",)))
+    newer = register_row_provider(
+        spec(fields=("close", "margin_rate", "amount")),
+        registry=registry(V1, V2, V3, v4),
+        week=lambda: date(2024, 1, 8),
+    )
+    latest = _BatchSource(
+        newer, newer.capabilities[CAP], "local_first", tmp_path / "w4", cache, on_gap="reject"
+    )
+    with pytest.raises(GapError):
+        cached_preflight({CELL}, latest, cache)
+    rejected = AcquiredSource(newer, newer.capabilities[CAP], "live", tmp_path / "w5", cache)
+    with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'2'"):
+        preflight({CELL}, rejected)
+    assert root.exists()
+
+
+@pytest.mark.parametrize("compatible", [True, 1])
+def test_configured_previous_reader_preflight(tmp_path: Path, compatible):
+    from joseph_api.env import Declaration
+
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.preflight import SourceSpec, preflight
+
+    row = {"day": "2024-01-02", "symbol": "IF2401", "close": 1.0, "margin_rate": 0.2}
+    static = register_row_provider(spec(fetch=lambda cells: [row]), registry=registry(V1, V2))
+    producer = _BatchSource(
+        static, static.capabilities[CAP], "local_first", tmp_path / "w", tmp_path / "t"
+    )
+    (root,) = producer.acquire(frozenset({CELL}))
+    calls = []
+
+    @dataclass(frozen=True)
+    class Session:
+        setting: str
+
+        def compatible(self, revision):
+            calls.append(("compatible", self.setting))
+            return compatible
+
+        def coverage(self, revision):
+            calls.append(("coverage", self.setting))
+            return static.provider.coverage(revision)
+
+        def iter_events(self, revision, capability):
+            calls.append(("decode", self.setting))
+            return static.provider.iter_events(revision, capability)
+
+    class Configured:
+        provider_id = "fixture"
+        transports = ("file",)
+        capabilities = (static.capabilities[CAP],)
+        offline_declarations = (Declaration(owner="test", name="VALUE", required=True),)
+
+        @staticmethod
+        def offline_session(values):
+            return Session(values["VALUE"])
+
+    old = discover_batch_providers(
+        [module_with({"fixture": Configured})], offline_config={"VALUE": "old-config"}
+    )["fixture"]
+    new = register_row_provider(
+        spec(fields=("close", "margin_rate", "amount")),
+        registry=registry(V1, V2, V3),
+        previous_reader=old,
+    )
+    source = _BatchSource(
+        new, new.capabilities[CAP], "strict_local", tmp_path / "w2", tmp_path / "t2"
+    )
+    if type(compatible) is not bool:
+        with pytest.raises(DalHostError, match="invalid compatibility"):
+            preflight({CELL}, SourceSpec(source, revisions=(root,)))
+        return
+    result = preflight({CELL}, SourceSpec(source, revisions=(root,)))
+    assert next(source.iter_events(result.revisions[0].revision, CAP))[2]["margin_rate"] == 0.2
+    assert (
+        next(source.iter_events_scoped(result.revisions[0].revision, CAP, cells=frozenset({CELL})))[
+            2
+        ]["margin_rate"]
+        == 0.2
+    )
+    assert calls == [
+        ("compatible", "old-config"),
+        ("coverage", "old-config"),
+        ("decode", "old-config"),
+        ("decode", "old-config"),
+    ]

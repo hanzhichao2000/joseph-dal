@@ -571,11 +571,10 @@ def _preflight(
                             if unpinned.record != expected_record:
                                 return None
                         candidate = admit(root, spec.receipt_name, reuse=True)
-                        if (
-                            candidate.record.source,
-                            candidate.record.schema_version,
-                            candidate.record.capability_id,
-                        ) != (spec.source, spec.schema_version, spec.capability_id):
+                        try:
+                            check_identity(candidate.record)
+                        except ValueError:
+                            # An unrelated or out-of-window revision is not corrupt.
                             return None
                         if (
                             measured("hash_bytes_compatible", spec.provider.compatible, candidate)
@@ -587,7 +586,7 @@ def _preflight(
                         )
                         if (candidate_coverage.source, candidate_coverage.schema_version) != (
                             spec.source,
-                            spec.schema_version,
+                            candidate.record.schema_version,
                         ) or not candidate_coverage.supported:
                             return None
                         cells = frozenset(
