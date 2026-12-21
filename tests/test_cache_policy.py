@@ -224,3 +224,29 @@ def test_non_bool_cache_default_on_a_custom_provider_is_refused():
 def test_non_mapping_provider_entry_is_a_configuration_error(tmp_path, entry):
     with pytest.raises(DalHostError, match=r"dal\.providers\.fixture must be a mapping"):
         run(tmp_path, registration(), {"fixture": entry})
+
+
+def test_uncached_missing_diagnostic_is_checked_before_admission(tmp_path):
+    row = {"day": "2024-01-02", "symbol": "AAA", "known_at": None}
+    reg = registration(fetch=lambda cells: [row])
+    settings = {"fixture": {"cache": False}}
+    with pytest.raises(ValueError, match="absent fields without a missing diagnostic.*close"):
+        select_preflight(
+            {CELL_A},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+            provider_settings=settings,
+        )
+    row["missing"] = ["close"]
+    _, result = select_preflight(
+        {CELL_A},
+        ["fixture"],
+        {"fixture": reg},
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+        provider_settings=settings,
+    )
+    assert next(iter(result.events()))[1]["missing"] == ["close"]
+    assert result.manifest["cache"] == {"effective": False, "source": "configuration"}

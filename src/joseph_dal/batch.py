@@ -781,7 +781,12 @@ def select_preflight(
             from joseph_dal.row_registration import RowMemorySource
 
             try:
-                admitted = admit_memory(requested, RowMemorySource(row_spec, declaration))
+                admitted = admit_memory(
+                    requested,
+                    RowMemorySource(
+                        row_spec, declaration, registration.provider.row_conditional_fields
+                    ),
+                )
             except GapError as exc:
                 last_gap = exc.gaps
                 continue

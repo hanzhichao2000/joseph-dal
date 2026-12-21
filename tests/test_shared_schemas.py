@@ -33,7 +33,7 @@ def test_registry_owns_one_schema_per_shared_capability():
 
 def test_contract_day_carries_point_in_time_amount_and_its_basis():
     schema = default_registry().for_capability("contract-day")
-    assert {"amount", "amount_basis", "amount_derived_from", "missing"} <= set(schema.fields)
+    assert {"amount", "amount_basis", "amount_derived_from"} <= set(schema.fields)
     assert {"amount", "multiplier", "margin_rate"} <= set(schema.pit_fields)
     assert schemas.AMOUNT_BASES == ("vendor_reported", "estimated")
     assert schemas.AMOUNT_ESTIMATOR_INPUTS == ("volume", "multiplier", "high", "low", "close")
@@ -80,7 +80,6 @@ def test_contract_day_fields_and_pit_fields_are_pinned():
         "maturity_date",
         "multiplier",
         "margin_rate",
-        "missing",
     )
     assert schema.pit_fields == (
         "open",
@@ -110,7 +109,7 @@ def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
             "amount_basis",
             "amount_derived_from",
             "amount_exact",
-            "missing",
+            "margin_rate",
         ),
         pit_fields=("close", "amount"),
         cell_key=lambda row: CoverageCell(
@@ -149,6 +148,7 @@ def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
             "amount_basis": basis,
             "amount_derived_from": derived,
             "amount_exact": exact,
+            "margin_rate": None if "margin_rate" in missing else 0.1,
             "missing": missing,
             "known_at": None,
         }
@@ -157,7 +157,11 @@ def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
     class Export:
         def export(self, capability, window, out_dir):
             return write_rows(
-                pairs, spec=spec, schema_version=schema.schema_version, out_dir=out_dir
+                pairs,
+                spec=spec,
+                schema_version=schema.schema_version,
+                out_dir=out_dir,
+                conditional_fields=schema.conditional_fields,
             )
 
     record = publish_revision(
@@ -165,7 +169,7 @@ def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
     )
     revision = admit_receipt_file(tmp_path / "rev", "r.json", record)
     seen = {cell.day.isoformat(): row for cell, _, row in iter_rows(revision, spec=spec)}
-    assert {day: row["missing"] for day, row in seen.items()} == {
+    assert {day: (row.get("missing") or []) for day, row in seen.items()} == {
         "2024-01-10": [],
         "2024-01-11": [],
         "2024-02-12": ["amount"],

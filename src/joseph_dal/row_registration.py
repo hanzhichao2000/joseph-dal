@@ -27,6 +27,7 @@ from joseph_dal.row_provider import (
     RowProviderSpec,
     SchemaReaderMissing,
     SchemaRegistry,
+    check_missing,
     iter_cells,
 )
 from joseph_dal.row_store import (
@@ -77,8 +78,14 @@ class RowMemorySource:
 
     availability = "fetched_rows_unreceipted"
 
-    def __init__(self, spec: RowProviderSpec, declaration: CapabilityDeclaration) -> None:
+    def __init__(
+        self,
+        spec: RowProviderSpec,
+        declaration: CapabilityDeclaration,
+        conditional_fields: tuple[str, ...] = (),
+    ) -> None:
         self.spec, self.declaration = spec, declaration
+        self.conditional_fields = conditional_fields
 
     @property
     def provider_id(self) -> str:
@@ -91,14 +98,11 @@ class RowMemorySource:
                 raise RowProviderError(
                     f"row provider {spec.provider_id!r} returned an unrequested cell {cell}"
                 )
-            missing = [name for name in spec.fields if name not in row]
-            if missing:
-                raise RowProviderError(
-                    f"row provider {spec.provider_id!r} row for {cell} "
-                    f"is missing declared fields: {missing}"
-                )
+            missing = check_missing(spec, cell, row, conditional_fields=self.conditional_fields)
             shaped = {"day": cell.day, "symbol": cell.symbol, "known_at": row.get("known_at")}
-            shaped.update((name, row[name]) for name in spec.fields)
+            shaped.update((name, row.get(name)) for name in spec.fields)
+            if missing:
+                shaped["missing"] = list(missing)
             yield cell, _timestamp(cell), shaped
 
 
@@ -143,6 +147,7 @@ def register_row_provider(
         receipt_name = "receipt.json"
         cache_default = spec.cache_default
         row_spec = spec
+        row_conditional_fields = schema.conditional_fields
 
         capabilities = (
             CapabilityDeclaration(

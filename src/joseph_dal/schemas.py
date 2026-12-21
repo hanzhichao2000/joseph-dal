@@ -9,7 +9,7 @@ Shared schemas are added here once, with their review, and referenced by provide
 
 from __future__ import annotations
 
-from joseph_dal.row_provider import CapabilitySchema, SchemaBump, SchemaRegistry
+from joseph_dal.row_provider import CapabilityReview, CapabilitySchema, SchemaBump, SchemaRegistry
 
 DAILY_BARS = CapabilitySchema(
     capability_id="daily_bars",
@@ -75,8 +75,13 @@ CONTRACT_DAY = CapabilitySchema(
         "maturity_date",
         "multiplier",
         "margin_rate",
-        # list[str] naming each field the provider cannot supply; [] when none are missing.
-        "missing",
+    ),
+    conditional_fields=(
+        "amount_basis",
+        "amount_derived_from",
+        "amount_estimator",
+        "amount_estimator_version",
+        "amount_exact",
     ),
     pit_fields=(
         "open",
@@ -169,5 +174,20 @@ def default_registry() -> SchemaRegistry:
         CONTRACT_BARS_5M,
         INDEX_BARS_5M,
     ):
-        registry.register(schema)
+        registry.register(
+            schema,
+            review=CapabilityReview(
+                capability_id=schema.capability_id,
+                projected_from=(),
+                kind="fact",
+                field_pit={
+                    name: (
+                        "known_at: provider publication time for this observation"
+                        if name in schema.pit_fields
+                        else "availability: provided with the row at its publication time"
+                    )
+                    for name in schema.fields
+                },
+            ),
+        )
     return registry

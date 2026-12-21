@@ -68,6 +68,7 @@ DECLARED_PROVIDER_ATTRIBUTES = frozenset(
         "provider_id",
         "published_only",
         "read_policy",
+        "row_spec",
         "receipt_name",
         "rejected_environment_names",
         "requires_expected_record",
