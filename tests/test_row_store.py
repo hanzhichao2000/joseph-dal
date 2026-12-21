@@ -143,12 +143,28 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
             days.append(day)
         day += timedelta(days=1)
     entries = [
-        (CoverageCell("daily_bars", day, symbol), {"close": float(i), "amount": float(i * 10)})
+        (
+            CoverageCell("daily_bars", day, symbol),
+            {
+                "close": float(i),
+                "amount": None if i % 7 == 0 else float(i * 10),
+                "missing": ["amount"] if i % 7 == 0 else [],
+                "scope_marker": f"scope:{day.isoformat()}",
+            },
+        )
         for i, day in enumerate(days)
         for symbol in ("AAA", "BBB")
     ]
+    empty_cells = frozenset(CoverageCell("daily_bars", day, "EMPTY") for day in days[::7])
+
+    class EmptyExport:
+        def export(self, capability, window, out_dir):
+            return write_rows(
+                entries, spec=spec(), schema_version="1", out_dir=out_dir, empty_cells=empty_cells
+            )
+
     record = publish_revision(
-        Export(entries), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+        EmptyExport(), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
     )
     revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
     manifest = read_partition_manifest(revision)
@@ -157,8 +173,20 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
     cells = frozenset(
         CoverageCell("daily_bars", day, symbol) for day in chosen for symbol in ("AAA", "BBB")
     )
+    cells |= frozenset(cell for cell in empty_cells if cell.day in chosen)
+    assert any(cell.day in chosen for cell in empty_cells)
+    assert any(cell.day not in chosen for cell in empty_cells)
     expected_paths = {part.path for part in manifest.partitions if part.cells & cells}
     opened = []
+    verified = []
+    verify_file = revision.verify_file
+
+    def record_verify(path):
+        if path.startswith("partitions/"):
+            verified.append(path)
+        return verify_file(path)
+
+    monkeypatch.setattr(revision, "verify_file", record_verify)
     original = revision.open_verified
 
     def record_open(path):
@@ -167,8 +195,40 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
         return original(path)
 
     monkeypatch.setattr(revision, "open_verified", record_open)
+    from joseph_dal import row_store
+
+    decoded_markers = []
+    unpack = row_store._unpack
+
+    def track_unpack(value):
+        if (
+            isinstance(value, list)
+            and len(value) == 2
+            and value[0] == "scalar"
+            and isinstance(value[1], str)
+            and value[1].startswith("scope:")
+        ):
+            decoded_markers.append(value[1])
+        return unpack(value)
+
+    monkeypatch.setattr(row_store, "_unpack", track_unpack)
+    decoded_diagnostics = []
+    loads = row_store.json.loads
+
+    def track_loads(value, *args, **kwargs):
+        if isinstance(value, str) and value in ("[]", '["amount"]'):
+            decoded_diagnostics.append(value)
+        return loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(row_store.json, "loads", track_loads)
+    assert "row-metadata.json" not in {file.path for file in record.files}
+    assert "missing.json" not in {file.path for file in record.files}
     started = perf_counter()
     scoped = list(iter_rows(revision, spec=spec(), cells=cells))
+    assert set(decoded_markers) == {f"scope:{day.isoformat()}" for day in chosen}
+    assert len(decoded_diagnostics) == 506
+    assert set(verified) <= expected_paths
+    assert any(row.get("missing") == ["amount"] for _, _, row in scoped)
     scoped_seconds = perf_counter() - started
     assert set(opened) == expected_paths
     assert len(opened) == len(expected_paths) < len(manifest.partitions)

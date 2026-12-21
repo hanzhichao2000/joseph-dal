@@ -32,7 +32,9 @@ HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
 
 
 MISSING_KEY = "missing"
-RESERVED_ROW_KEYS = frozenset({"symbol", "day", "timestamp", "known_at", MISSING_KEY})
+RESERVED_ROW_KEYS = frozenset(
+    {"symbol", "day", "timestamp", "known_at", MISSING_KEY, "_dal_metadata", "_dal_missing"}
+)
 # Capabilities DAL registered before the review gate existed; every other id needs a review.
 ESTABLISHED_CAPABILITIES = frozenset({"daily_bars", "local-daily"})
 
@@ -387,6 +389,16 @@ def check_missing(
                 raise RowProviderError(f"{owner} estimated amount requires estimator metadata")
         elif basis is not None:
             raise RowProviderError(f"{owner} missing amount cannot have an amount_basis")
+        if basis != "estimated" and any(
+            row.get(name) is not None
+            for name in (
+                "amount_derived_from",
+                "amount_estimator",
+                "amount_estimator_version",
+                "amount_exact",
+            )
+        ):
+            raise RowProviderError(f"{owner} non-estimated amount has stale estimator metadata")
     raw = row.get(MISSING_KEY, ())
     if not isinstance(raw, (list, tuple)) or any(not isinstance(n, str) for n in raw):
         raise RowProviderError(f"{owner} missing diagnostic must be a list of field names")
@@ -406,7 +418,19 @@ def check_missing(
         for name in spec.fields
         if row.get(name) is None
         and name not in named
-        and not (name in conditional_fields and name in row)
+        and not (
+            spec.capability_id == "contract-day"
+            and name
+            in {
+                "amount_basis",
+                "amount_derived_from",
+                "amount_estimator",
+                "amount_estimator_version",
+                "amount_exact",
+            }
+            and name in conditional_fields
+            and name in row
+        )
     ]
     if silent:
         raise RowProviderError(f"{owner} has absent fields without a missing diagnostic: {silent}")

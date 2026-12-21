@@ -216,3 +216,27 @@ def test_approved_index_and_member_position_schemas():
         registry.for_capability("futures-member-positions").fields
     )
     assert "futures_bars" not in registry
+
+
+@pytest.mark.parametrize(
+    "capability,field",
+    [
+        ("index_constituents", "weights"),
+        ("futures-member-positions", "report_at"),
+        ("futures-member-positions", "available_at"),
+        ("futures-member-positions", "availability_evidence_sha256"),
+    ],
+)
+def test_optional_fields_need_missing_diagnostics(capability, field):
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.row_provider import RowProviderError, RowProviderSpec, check_missing
+    from joseph_dal.schemas import default_registry
+
+    schema = default_registry().for_capability(capability)
+    cell = CoverageCell(capability, date(2024, 1, 2), "A")
+    spec = RowProviderSpec("fixture", capability, (field,), (), lambda row: cell, lambda cells: [])
+    with pytest.raises(RowProviderError, match="missing diagnostic"):
+        check_missing(spec, cell, {field: None}, conditional_fields=schema.conditional_fields)
+    assert check_missing(
+        spec, cell, {field: None, "missing": [field]}, conditional_fields=schema.conditional_fields
+    ) == (field,)

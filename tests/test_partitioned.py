@@ -175,12 +175,11 @@ def test_receipt_bound_empty_claim_with_rows_is_rejected(tmp_path):
     manifest = json.loads((root / "partitions.json").read_text())
     manifest["empty_cells"] = [[JAN_31.isoformat(), "A"]]
     pin = _rewrite_pinned_manifest(root, record, json.dumps(manifest).encode())
-    revision = admit_receipt_file(root, "receipt.json", pin)
     for _ in range(2):
         with pytest.raises(RevisionVerificationError, match="empty coverage cell has rows"):
-            partitioned.read_partition_manifest(revision)
+            admit_receipt_file(root, "receipt.json", pin)
 
-    # A first scoped read cannot bypass a false claim in another partition.
+    # Whole-revision admission cannot bypass a false claim in another partition.
     second_root, second_record = _publish(
         tmp_path, _batch((JAN_31, "A", STAMP, 1), (FEB_1, "B", STAMP, 2)), name="second"
     )
@@ -189,13 +188,8 @@ def test_receipt_bound_empty_claim_with_rows_is_rejected(tmp_path):
     second_pin = _rewrite_pinned_manifest(
         second_root, second_record, json.dumps(other_manifest).encode()
     )
-    second = admit_receipt_file(second_root, "receipt.json", second_pin)
     with pytest.raises(RevisionVerificationError, match="empty coverage cell has rows"):
-        list(
-            partitioned.iter_partitioned_rows(
-                second, cells=frozenset({CoverageCell("bars", JAN_31, "A")}), columns=()
-            )
-        )
+        admit_receipt_file(second_root, "receipt.json", second_pin)
 
 
 def test_scoped_reads_verify_selected_empty_partition_and_global_proof_rechecks_all(

@@ -222,7 +222,10 @@ def test_conditional_none_is_explicit_and_required_missing_is_still_refused(tmp_
     source = _BatchSource(
         registration, registration.capabilities[CAP], "local_first", tmp_path / "w", tmp_path / "t"
     )
-    assert list(source.acquire(frozenset({CELL})))
+    from joseph_dal.exceptions import DalHostError
+
+    with pytest.raises(DalHostError, match="acquisition"):
+        list(source.acquire(frozenset({CELL})))
     from joseph_dal.row_provider import check_missing
 
     del row["margin_rate"]
@@ -288,10 +291,14 @@ def test_invalid_missing_diagnostics_are_refused(tmp_path: Path, missing, messag
         acquire_raw(tmp_path, [row])
 
 
-def test_rows_without_diagnostics_keep_their_layout(tmp_path: Path):
+def test_rows_without_diagnostics_use_partitioned_format(tmp_path: Path):
     row = {"day": "2024-01-02", "symbol": "IF2401", "close": 1.0, "margin_rate": 0.1}
     record = acquire_raw(tmp_path, [row])
-    assert [f.path for f in record.files] == ["partitions.json", "partitions/2024-01.parquet"]
+    assert [f.path for f in record.files] == [
+        "partitions.json",
+        "partitions/2024-01.parquet",
+        "row-format.json",
+    ]
 
 
 # 4.9 — the review record and projection routing

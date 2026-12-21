@@ -538,3 +538,141 @@ def test_nested_fields_use_stable_encoding_across_different_keys(tmp_path):
     )
     decoded = list(reg.provider.iter_events(rev, "contract-authority"))
     assert [row["fields"] for _, _, row in decoded] == [row["fields"] for row in rows]
+
+
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize("basis", ["vendor_reported", None])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("amount_derived_from", ["volume"]),
+        ("amount_estimator", "stale"),
+        ("amount_estimator_version", "1"),
+        ("amount_exact", False),
+    ],
+)
+def test_non_estimate_rejects_stale_estimator_metadata(tmp_path, cache, basis, field, value):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("contract-day", date(2024, 1, 2), "AAA")
+    fields = (
+        "amount",
+        "amount_basis",
+        "amount_derived_from",
+        "amount_estimator",
+        "amount_estimator_version",
+        "amount_exact",
+    )
+    row = {
+        "amount": 3.0 if basis else None,
+        "amount_basis": basis,
+        "amount_derived_from": None,
+        "amount_estimator": None,
+        "amount_estimator_version": None,
+        "amount_exact": None,
+    }
+    row[field] = value
+    if basis is None:
+        row["missing"] = ["amount"]
+    spec = RowProviderSpec(
+        "fixture", "contract-day", fields, ("amount",), lambda row: cell, lambda demand: [row]
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    with pytest.raises((RowProviderError, DalHostError), match="amount|acquisition"):
+        select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+
+
+def test_acquisition_destination_distinguishes_typed_payload(tmp_path):
+    from datetime import UTC, datetime
+
+    value = {"extra": (1, 2)}
+
+    def fetch(cells):
+        return [{**rows_for({CELL_A})[0], "metadata": value["extra"]}]
+
+    spec, _ = make_spec(fetch=fetch)
+    registration = register_row_provider(spec, registry=registry())
+    (first,) = registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path)
+    value["extra"] = [1, 2]
+    (second,) = registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path)
+    assert first != second
+    instant = datetime(2024, 1, 2, 10, tzinfo=UTC)
+    value["extra"] = instant
+    (third,) = registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path)
+    value["extra"] = str(instant)
+    (fourth,) = registration.provider().acquire(frozenset({CELL_A}), target_dir=tmp_path)
+    assert third != fourth
+
+
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize("diagnostic", [True, False])
+def test_absent_optional_weight_requires_diagnostic_on_both_paths(tmp_path, cache, diagnostic):
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("index_constituents", date(2024, 1, 2), "INDEX")
+    row = {"weights": None}
+    if diagnostic:
+        row["missing"] = ["weights"]
+    spec = RowProviderSpec(
+        "fixture",
+        "index_constituents",
+        ("weights",),
+        ("weights",),
+        lambda row: cell,
+        lambda demand: [row],
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+
+    def run():
+        return select_preflight(
+            {cell},
+            ["fixture"],
+            {"fixture": reg},
+            work_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"fixture": {"cache": cache}},
+        )
+
+    if diagnostic:
+        assert not run()[1].gaps
+    else:
+        with pytest.raises(
+            (RowProviderError, DalHostError), match="missing diagnostic|acquisition"
+        ):
+            run()
+
+
+def test_empty_only_acquisition_distinguishes_none_and_empty_symbol(tmp_path):
+    from joseph_dal.row_provider import RowFetchResult
+
+    spec, _ = make_spec(fetch=lambda cells: RowFetchResult([], cells))
+    registration = register_row_provider(spec, registry=registry())
+    null_cell = CoverageCell("daily_bars", CELL_A.day, None)
+    blank_cell = CoverageCell("daily_bars", CELL_A.day, "")
+    (null_root,) = registration.provider().acquire(frozenset({null_cell}), target_dir=tmp_path)
+    (blank_root,) = registration.provider().acquire(frozenset({blank_cell}), target_dir=tmp_path)
+    assert null_root != blank_root
+    for root, cell in ((null_root, null_cell), (blank_root, blank_cell)):
+        result = preflight(
+            {cell}, SourceSpec(registration.provider, revisions=(root,)), persist_manifest=False
+        )
+        revision = result.revisions[0].revision
+        assert registration.provider.covered_empty(revision) == frozenset({cell})
+    both = frozenset({null_cell, blank_cell})
+    (both_root,) = registration.provider().acquire(both, target_dir=tmp_path)
+    assert both_root not in {null_root, blank_root}
+    result = preflight(
+        both, SourceSpec(registration.provider, revisions=(both_root,)), persist_manifest=False
+    )
+    assert registration.provider.covered_empty(result.revisions[0].revision) == both

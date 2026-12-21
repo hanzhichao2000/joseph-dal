@@ -186,3 +186,34 @@ def test_file_preflight_refuses_an_in_memory_provider(tmp_path):
             _cells(A), ["memory"], providers, work_dir=tmp_path, cache_dir=tmp_path / "cache"
         )
     assert list(tmp_path.iterdir()) == []
+
+
+def test_memory_identity_distinguishes_typed_payload_and_isolates_mutation():
+    cell = next(iter(_cells(A)))
+    stamp = _close(A)
+    moment = datetime(2024, 1, 2, 12, tzinfo=UTC)
+
+    def admit(value):
+        row = {**_row(A), "extra": value}
+        return admit_memory({cell}, FakeSource([(cell, stamp, row)]))
+
+    assert (
+        admit(moment).revisions[0].record.revision_id
+        != admit(str(moment)).revisions[0].record.revision_id
+    )
+    assert (
+        admit((1, 2)).revisions[0].record.revision_id
+        != admit([1, 2]).revisions[0].record.revision_id
+    )
+    nested = {"items": [{"value": 1}]}
+    result = admit(nested)
+    digest = result.revisions[0].record.revision_id
+    nested["items"][0]["value"] = 2
+    first = next(result.events())[1]
+    assert first["extra"]["items"][0]["value"] == 1
+    first["extra"]["items"][0]["value"] = 3
+    assert next(result.events())[1]["extra"]["items"][0]["value"] == 1
+    exposed = result.rows
+    exposed[0][1]["extra"]["items"][0]["value"] = 4
+    assert result.rows[0][1]["extra"]["items"][0]["value"] == 1
+    assert result.revisions[0].record.revision_id == digest

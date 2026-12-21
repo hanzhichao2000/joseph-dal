@@ -34,6 +34,7 @@ from joseph_dal.row_provider import (
 )
 from joseph_dal.row_store import (
     BOUNDARY_PATH,
+    _pack,
     _timestamp,
     coverage_from_manifest,
     iter_rows,
@@ -288,25 +289,36 @@ def register_row_provider(
                 return
             boundary = week()
             canonical = json.dumps(
-                {
-                    "boundary": boundary.isoformat(),
-                    **(
-                        {
-                            "empty": sorted(
-                                (cell.day.isoformat() if cell.day else None, cell.symbol or "")
-                                for cell in empty
-                            )
-                        }
-                        if empty
-                        else {}
-                    ),
-                    "rows": [
-                        [cell.day.isoformat() if cell.day else None, cell.symbol, row]
-                        for cell, row in pairs
-                    ],
-                },
+                _pack(
+                    {
+                        "boundary": boundary.isoformat(),
+                        **(
+                            {
+                                "empty": [
+                                    (cell.day.isoformat() if cell.day else None, cell.symbol)
+                                    for cell in sorted(
+                                        empty,
+                                        key=lambda c: (
+                                            c.day is not None,
+                                            c.day or date.min,
+                                            c.symbol is not None,
+                                            c.symbol or "",
+                                        ),
+                                    )
+                                ]
+                            }
+                            if empty
+                            else {}
+                        ),
+                        "rows": [
+                            [cell.day.isoformat() if cell.day else None, cell.symbol, row]
+                            for cell, row in pairs
+                        ],
+                    }
+                ),
                 sort_keys=True,
-                default=str,
+                separators=(",", ":"),
+                allow_nan=False,
             ).encode()
             destination = target_dir / hashlib.sha256(canonical).hexdigest()
             publish_revision(

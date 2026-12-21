@@ -960,10 +960,9 @@ reused within the same window. A configured previous reader uses the offline set
 when that reader was registered. For published-only cache reuse, its per-revision boundary
 method determines whether an older revision is eligible. Older versions are refused by name.
 
-A capability schema may declare `conditional_fields` for fields whose explicit `None` means
-not applicable. The capability review must document each field's availability rule, including
-when it does not apply. An omitted key is still missing and needs a `missing` diagnostic, as
-does `None` for an ordinary field. `missing` is a reserved row key; use
+The registered `contract-day` amount metadata has explicit applicability rules for fields whose
+`None` means not applicable. Other absent or `None` fields require a `missing` diagnostic;
+a declaration alone does not establish an applicability rule. `missing` is a reserved row key; use
 `row.get("missing") or []` when reading a row. For `contract-day`, an amount requires
 `amount_basis`; an estimate additionally requires the declared input list, estimator and version,
 and `amount_exact=False`. An amount NaN is treated as missing and needs a diagnostic.
@@ -981,7 +980,8 @@ registrations. Layout selection belongs to DAL and no layout option is accepted.
 attestation: `callback(requested_cells, fetched_rows)` returns the subset proved empty by the
 provider's acquisition evidence. It must not infer emptiness merely from absent rows. DAL
 rejects unrequested or populated cells, records the evidence in the revision's partition
-manifest and verifies it on admission. Without the callback absent cells remain gaps. This
+manifest and verifies it on admission, including empty proofs in all partitions. Scoped row reads
+reverify only the partitions they select. Without the callback absent cells remain gaps. This
 option applies to file and in-memory admission. Alternatively, `fetch(cells)` may return
 `RowFetchResult(rows, covered_empty=frozenset(...))` to return the attestation with the rows;
 a plain iterable of rows remains valid. Multiple rows may share a coverage cell, including when
@@ -989,7 +989,9 @@ the row symbol differs from the coverage subject. A row may carry an aware `time
 or ISO string); DAL orders events by that clock in UTC. Without it, DAL uses the cell-day start.
 `known_at` remains availability evidence and is not the event clock. Row metadata and nested
 field values use a receipt-bound encoded representation; unsupported metadata types fail closed.
-The current row-store sidecar is read as a whole during a scoped read.
+Row metadata and missing diagnostics are stored in each month partition, so scoped reads decode
+only selected cells. Older revisions with revision-wide metadata remain readable in full; a scoped
+subset is refused because it cannot satisfy bounded reading.
 
 For already pinned layouts, `LegacyAdapter(adapter_id, provider_id, source, schema_version,
 capability_id, coverage, decode, receipt_name="receipt.json")` and

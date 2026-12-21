@@ -21,8 +21,8 @@ from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.partitioned import (
     Partition,
     PartitionManifest,
+    _read_partition_manifest,
     iter_partitioned_rows,
-    read_partition_manifest,
 )
 from joseph_dal.row_provider import (
     MISSING_KEY,
@@ -39,6 +39,9 @@ BOUNDARY_PATH = "boundary.txt"
 # Written only when a row names a missing field, so revisions without diagnostics keep their ids.
 MISSING_PATH = "missing.json"
 PAYLOAD_PATH = "row-metadata.json"
+ROW_FORMAT_PATH = "row-format.json"
+ROW_METADATA_COLUMN = "_dal_metadata"
+ROW_MISSING_COLUMN = "_dal_missing"
 _FORMAT_VERSION = 2
 
 
@@ -117,8 +120,6 @@ def write_rows(
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
-    diagnostics: list[list[Any]] = []
-    metadata: list[list[Any]] = []
     ordinals: dict[CoverageCell, int] = {}
     for cell, row in pairs:
         row = normalize_row(spec, row)
@@ -163,21 +164,6 @@ def write_rows(
             if last_stamp is not None and first_stamp < last_stamp:
                 raise RowProviderError("row timestamps overlap partition order")
             last_stamp = _timestamp(*entries[-1])
-        indexes: dict[CoverageCell, int] = {}
-        for cell, row in entries:
-            ordinal = indexes.get(cell, 0)
-            indexes[cell] = ordinal + 1
-            named = check_missing(spec, cell, row, conditional_fields=conditional_fields)
-            if named:
-                diagnostics.append([_cell_day(cell).isoformat(), cell.symbol, ordinal, list(named)])
-            extra = {
-                k: v
-                for k, v in row.items()
-                if k not in (*spec.fields, "day", "known_at", MISSING_KEY)
-                and (k != "symbol" or v != cell.symbol)
-            }
-            if extra:
-                metadata.append([_cell_day(cell).isoformat(), cell.symbol, ordinal, _pack(extra)])
 
         def column(name: str, values: list[Any], arrow_type: Any = None, *, at: str = path) -> Any:
             try:
@@ -198,6 +184,37 @@ def write_rows(
             ),
             "known_at": column("known_at", [row.get("known_at") for _, row in entries]),
         }
+        columns[ROW_METADATA_COLUMN] = column(
+            ROW_METADATA_COLUMN,
+            [
+                json.dumps(
+                    _pack(
+                        {
+                            k: v
+                            for k, v in row.items()
+                            if k not in (*spec.fields, "day", "known_at", MISSING_KEY)
+                            and (k != "symbol" or v != cell.symbol)
+                        }
+                    ),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                for cell, row in entries
+            ],
+            pa.string(),
+        )
+        columns[ROW_MISSING_COLUMN] = column(
+            ROW_MISSING_COLUMN,
+            [
+                json.dumps(
+                    check_missing(spec, cell, row, conditional_fields=conditional_fields),
+                    separators=(",", ":"),
+                )
+                for cell, row in entries
+            ],
+            pa.string(),
+        )
         for name in spec.fields:
             values = [row.get(name) for _, row in entries]
             if name in encoded_fields:
@@ -229,33 +246,23 @@ def write_rows(
                     [_cell_day(cell).isoformat(), cell.symbol]
                     for cell in sorted(
                         covered,
-                        key=lambda cell: (_cell_day(cell), cell.symbol or ""),
+                        key=lambda cell: (
+                            _cell_day(cell),
+                            cell.symbol is not None,
+                            cell.symbol or "",
+                        ),
                     )
                 ],
             }
         )
-    auxiliary: list[str] = []
-    if diagnostics:
-        if all(count == 1 for count in ordinals.values()):
-            diagnostics = [[day, symbol, names] for day, symbol, _, names in diagnostics]
-        payload = json.dumps(
-            {"missing": sorted(diagnostics, key=lambda item: (item[0], item[1] or ""))},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        (out_dir / MISSING_PATH).write_bytes(payload)
-        files.append(RevisionFile(path=MISSING_PATH, size=len(payload), digest=_digest(payload)))
-        auxiliary.append(MISSING_PATH)
-    if metadata or encoded_fields:
-        payload = json.dumps(
-            {"rows": metadata, "encoded_fields": sorted(encoded_fields)},
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode()
-        (out_dir / PAYLOAD_PATH).write_bytes(payload)
-        files.append(RevisionFile(path=PAYLOAD_PATH, size=len(payload), digest=_digest(payload)))
-        auxiliary.append(PAYLOAD_PATH)
+    payload = json.dumps(
+        {"version": 1, "encoded_fields": sorted(encoded_fields)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    (out_dir / ROW_FORMAT_PATH).write_bytes(payload)
+    files.append(RevisionFile(path=ROW_FORMAT_PATH, size=len(payload), digest=_digest(payload)))
+    auxiliary = [ROW_FORMAT_PATH]
     if boundary is not None:
         payload = boundary.isoformat().encode()
         (out_dir / BOUNDARY_PATH).write_bytes(payload)
@@ -271,7 +278,8 @@ def write_rows(
                     "empty_cells": [
                         [_cell_day(cell).isoformat(), cell.symbol]
                         for cell in sorted(
-                            empty_cells, key=lambda c: (_cell_day(c), c.symbol or "")
+                            empty_cells,
+                            key=lambda c: (_cell_day(c), c.symbol is not None, c.symbol or ""),
                         )
                     ]
                 }
@@ -321,12 +329,35 @@ def iter_rows(
     cells: frozenset[CoverageCell] | None = None,
 ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
     """Decode only the partitions that overlap ``cells`` and yield ``(cell, stamp, row)``."""
-    manifest = read_partition_manifest(revision)
+    manifest = _read_partition_manifest(revision, verify_empty=False)
     wanted = manifest.coverage.cells if cells is None else cells
     columns = tuple(dict.fromkeys(("day", "symbol", "known_at", *spec.fields)))
+    if any(entry.path == ROW_FORMAT_PATH for entry in revision.record.files):
+        format_info = json.loads(revision.read_bytes(ROW_FORMAT_PATH))
+        if format_info.get("version") != 1:
+            raise RowProviderError("unsupported row format")
+        encoded_fields = format_info["encoded_fields"]
+        projection = (*columns, ROW_METADATA_COLUMN, ROW_MISSING_COLUMN)
+        for cell, stamp, row in iter_partitioned_rows(revision, cells=wanted, columns=projection):
+            metadata = _unpack(json.loads(row.pop(ROW_METADATA_COLUMN)))
+            missing_names = json.loads(row.pop(ROW_MISSING_COLUMN))
+            for field in encoded_fields:
+                if row.get(field) is not None:
+                    row[field] = _unpack(json.loads(row[field]))
+            row.update(metadata)
+            if missing_names:
+                row[MISSING_KEY] = missing_names
+            yield cell, stamp, row
+        return
+    if (
+        cells is not None
+        and cells != manifest.coverage.cells
+        and any(entry.path in (PAYLOAD_PATH, MISSING_PATH) for entry in revision.record.files)
+    ):
+        raise RowProviderError("legacy global metadata cannot be read with bounded scope")
     missing = read_missing(revision, spec=spec)
     metadata = {}
-    encoded_fields: list[str] = []
+    encoded_fields = []
     if any(entry.path == PAYLOAD_PATH for entry in revision.record.files):
         raw = json.loads(revision.read_bytes(PAYLOAD_PATH))
         encoded_fields = raw.get("encoded_fields", [])

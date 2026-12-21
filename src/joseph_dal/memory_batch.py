@@ -20,6 +20,7 @@ from joseph_api import RevisionRecord, RevisionWindow
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.protocols import CapabilityDeclaration
+from joseph_dal.row_store import _pack, _unpack
 
 MEMORY_MODE = "memory"
 
@@ -64,7 +65,11 @@ class MemoryPreflight(PreflightResult):
     arrival instant, so a receipt can never be mistaken for verified reception.
     """
 
-    rows: tuple[tuple[datetime, Mapping[str, Any]], ...] = ()
+    _rows: tuple[tuple[datetime, str], ...] = ()
+
+    @property
+    def rows(self) -> tuple[tuple[datetime, Mapping[str, Any]], ...]:
+        return tuple((stamp, _unpack(json.loads(payload))) for stamp, payload in self._rows)
 
     def events(self) -> Iterator[tuple[datetime, Mapping[str, Any]]]:
         yield from self.rows
@@ -78,7 +83,7 @@ def _canonical(cell: CoverageCell, stamp: datetime, row: Mapping[str, Any]) -> s
         "timestamp": stamp.isoformat(),
         "row": dict(row),
     }
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str)
+    return json.dumps(_pack(payload), sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _check_cell(
@@ -138,14 +143,23 @@ def admit_memory(demand: Iterable[CoverageCell], source: MemorySource) -> Memory
             raise ValueError("memory row time must be timezone-aware UTC")
         _check_cell(cell, requested, seen, getattr(source, "allow_multiple_rows", False) is True)
         _check_row(cell, row, getattr(source, "allow_multiple_rows", False) is True)
-        collected.append((stamp, cell.symbol or "", cell, row))
+        snapshot = _unpack(
+            json.loads(json.dumps(_pack(dict(row)), sort_keys=True, allow_nan=False))
+        )
+        collected.append((stamp, cell.symbol or "", cell, snapshot))
     empty: frozenset[CoverageCell] = getattr(source, "empty", frozenset())
     if not isinstance(empty, frozenset) or not empty <= requested or empty & seen:
         raise ValueError("invalid empty coverage")
     if missing := requested - seen - empty:
         raise GapError(missing)
     collected.sort(key=lambda item: (item[0], item[1], item[2].day))
-    rows = tuple((stamp, row) for stamp, _, _, row in collected)
+    rows = tuple(
+        (
+            stamp,
+            json.dumps(_pack(dict(row)), sort_keys=True, separators=(",", ":"), allow_nan=False),
+        )
+        for stamp, _, _, row in collected
+    )
     digest = hashlib.sha256(
         (
             "\n".join(_canonical(cell, stamp, row) for stamp, _, cell, row in collected)
