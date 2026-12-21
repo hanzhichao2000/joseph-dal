@@ -318,7 +318,8 @@ from . import memory
 
 # The cached row provider (cache.row_provider) needs caller-verified mappings and credentials, so it
 # is registered explicitly with register_row_provider; entry-point discovery stays on the memory
-# provider until the cache-policy phase (P1) resolves per-provider settings.
+# provider until the host supplies per-provider settings (`dal.providers`); the row provider declares
+# cache_default=False and is exercised through that explicit registration.
 DAL_PROVIDERS = {
     "tiingo": TiingoProvider,
     "exchange_calendars": memory.ExchangeCalendarsMemoryProvider,

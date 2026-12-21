@@ -24,6 +24,7 @@ from joseph_dal._cache_store import (
     record_access,
     retire_corrupt,
 )
+from joseph_dal.cache_policy import check_uncached_features, resolve_cache_policy
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -32,6 +33,7 @@ from joseph_dal.exceptions import (
     UnsupportedDemand,
 )
 from joseph_dal.host import _construct_declaring, _refuse_storage_requirement
+from joseph_dal.memory_batch import admit_memory
 from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, preflight
 from joseph_dal.preflight_cache import _cached_preflight
 from joseph_dal.protocols import (
@@ -647,8 +649,17 @@ def select_preflight(
     allow_partial: bool = False,
     persist_manifest: bool = True,
     expected_record: RevisionRecord | None = None,
+    provider_settings: Mapping[str, Mapping[str, Any]] | None = None,
+    corporate_actions: bool = False,
+    contract_authority: bool = False,
 ) -> tuple[str, PreflightResult]:
-    """Resolve one nonempty capability demand, trying each provider for the whole demand."""
+    """Resolve one nonempty capability demand, trying each provider for the whole demand.
+
+    ``provider_settings`` is ``dal.providers``: its ``cache`` key (else the provider's declared
+    default, else ``True``) is resolved per provider and recorded in ``manifest["cache"]``. A
+    provider resolving to ``cache=False`` is served from rows in memory and refuses the pin-dependent
+    features before it activates.
+    """
     if type(persist_manifest) is not bool:
         raise TypeError("persist_manifest must be bool")
     requested = frozenset(demand)
@@ -669,6 +680,18 @@ def select_preflight(
                 "persistent caches and pinned revisions are refused"
             )
     pinned = bool(revisions) or manifest is not None
+    policies = {
+        pid: resolve_cache_policy(providers[pid], provider_settings) for pid in provider_ids
+    }
+    for provider_id, policy in policies.items():
+        check_uncached_features(
+            provider_id,
+            policy,
+            expected_record=expected_record,
+            pinned_revisions=pinned,
+            corporate_actions=corporate_actions,
+            contract_authority=contract_authority,
+        )
     if allow_partial and (
         pinned
         or read_policy != "local_first"
@@ -697,6 +720,23 @@ def select_preflight(
             and expected_record is None
         ):
             raise ValueError("provider requires a caller expected record")
+        policy = policies[provider_id]
+        if not policy.effective:
+            row_spec = getattr(registration.provider, "row_spec", None)
+            if row_spec is None or registration.transports == ("file",):
+                raise ProviderDiscoveryError(
+                    f"provider {provider_id!r} resolves cache=False from {policy.source} "
+                    "but is not a live row provider"
+                )
+            from joseph_dal.row_registration import RowMemorySource
+
+            try:
+                admitted = admit_memory(requested, RowMemorySource(row_spec, declaration))
+            except GapError as exc:
+                last_gap = exc.gaps
+                continue
+            admitted.manifest["cache"] = policy.provenance()
+            return provider_id, admitted
         provider_cache = None
         if cache_dir is not None:
             provider_cache = (
@@ -743,5 +783,6 @@ def select_preflight(
             if pinned:
                 raise
             continue
+        result.manifest["cache"] = policy.provenance()
         return provider_id, result
     raise GapError(last_gap)

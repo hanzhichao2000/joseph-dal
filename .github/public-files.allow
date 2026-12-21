@@ -46,6 +46,7 @@ src/joseph_dal/__init__.py
 src/joseph_dal/_cache_index.py
 src/joseph_dal/_cache_store.py
 src/joseph_dal/batch.py
+src/joseph_dal/cache_policy.py
 src/joseph_dal/cli.py
 src/joseph_dal/coverage.py
 src/joseph_dal/daily.py
@@ -95,6 +96,7 @@ tests/test_batch_preflight.py
 tests/test_cache_daily_verify.py
 tests/test_cache_lifecycle.py
 tests/test_cache_overlap_dispatch.py
+tests/test_cache_policy.py
 tests/test_cache_requested_order.py
 tests/test_cache_retirement.py
 tests/test_catalog_coverage_complete.py
