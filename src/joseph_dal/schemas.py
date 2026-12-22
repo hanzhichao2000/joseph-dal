@@ -3,12 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from functools import cache
+from typing import TYPE_CHECKING, Any
+
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
 
 if TYPE_CHECKING:
     from joseph_dal.batch import BatchProviderRegistration
 
-from joseph_dal.row_provider import CapabilityReview, CapabilitySchema, SchemaBump, SchemaRegistry
+from joseph_dal.row_provider import (
+    CapabilityDescriptor,
+    CapabilityDescriptorRegistry,
+    CapabilityPolicy,
+    CapabilityReview,
+    CapabilitySchema,
+    DemandShape,
+    DerivedDemandRule,
+    IntervalRule,
+    PolicyPredicate,
+    PolicyRule,
+    ProviderPolicyFlags,
+    RowProviderError,
+    SchemaBump,
+    SchemaRegistry,
+)
 
 DAILY_BARS = CapabilitySchema(
     capability_id="spot-bar",
@@ -228,6 +246,217 @@ MEMBER_POSITIONS = CapabilitySchema(
 )
 
 
+_NON_MINUTE = IntervalRule()
+_DAY_SYMBOL = DemandShape(("day", "symbol"))
+_DAY_SYMBOL_INTERVAL = DemandShape(("day", "symbol", "interval"), interval_scoped=True)
+_DAY_ONLY = DemandShape(("day",), symbol_scoped=False)
+_DAY_SYMBOL_EVENT = DemandShape(("day", "symbol"), event_scoped=True)
+_DAY_SYMBOL_SNAPSHOT = DemandShape(("day", "symbol"), snapshot=True)
+
+_INDEX_LEGACY_MINUTE_IDS = ("index-bars-5m", "index-bar-minute")
+
+_CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
+    "spot-bar": CapabilityPolicy(
+        minute=False,
+        provider_flags=ProviderPolicyFlags(corporate_action_verification=True),
+        policy_rules=(
+            PolicyRule(PolicyPredicate(instrument_kind="index"), role="index_identity"),
+            PolicyRule(
+                PolicyPredicate(legacy_capability_id=("index_bars", "index-bar")),
+                role="index_identity",
+            ),
+        ),
+        legacy_receipt_roles={
+            "daily_bars": "legacy_daily",
+            "index_bars": "index",
+            "index-bar": "index",
+        },
+    ),
+    "future-bar": CapabilityPolicy(
+        authority_governed=True,
+        legacy_receipt_roles={"contract-day": "legacy_day"},
+    ),
+    "future-bar-minute": CapabilityPolicy(
+        authority_governed=True,
+        minute=True,
+        legacy_receipt_roles={"contract-bars-5m": "legacy_implied_minute"},
+    ),
+    "spot-bar-minute": CapabilityPolicy(
+        minute=True,
+        policy_rules=(
+            PolicyRule(
+                PolicyPredicate(instrument_kind="index"),
+                role="index_authority",
+                authority_governed=True,
+                requires_authority_lineage=True,
+                published_only_requires_pin=True,
+                requires_expected_record=True,
+                expected_record_capability_ids=_INDEX_LEGACY_MINUTE_IDS,
+            ),
+            PolicyRule(
+                PolicyPredicate(legacy_capability_id=_INDEX_LEGACY_MINUTE_IDS),
+                role="legacy_index_authority",
+                authority_governed=True,
+                requires_authority_lineage=True,
+                published_only_requires_pin=True,
+                requires_expected_record=True,
+                expected_record_capability_ids=_INDEX_LEGACY_MINUTE_IDS,
+            ),
+            PolicyRule(
+                PolicyPredicate(authority_binding="futures"),
+                role="futures_window",
+                requires_authority_lineage=True,
+                published_only_requires_pin=True,
+                expected_record_capability_ids=_INDEX_LEGACY_MINUTE_IDS,
+            ),
+            PolicyRule(
+                PolicyPredicate(
+                    instrument_kind=("tradable_spot", "etf"),
+                    authority_binding="standalone",
+                ),
+                role="standalone_spot",
+                authority_governed=False,
+                requires_authority_lineage=False,
+                published_only_requires_pin=False,
+                requires_expected_record=False,
+            ),
+        ),
+        legacy_receipt_roles={
+            "index-bars-5m": "index",
+            "index-bar-minute": "index",
+        },
+    ),
+    "future-contract-catalog": CapabilityPolicy(
+        authority_governed=True,
+        derived_demands=(
+            DerivedDemandRule(
+                target_capability_id="contract-observation",
+                relation="catalog_to_observation",
+            ),
+            DerivedDemandRule(
+                target_capability_id="future-bar",
+                relation="catalog_to_future_bar",
+            ),
+        ),
+        legacy_receipt_roles={"contract-catalog": "legacy_catalog"},
+    ),
+    "contract-observation": CapabilityPolicy(authority_governed=True),
+    "execution-costs": CapabilityPolicy(
+        provider_flags=ProviderPolicyFlags(requires_published_revision=True)
+    ),
+    "future-contract-authority": CapabilityPolicy(
+        provider_flags=ProviderPolicyFlags(authority_receipt=True),
+        policy_rules=(
+            PolicyRule(
+                PolicyPredicate(legacy_capability_id="contract-authority"),
+                role="historical_exact_expected_record",
+                exact_expected_record=True,
+                requires_expected_record=True,
+            ),
+            PolicyRule(
+                PolicyPredicate(legacy_capability_id="future-contract-authority"),
+                role="canonical_authority",
+                exact_expected_record=False,
+                requires_expected_record=False,
+            ),
+        ),
+        legacy_receipt_roles={"contract-authority": "historical_exact_expected_record"},
+    ),
+    "index-constituents": CapabilityPolicy(
+        legacy_receipt_roles={"index_constituents": "legacy_snapshot"}
+    ),
+    "future-member-positions": CapabilityPolicy(
+        legacy_receipt_roles={"futures-member-positions": "legacy_snapshot"}
+    ),
+    "trading-calendar": CapabilityPolicy(
+        legacy_receipt_roles={"trading_calendar": "legacy_calendar"}
+    ),
+    "customized-data": CapabilityPolicy(legacy_receipt_roles={"local-daily": "legacy_local"}),
+    "corporate-action": CapabilityPolicy(),
+}
+
+_CAPABILITY_INTERVALS: Mapping[str, IntervalRule] = {
+    "future-bar-minute": IntervalRule(
+        minute=True,
+        requires_explicit_positive=True,
+        minute_interval=5,
+        legacy_implied_intervals={"contract-bars-5m": 5},
+    ),
+    "spot-bar-minute": IntervalRule(
+        minute=True,
+        requires_explicit_positive=True,
+        minute_interval=5,
+        legacy_implied_intervals={"index-bars-5m": 5},
+        legacy_explicit_interval_ids=("index-bar-minute",),
+    ),
+}
+
+_CAPABILITY_SHAPES: Mapping[str, DemandShape] = {
+    "spot-bar": _DAY_SYMBOL,
+    "future-bar": _DAY_SYMBOL,
+    "future-bar-minute": _DAY_SYMBOL_INTERVAL,
+    "spot-bar-minute": _DAY_SYMBOL_INTERVAL,
+    "future-contract-catalog": _DAY_SYMBOL,
+    "contract-observation": _DAY_SYMBOL,
+    "execution-costs": _DAY_ONLY,
+    "future-contract-authority": _DAY_ONLY,
+    "trading-calendar": _DAY_ONLY,
+    "customized-data": _DAY_SYMBOL,
+    "corporate-action": _DAY_SYMBOL_EVENT,
+    "index-constituents": _DAY_SYMBOL_SNAPSHOT,
+    "future-member-positions": _DAY_SYMBOL_SNAPSHOT,
+}
+
+_CAPABILITY_DERIVED_FROM: Mapping[str, tuple[str, ...]] = {
+    "contract-observation": ("future-contract-catalog",),
+}
+
+
+def _legacy_ids_for(capability_id: str) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            alias
+            for alias, target in CANONICAL_CAPABILITY_IDS.items()
+            if target == capability_id and alias != capability_id
+        )
+    )
+
+
+def _build_capability_registry() -> CapabilityDescriptorRegistry:
+    schemas = {schema.capability_id: schema for schema in default_registry().schemas()}
+    expected = set(schemas)
+    for name, table in (
+        ("policy", _CAPABILITY_POLICY),
+        ("shape", _CAPABILITY_SHAPES),
+    ):
+        if set(table) != expected:
+            missing = sorted(expected - set(table))
+            extra = sorted(set(table) - expected)
+            raise RowProviderError(
+                f"capability descriptor {name} table mismatch: missing={missing}, extra={extra}"
+            )
+    if set(_CAPABILITY_INTERVALS) - expected or set(_CAPABILITY_DERIVED_FROM) - expected:
+        raise RowProviderError("capability descriptor names an unknown capability")
+    descriptors = {}
+    for capability_id, schema in schemas.items():
+        policy = _CAPABILITY_POLICY[capability_id]
+        interval = _CAPABILITY_INTERVALS.get(capability_id, _NON_MINUTE)
+        if policy.minute != interval.minute:
+            raise RowProviderError(
+                f"capability {capability_id!r} minute policy and interval rule disagree"
+            )
+        descriptors[capability_id] = CapabilityDescriptor(
+            capability_id=capability_id,
+            schema=schema,
+            interval_rule=interval,
+            demand_shape=_CAPABILITY_SHAPES[capability_id],
+            policy=policy,
+            legacy_capability_ids=_legacy_ids_for(capability_id),
+            derived_from=_CAPABILITY_DERIVED_FROM.get(capability_id, ()),
+        )
+    return CapabilityDescriptorRegistry(descriptors)
+
+
 def default_registry() -> SchemaRegistry:
     """The registry DAL supplies: one schema per capability id it owns."""
     registry = SchemaRegistry()
@@ -269,6 +498,78 @@ def default_registry() -> SchemaRegistry:
             ),
         )
     return registry
+
+
+@cache
+def _capability_registry() -> CapabilityDescriptorRegistry:
+    return _build_capability_registry()
+
+
+def default_capability_registry(
+    *, declared: Mapping[str, Any] | Any | None = None
+) -> CapabilityDescriptorRegistry:
+    """The public descriptor registry: built-ins plus optional provider declarations."""
+    registry = _capability_registry()
+    if declared is None:
+        return registry
+    return registry.with_declarations(declared)
+
+
+def capability_descriptor(
+    capability_id: str, *, declared: Mapping[str, Any] | Any | None = None
+) -> CapabilityDescriptor:
+    """Look up one capability descriptor; reject retired and undeclared unknown IDs."""
+    return default_capability_registry(declared=declared).for_capability(capability_id)
+
+
+def capability_descriptor_for_receipt(
+    capability_id: str, *, declared: Mapping[str, Any] | Any | None = None
+) -> CapabilityDescriptor:
+    """Resolve a historical or canonical receipt identity to its descriptor for reads."""
+    return default_capability_registry(declared=declared).for_receipt(capability_id)
+
+
+def capability_descriptors(
+    *, declared: Mapping[str, Any] | Any | None = None
+) -> tuple[CapabilityDescriptor, ...]:
+    """Return every canonical capability descriptor in ID order."""
+    return default_capability_registry(declared=declared).descriptors()
+
+
+def validate_capability_id(capability_id: object, *, declared: Any | None = None) -> str:
+    """Validate a new configuration, demand or admission capability ID."""
+    return default_capability_registry(declared=declared).validate(capability_id)
+
+
+def resolve_capability_id(capability_id: object, *, declared: Any | None = None) -> str:
+    """Resolve a canonical or declared capability ID, rejecting retired and unknown values."""
+    return validate_capability_id(capability_id, declared=declared)
+
+
+def validate_capability_keys(
+    keys: Mapping[str, Any] | Any,
+    *,
+    declared: Any | None = None,
+    label: str | None = None,
+) -> tuple[str, ...]:
+    """Validate each capability key in a mapping or iterable of IDs."""
+    registry = default_capability_registry(declared=declared)
+    values: Any
+    if isinstance(keys, Mapping):
+        values = keys.keys()
+    elif isinstance(keys, (str, bytes)):
+        values = (keys,)
+    else:
+        values = keys
+    result: list[str] = []
+    for value in values:
+        try:
+            result.append(registry.validate(value))
+        except ValueError as exc:
+            if label is not None:
+                raise ValueError(f"{exc} in {label}") from None
+            raise
+    return tuple(result)
 
 
 def render_directory() -> str:

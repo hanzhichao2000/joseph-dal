@@ -6,7 +6,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from joseph_dal.capability_ids import LEGACY_EXPLICIT_MINUTE_IDS, MINUTE_CAPABILITY_IDS
+from joseph_dal.capability_ids import (
+    LEGACY_EXPLICIT_MINUTE_IDS,
+    LEGACY_MINUTE_INTERVALS,
+    MINUTE_CAPABILITY_IDS,
+)
 
 
 @dataclass(frozen=True)
@@ -19,6 +23,13 @@ class CoverageCell:
     def __post_init__(self) -> None:
         if self.capability_id in MINUTE_CAPABILITY_IDS | LEGACY_EXPLICIT_MINUTE_IDS:
             if type(self.interval) is not int or self.interval <= 0:
+                raise ValueError(
+                    f"minute interval must be a positive integer, got {self.interval!r}"
+                )
+        elif self.capability_id in LEGACY_MINUTE_INTERVALS:
+            # Historical implied-interval identities keep their receipt shape; an explicit
+            # demand cell may carry a positive interval for admission to validate at 5.
+            if self.interval is not None and (type(self.interval) is not int or self.interval <= 0):
                 raise ValueError(
                     f"minute interval must be a positive integer, got {self.interval!r}"
                 )

@@ -35,3 +35,16 @@ LEGACY_MINUTE_INTERVALS = MappingProxyType(
         "index-bars-5m": 5,
     }
 )
+
+
+def retired_replacement(capability_id: str) -> str | None:
+    """Return the canonical replacement for a known retired alias, else ``None``."""
+    replacement = CANONICAL_CAPABILITY_IDS.get(capability_id)
+    if replacement is None or replacement == capability_id:
+        return None
+    return replacement
+
+
+def legacy_implied_interval(capability_id: str) -> int | None:
+    """Return a historical alias's implied minute interval, else ``None``."""
+    return LEGACY_MINUTE_INTERVALS.get(capability_id)

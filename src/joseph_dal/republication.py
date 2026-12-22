@@ -14,6 +14,7 @@ from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.protocols import Window
 from joseph_dal.publish import publish_revision
+from joseph_dal.schemas import capability_descriptor_for_receipt
 from joseph_dal.verify import AdmittedRevision, _safe_path, admit_receipt_file
 
 
@@ -47,13 +48,19 @@ def validate_authority(
 ) -> None:
     """Check receipt-bound lineage; historical authority requires an independent pin."""
     capability = authority.record.capability_id
-    if capability == "contract-authority":
-        if expected_record is None or authority.record != expected_record:
-            raise RevisionVerificationError(
-                "historical contract-authority requires its exact expected record"
-            )
-    elif capability != "future-contract-authority":
+    try:
+        descriptor = capability_descriptor_for_receipt(capability)
+    except ValueError:
         raise RevisionVerificationError("not a future-contract-authority revision")
+    if not descriptor.policy.provider_flags.authority_receipt:
+        raise RevisionVerificationError("not a future-contract-authority revision")
+    policy = descriptor.policy.resolve(legacy_capability_id=capability)
+    if policy.exact_expected_record and (
+        expected_record is None or authority.record != expected_record
+    ):
+        raise RevisionVerificationError(
+            "historical contract-authority requires its exact expected record"
+        )
     if expected_record is not None and authority.record != expected_record:
         raise RevisionVerificationError("authority expected record mismatch")
     try:
@@ -105,11 +112,16 @@ class LoadedAuthority:
 
 
 def load_authority(
-    root: Path, receipt_name: str, sources: Iterable[AdmittedRevision], *, lineage_path: str
+    root: Path,
+    receipt_name: str,
+    sources: Iterable[AdmittedRevision],
+    *,
+    lineage_path: str,
+    expected_record: RevisionRecord | None = None,
 ) -> LoadedAuthority:
     """Load an unpinned authority and verify its lineage before use."""
-    authority = admit_receipt_file(root, receipt_name)
-    validate_authority(authority, sources, path=lineage_path)
+    authority = admit_receipt_file(root, receipt_name, expected_record)
+    validate_authority(authority, sources, path=lineage_path, expected_record=expected_record)
     return LoadedAuthority(authority)
 
 
