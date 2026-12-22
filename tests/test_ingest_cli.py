@@ -21,7 +21,7 @@ def test_ingest_publishes_preflight_admitted_revision(tmp_path, monkeypatch, cap
                 "--provider",
                 "fixture",
                 "--capability",
-                "daily_bars",
+                "spot-bar",
                 "--cells",
                 '[{"day":"2024-01-02","symbol":"AAA"}]',
             ]
@@ -29,8 +29,8 @@ def test_ingest_publishes_preflight_admitted_revision(tmp_path, monkeypatch, cap
         == 0
     )
     result = json.loads(capsys.readouterr().out)
-    assert result["record"]["capability_id"] == "daily_bars"
-    assert calls == [frozenset({CoverageCell("daily_bars", date(2024, 1, 2), "AAA")})]
+    assert result["record"]["capability_id"] == "spot-bar"
+    assert calls == [frozenset({CoverageCell("spot-bar", date(2024, 1, 2), "AAA")})]
     assert (tmp_path / result["root"] / "receipt.json").exists()
 
 
@@ -46,7 +46,7 @@ def test_private_layout_option_is_rejected_before_fetch(monkeypatch):
                 "--provider",
                 "fixture",
                 "--capability",
-                "daily_bars",
+                "spot-bar",
                 "--cells",
                 "[]",
                 "--layout",
@@ -74,7 +74,7 @@ def test_partial_ingest_fails_without_second_fetch(tmp_path, monkeypatch, capsys
             "--provider",
             "fixture",
             "--capability",
-            "daily_bars",
+            "spot-bar",
             "--cells",
             '[{"day":"2024-01-02","symbol":"AAA"},{"day":"2024-01-03","symbol":"AAA"}]',
         ]
@@ -96,7 +96,7 @@ def test_ingest_cache_registers_revision(tmp_path, monkeypatch, capsys):
                 "--provider",
                 "fixture",
                 "--capability",
-                "daily_bars",
+                "spot-bar",
                 "--cells",
                 '[{"day":"2024-01-02","symbol":"AAA"}]',
                 "--cache",
@@ -138,11 +138,11 @@ def build(*, root, mapping):
     if not isinstance(root, str) or not isinstance(mapping, dict):
         raise ValueError("invalid source settings")
     def fetch(cells):
-        return [{"day": c.day, "symbol": c.symbol, "close": 4.0} for c in cells]
-    return RowProviderSpec("fixture", "daily_bars", ("close",), ("close",),
-        lambda row: CoverageCell("daily_bars", row["day"], row["symbol"]), fetch,
+        return [{"day": c.day, "symbol": c.symbol, "close": 4.0, "known_at": c.day.isoformat() + "T00:00:00Z"} for c in cells]
+    return RowProviderSpec("fixture", "spot-bar", ("close",), ("close",),
+        lambda row: CoverageCell("spot-bar", row["day"], row["symbol"]), fetch,
         cache_default=False, source_identity=root + ":" + mapping["A"])
-factory = RowProviderFactory("fixture", "daily_bars", build)
+factory = RowProviderFactory("fixture", "spot-bar", build)
 DAL_PROVIDERS = {"fixture": factory}
 """)
     metadata = tmp_path / "fixture_plugin-1.0.dist-info"
@@ -175,7 +175,7 @@ DAL_PROVIDERS = {"fixture": factory}
                 "--provider",
                 "fixture",
                 "--capability",
-                "daily_bars",
+                "spot-bar",
                 "--source-data",
                 str(config),
                 "--cells",
@@ -185,11 +185,11 @@ DAL_PROVIDERS = {"fixture": factory}
         == 0
     )
     assert json.loads(capsys.readouterr().out)["record"]["source"] == "local:code"
-    with pytest.raises(Exception, match="fixture.*daily_bars.*unknown"):
+    with pytest.raises(Exception, match="fixture.*spot-bar.*unknown"):
         discover(
             "fixture", provider_settings={"fixture": {"root": "local", "mapping": {}, "unknown": 1}}
         )
-    with pytest.raises(Exception, match="fixture.*daily_bars.*root"):
+    with pytest.raises(Exception, match="fixture.*spot-bar.*root"):
         discover("fixture", provider_settings={"fixture": {"root": 2, "mapping": {}}})
 
 
@@ -204,7 +204,7 @@ def test_cache_conflict_stops_before_discovery(tmp_path, monkeypatch, capsys):
                 "--provider",
                 "fixture",
                 "--capability",
-                "daily_bars",
+                "spot-bar",
                 "--cells",
                 '[{"day":"2024-01-02","symbol":"AAA"}]',
                 "--cache",

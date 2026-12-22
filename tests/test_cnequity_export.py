@@ -81,3 +81,44 @@ def test_futures_export_preserves_source_fields(
     row = pq.read_table(root / record.files[0].path).to_pylist()[0]
     assert row["open_interest"] == 0
     assert row["settle"] == 3.5 and row["pre_settle"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("dataset", "replacement"),
+    [
+        ("index_constituents", "index-constituents"),
+        ("index_bars", "spot-bar"),
+        ("daily_bars", "spot-bar"),
+        ("trading_calendar", "trading-calendar"),
+    ],
+)
+def test_raw_dataset_direct_export_keeps_identity_but_dal_publication_refuses(
+    cne, tmp_path, monkeypatch, dataset, replacement
+):
+    from joseph_dal import verify_revision
+    from joseph_dal.publish import publish_revision
+
+    lake = default_lake()
+    if dataset in ("index_bars", "daily_bars"):
+        lake["datasets"][dataset] = {"mode": "by_date", "dates": ["2024-02-01"]}
+    provider = CnequityProvider(cne_bin=cne(lake), source_version="0.25.0")
+    day = date(2024, 2, 1)
+    window = Window(start=day, end=day) if dataset != "index_constituents" else None
+    root = tmp_path / "raw"
+    record = provider.export(dataset, window, root)
+    assert record.capability_id == dataset
+    assert record.schema_version == "cne-contract-0.25.0"
+    assert record == type(record).model_validate_json(
+        (root / f"{dataset}.revision.json").read_text()
+    )
+    verify_revision(root, record)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("retired publication attempted a source export")
+
+    monkeypatch.setattr(provider, "export", forbidden)
+    with pytest.raises(ValueError, match=replacement):
+        publish_revision(
+            provider, dataset, window, tmp_path / "publication", receipt_name="receipt.json"
+        )
+    assert not (tmp_path / "publication").exists()

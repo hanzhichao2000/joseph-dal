@@ -6,6 +6,7 @@ import pytest
 from joseph_api import AuthDeclaration, AuthSource
 
 from joseph_dal import discover_providers
+from joseph_dal.coverage import CoverageCell
 from joseph_dal.journal import RequestJournal
 
 
@@ -352,3 +353,53 @@ def test_outcome_records_never_carry_auth_source(tmp_path):
     path.write_text(json.dumps(ASKED) + "\n" + json.dumps(outcome) + "\n")
     with pytest.raises(ValueError):
         RequestJournal(path).events()
+
+
+@pytest.mark.parametrize("capability", ["spot-bar-minute", "future-bar-minute", "index-bar-minute"])
+@pytest.mark.parametrize("verified", [[], [5], [1, 5]])
+def test_minute_journal_preserves_interval_identity(tmp_path, capability, verified):
+    path = tmp_path / "events"
+    cells = [CoverageCell(capability, date(2024, 1, 2), "ABC", n) for n in (1, 5)]
+    RequestJournal(path).asked("run", "req", cells)
+    with pytest.raises(ValueError, match="not requested"):
+        RequestJournal(path).outcome(
+            "run", "req", [CoverageCell(capability, cells[0].day, "ABC", 15)]
+        )
+    RequestJournal(path).outcome("run", "req", [c for c in cells if c.interval in verified])
+    asked, outcome = RequestJournal(path).events()
+    assert [c["interval"] for c in asked["cells"]] == [1, 5]
+    assert [c["interval"] for c in outcome["observed_cells"]] == verified
+    assert [c["interval"] for c in outcome["missing_cells"]] == [
+        n for n in (1, 5) if n not in verified
+    ]
+
+
+def test_old_minute_journal_does_not_infer_interval(tmp_path):
+    path = tmp_path / "events"
+    cell = {"capability_id": "spot-bar-minute", "day": None, "symbol": "ABC"}
+    old = {"type": "asked", "run_id": "run", "request_id": "req", "cells": [cell]}
+    path.write_text(json.dumps(old) + "\n")
+    journal = RequestJournal(path)
+    assert journal.events() == [old]
+    with pytest.raises(ValueError, match="not requested"):
+        journal.outcome("run", "req", [CoverageCell("spot-bar-minute", None, "ABC", 5)])
+    journal.outcome("run", "req", [])
+    assert journal.events()[-1]["missing_cells"] == [cell]
+
+
+@pytest.mark.parametrize(
+    ("capability", "interval"),
+    [("spot-bar-minute", n) for n in (True, False, 0, -1, 1.5, "5", None)] + [("spot-bar", 5)],
+)
+def test_journal_rejects_invalid_interval_on_write_and_read(tmp_path, capability, interval):
+    from types import SimpleNamespace
+
+    path = tmp_path / "events"
+    journal = RequestJournal(path)
+    cell = {"capability_id": capability, "day": None, "symbol": "ABC", "interval": interval}
+    with pytest.raises(ValueError, match="interval"):
+        journal.asked("run", "req", [SimpleNamespace(**cell)])
+    record = {"type": "asked", "run_id": "run", "request_id": "req", "cells": [cell]}
+    path.write_text(json.dumps(record) + "\n")
+    with pytest.raises(ValueError, match="interval"):
+        journal.events()

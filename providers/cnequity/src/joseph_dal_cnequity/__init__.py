@@ -28,16 +28,20 @@ import pyarrow.parquet as pq
 from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
 
 from joseph_dal import verify_revision
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
 from joseph_dal.protocols import CapabilityDeclaration, ReplayPolicy, Transport, Window
 from joseph_dal.verify import admit_receipt_file
 
 from .coverage import extract_coverage
-from .daily_batch import CnequityDailyBatchProvider
-from .derived_file import DerivedDailyBarsProvider, ExperimentalExecutionCostsProvider
+from .daily_batch import CnequityDailyBatchProvider as CnequityDailyBatchProvider
+from .derived_file import DerivedDailyBarsProvider as DerivedDailyBarsProvider
+from .derived_file import ExperimentalExecutionCostsProvider
 from .etf import ETF_CAPABILITY, ETF_SCHEMA, EtfBundleConfig, stage_etf_bundle
 from .etf_replay import CnequityEtfDecoder
 from .futures import CnequityFuturesBatchProvider
-from .index_constituents import CnequityIndexConstituentsProvider
+from .index_constituents import (
+    CnequityIndexConstituentsProvider as CnequityIndexConstituentsProvider,
+)
 
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
 _CALENDAR = "trading_calendar"
@@ -166,19 +170,8 @@ class CnequityCalendarBatchProvider:
             yield (
                 CoverageCell(capability, day, None),
                 timestamp,
-                {**row, "day": day, "timestamp": timestamp},
+                {**row, "day": day, "timestamp": timestamp, "availability_basis": "assumed"},
             )
-
-
-DAL_PROVIDERS = {
-    "derived_daily_bars": DerivedDailyBarsProvider,
-    "experimental_execution_costs": ExperimentalExecutionCostsProvider,
-    "cnequity_calendar": CnequityCalendarBatchProvider,
-    "cnequity_daily": CnequityDailyBatchProvider,
-    "cnequity_etf": CnequityEtfBatchProvider,
-    "cnequity_futures": CnequityFuturesBatchProvider,
-    "cnequity_index_constituents": CnequityIndexConstituentsProvider,
-}
 
 
 class CnequityProvider:
@@ -206,8 +199,10 @@ class CnequityProvider:
         excluded: set[tuple[str, date]] | None = None,
     ) -> list[dict[str, Any]]:
         """Read exact sessions. Exclude only caller-verified listing gaps and halts."""
+        from joseph_dal.batch import select_preflight
         from joseph_dal.coverage import CoverageCell
-        from joseph_dal.preflight_cache import cached_preflight
+        from joseph_dal.row_registration import register_row_provider
+        from joseph_dal.schemas import default_registry
 
         from .daily import DailySource
 
@@ -219,7 +214,7 @@ class CnequityProvider:
         ):
             raise ValueError("Expected distinct symbols and explicit trading dates")
         demand = {
-            CoverageCell("daily_bars", day, symbol)
+            CoverageCell("spot-bar", day, symbol)
             for symbol in symbols
             for day in days
             if not excluded or (symbol, day) not in excluded
@@ -227,12 +222,27 @@ class CnequityProvider:
         if not demand:
             raise ValueError("Empty daily demand")
         reader = DailySource(self, Path(cache_dir), self._cne_bin, days)
-        result = cached_preflight(demand, reader, reader.revisions)
+        registration = register_row_provider(reader.row_spec(), registry=default_registry())
+        _, result = select_preflight(
+            demand,
+            [registration.provider_id],
+            {registration.provider_id: registration},
+            work_dir=reader.work_dir / "work",
+            cache_dir=reader.cache_dir,
+            persist_manifest=False,
+        )
         rows = [
-            row
+            {
+                "symbol": cell.symbol,
+                "date": cell.day.isoformat(),
+                "close": row["close"],
+                "volume": row["volume"],
+                "revision_id": reader.revision_id,
+            }
             for part in result.revisions
-            for cell, row in reader.rows(part.revision)
-            if cell in part.scope
+            for cell, _, row in registration.provider.iter_events_scoped(
+                part.revision, "spot-bar", cells=part.scope
+            )
         ]
         return sorted(rows, key=lambda row: (row["symbol"], row["date"]))
 
@@ -257,6 +267,7 @@ class CnequityProvider:
                 derived_from=spec.derived_from,
             )
             for name, spec in _DATASETS.items()
+            if CANONICAL_CAPABILITY_IDS.get(name, name) == name
         )
         if self._etf_bundle is None:
             return legacy
@@ -565,3 +576,22 @@ def load_receipt(path: Path) -> RevisionRecord:
 
 
 __all__ = ["CnequityProvider", "CoverageError", "DatasetSpec", "EtfBundleConfig", "load_receipt"]
+
+
+# Historical provider IDs resolve to pin-verified, read-only canonical adapters.
+from .legacy_adapter import (
+    calendar_adapter,
+    daily_adapter,
+    derived_daily_adapter,
+    index_constituents_adapter,
+)
+
+DAL_PROVIDERS = {
+    "derived_daily_bars": derived_daily_adapter().provider,
+    "experimental_execution_costs": ExperimentalExecutionCostsProvider,
+    "cnequity_calendar": calendar_adapter().provider,
+    "cnequity_daily": daily_adapter().provider,
+    "cnequity_etf": CnequityEtfBatchProvider,
+    "cnequity_futures": CnequityFuturesBatchProvider,
+    "cnequity_index_constituents": index_constituents_adapter().provider,
+}

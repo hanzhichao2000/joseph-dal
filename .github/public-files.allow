@@ -21,6 +21,7 @@ openspec/changes/publish-and-pin-daily-revisions-875/specs/pinned-dal-replay/spe
 openspec/changes/publish-and-pin-daily-revisions-875/specs/published-dal-revision/spec.md
 openspec/changes/publish-and-pin-daily-revisions-875/tasks.md
 openspec/config.yaml
+providers/cnequity/README.md
 providers/cnequity/pyproject.toml
 providers/cnequity/src/joseph_dal_cnequity/__init__.py
 providers/cnequity/src/joseph_dal_cnequity/acquisition.py
@@ -33,7 +34,10 @@ providers/cnequity/src/joseph_dal_cnequity/etf_inventory.py
 providers/cnequity/src/joseph_dal_cnequity/etf_replay.py
 providers/cnequity/src/joseph_dal_cnequity/futures.py
 providers/cnequity/src/joseph_dal_cnequity/index_constituents.py
+providers/cnequity/src/joseph_dal_cnequity/legacy_adapter.py
 providers/cnequity/src/joseph_dal_cnequity/py.typed
+providers/cnequity/src/joseph_dal_cnequity/rows.py
+providers/cnequity/tests/test_daily_rows.py
 providers/tiingo/README.md
 providers/tiingo/pyproject.toml
 providers/tiingo/src/joseph_dal_tiingo/__init__.py
@@ -46,8 +50,11 @@ pyproject.toml
 src/joseph_dal/__init__.py
 src/joseph_dal/_cache_index.py
 src/joseph_dal/_cache_store.py
+src/joseph_dal/_futures_market.py
+src/joseph_dal/_futures_selection.py
 src/joseph_dal/batch.py
 src/joseph_dal/cache_policy.py
+src/joseph_dal/capability_ids.py
 src/joseph_dal/cli.py
 src/joseph_dal/coverage.py
 src/joseph_dal/daily.py
@@ -88,8 +95,14 @@ src/joseph_dal/vectors/universe/late_correction.json
 src/joseph_dal/vectors/universe/late_reference.json
 src/joseph_dal/vectors/universe/unavailable_input.json
 src/joseph_dal/verify.py
+tests/cne_legacy_fixture.py
 tests/conftest.py
 tests/fake_cne.py
+tests/fixtures/cne-legacy/README.md
+tests/fixtures/cne-legacy/calendar-expected.json
+tests/fixtures/cne-legacy/calendar.json
+tests/fixtures/cne-legacy/daily-expected.json
+tests/fixtures/cne-legacy/daily.json
 tests/fixtures/option-revision/option_bars.coverage.json
 tests/fixtures/option-revision/option_bars.revision.json
 tests/fixtures/option-revision/option_bars/year=2023/month=11/data_0.parquet
@@ -102,6 +115,7 @@ tests/test_cache_overlap_dispatch.py
 tests/test_cache_policy.py
 tests/test_cache_requested_order.py
 tests/test_cache_retirement.py
+tests/test_capability_ids.py
 tests/test_catalog_coverage_complete.py
 tests/test_cli.py
 tests/test_cnequity_acquisition.py
@@ -112,10 +126,12 @@ tests/test_cnequity_etf_inventory.py
 tests/test_cnequity_export.py
 tests/test_cnequity_futures_stream.py
 tests/test_cnequity_index_constituents.py
+tests/test_cnequity_legacy_discovery.py
 tests/test_cnequity_preflight_integration.py
 tests/test_cnequity_publish.py
 tests/test_configured_offline_session.py
 tests/test_consumer_smoke.py
+tests/test_corporate_action.py
 tests/test_daily_inputs.py
 tests/test_daily_plugins.py
 tests/test_daily_query.py
@@ -132,6 +148,7 @@ tests/test_guard.py
 tests/test_host.py
 tests/test_host_credentials.py
 tests/test_index_constituents.py
+tests/test_index_daily_merge.py
 tests/test_ingest_cli.py
 tests/test_legacy_adapter.py
 tests/test_local.py

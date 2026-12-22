@@ -22,6 +22,7 @@ from typing import Any, cast
 
 from joseph_api import RevisionRecord
 
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, MINUTE_CAPABILITY_IDS
 from joseph_dal.coverage import Coverage, CoverageCell, coverage_gaps
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.journal import Cell, RequestJournal
@@ -56,17 +57,24 @@ class GapError(ValueError):
         super().__init__(f"uncovered cells: {self.gaps!r}")
 
 
-def _cells(cells: Iterable[CoverageCell]) -> list[dict[str, str | None]]:
+def _cells(cells: Iterable[CoverageCell]) -> list[dict[str, str | int | None]]:
     result = [
         {
             "capability_id": c.capability_id,
             "day": c.day.isoformat() if c.day else None,
             "symbol": c.symbol,
+            **({"interval": c.interval} if c.interval is not None else {}),
         }
         for c in cells
     ]
     return sorted(
-        result, key=lambda c: (c["capability_id"] or "", c["day"] or "", c["symbol"] or "")
+        result,
+        key=lambda c: (
+            c["capability_id"] or "",
+            c["day"] or "",
+            c["symbol"] or "",
+            str(c.get("interval", "")),
+        ),
     )
 
 
@@ -118,6 +126,10 @@ def _legacy_preflight(
     if on_gap not in ("dispatch", "reject"):
         raise ValueError("invalid gap policy")
     requested = frozenset(demand)
+    for cell in requested:
+        replacement = CANONICAL_CAPABILITY_IDS.get(cell.capability_id, cell.capability_id)
+        if replacement != cell.capability_id:
+            raise ValueError(f"retired capability {cell.capability_id!r}; use {replacement!r}")
     reused = tuple(pins)
     new: tuple[PinInput, ...] = ()
     gaps = set(requested)
@@ -291,7 +303,14 @@ def _check_cache_overlap(
         if callable(decoder) and getattr(provider, "_partition_digest_equivalence", False) is True:
             overlap -= _proved_overlap_cells(left, right, overlap)
         for cell in sorted(
-            overlap, key=lambda c: (c.day is not None, c.day, c.symbol is not None, c.symbol)
+            overlap,
+            key=lambda c: (
+                c.day is not None,
+                c.day,
+                c.symbol is not None,
+                c.symbol,
+                str(c.interval),
+            ),
         ):
             cells = frozenset({cell})
             with ExitStack() as stack:
@@ -355,6 +374,27 @@ def _preflight(
     requested = frozenset(demand)
     supplied = source if isinstance(source, SourceSpec) else SourceSpec(source)
     provider = supplied.source
+    row_spec = getattr(provider, "row_spec", None)
+    registration = getattr(provider, "registration", None)
+    if row_spec is None and registration is not None:
+        row_spec = getattr(registration.provider, "row_spec", None)
+    if row_spec is not None:
+        from joseph_dal.row_registration import validate_intervals
+
+        validate_intervals(row_spec, requested)
+    elif requested and next(iter(requested)).capability_id in MINUTE_CAPABILITY_IDS:
+        declaration_provider = registration.provider if registration is not None else provider
+        legacy_id = getattr(declaration_provider, "legacy_capability_id", None)
+        if legacy_id is None:
+            supported = getattr(declaration_provider, "supported_intervals", ())
+            intervals = {cell.interval for cell in requested}
+            if (
+                not isinstance(supported, tuple)
+                or any(type(value) is not int or value <= 0 for value in supported)
+                or len(intervals) != 1
+                or not intervals <= set(supported)
+            ):
+                raise ValueError(f"unsupported minute interval: {sorted(intervals, key=str)!r}")
     if getattr(provider, "single_revision", False) is True and (
         len(supplied.revisions) > 1
         or (supplied.manifest is not None and len(supplied.manifest.get("revisions", ())) > 1)
@@ -365,6 +405,10 @@ def _preflight(
     if getattr(provider, "requires_expected_record", False) and expected_record is None:
         raise ValueError("provider requires a caller expected record")
     capabilities = {cell.capability_id for cell in requested}
+    for capability in capabilities:
+        replacement = CANONICAL_CAPABILITY_IDS.get(capability, capability)
+        if replacement != capability:
+            raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     if len(capabilities) > 1:
         raise ValueError("demand capability mismatch")
     spec = SimpleNamespace(
@@ -383,7 +427,13 @@ def _preflight(
     )
 
     def check_identity(record: RevisionRecord) -> None:
-        if (record.source, record.capability_id) != (spec.source, spec.capability_id):
+        allowed_capability = (
+            getattr(provider, "legacy_capability_id", None) if expected_record is not None else None
+        )
+        if (record.source, record.capability_id) != (
+            spec.source,
+            allowed_capability or spec.capability_id,
+        ):
             raise ValueError("revision identity mismatch")
         declaration = getattr(provider, "declaration", None)
         previous = getattr(declaration, "previous_schema_version", None)
@@ -534,7 +584,11 @@ def _preflight(
                 raw_scope = row["scope"]
                 if any(
                     not isinstance(c, dict)
-                    or set(c) != {"capability_id", "day", "symbol"}
+                    or set(c)
+                    not in (
+                        {"capability_id", "day", "symbol"},
+                        {"capability_id", "day", "symbol", "interval"},
+                    )
                     or not isinstance(c["capability_id"], str)
                     or (c["day"] is not None and not isinstance(c["day"], str))
                     or (c["symbol"] is not None and not isinstance(c["symbol"], str))
@@ -546,6 +600,7 @@ def _preflight(
                         c["capability_id"],
                         date.fromisoformat(c["day"]) if c["day"] else None,
                         c["symbol"],
+                        c.get("interval"),
                     )
                     for c in raw_scope
                 )

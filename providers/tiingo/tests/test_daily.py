@@ -92,7 +92,7 @@ def test_discovery_and_missing_credentials(monkeypatch, tmp_path):
         lambda group: [SimpleNamespace(name="tiingo", load=lambda: TiingoProvider)],
     )
     provider = discover_providers(explicit={"token": "sentinel-secret"})["tiingo"]
-    assert provider.capabilities[0].capability_id == "daily_bars"
+    assert provider.capabilities[0].capability_id == "spot-bar"
     assert "sentinel-secret" not in repr(provider)
     with pytest.raises(ProviderDiscoveryError) as exc:
         discover_providers()

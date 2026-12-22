@@ -713,3 +713,182 @@ def test_open_interest_requires_traded_previous_overlap_and_visible_data():
         interest_window({FRI: edit_bar(data, 2, known_at=data.cutoff + timedelta(seconds=1))})
     with pytest.raises(ValueError, match="previous_close"):
         continuous_window([FRI], {FRI: data}, 1, open_interest_min_days=15)
+
+
+def test_shared_reported_ranking_preserves_distinct_tie_policies():
+    from joseph_dal.futures_universe import _ranked
+
+    candidates = [
+        {"symbol": "A1", "maturity_date": NEAR.expiry, "amount": 200},
+        {"symbol": "A2", "maturity_date": FAR.expiry, "amount": 200},
+    ]
+    assert _ranked(candidates, "$", "reported")[0]["symbol"] == "A1"
+    with pytest.raises(RankedFuturesError, match="tied_rank"):
+        rank_turnover(market(amounts=(200, 200)), 1)
+    candidates[1]["amount"] = 300
+    assert (
+        _ranked(candidates, "$", "reported")[0]["symbol"]
+        == rank_turnover(market(amounts=(200, 300)), 1).symbol
+    )
+
+
+def test_filter_ranked_window_uses_admitted_rows_and_preserves_missing_rules():
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    data = market()
+    catalog = [
+        {
+            "symbol": c.symbol,
+            "product": "A",
+            "day": FRI,
+            "listing_date": c.listed,
+            "maturity_date": c.expiry,
+            "known_at": data.cutoff,
+        }
+        for c in data.roster
+    ]
+    rows = [dict(asdict(bar), product="A") for bar in data.bars]
+    kwargs = {
+        "contract_day_rows": rows,
+        "contract_catalog_rows": {FRI: catalog},
+        "cutoffs": {FRI: data.cutoff},
+        "rule": "raw",
+    }
+    result = FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
+    assert result.physical_bar.symbol == rank_turnover(data, 1).symbol
+    kwargs["contract_day_rows"] = rows[:1]
+    with pytest.raises(RankedFuturesError, match="missing_bar"):
+        FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
+    kwargs["contract_day_rows"] = [dict(row, amount=200) for row in rows]
+    with pytest.raises(RankedFuturesError, match="tied_rank"):
+        FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
+
+
+def test_ranked_window_checks_each_historical_cutoff():
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    first, last = market(FRI), market(MON)
+    catalog = {
+        data.day: [
+            {
+                "symbol": c.symbol,
+                "product": "A",
+                "day": data.day,
+                "listing_date": c.listed,
+                "maturity_date": c.expiry,
+                "known_at": data.cutoff,
+            }
+            for c in data.roster
+        ]
+        for data in (first, last)
+    }
+    rows = [dict(asdict(bar), product="A") for data in (first, last) for bar in data.bars]
+    rows[0]["availability"] = {"amount": first.cutoff + timedelta(hours=1)}
+    with pytest.raises(RankedFuturesError, match="late"):
+        FuturesUniverseFilter().ranked_window(
+            [FRI, MON],
+            "A$1",
+            contract_day_rows=rows,
+            contract_catalog_rows=catalog,
+            cutoffs={FRI: first.cutoff, MON: last.cutoff},
+            rule="raw",
+        )
+
+
+def test_ranked_window_has_no_provider_or_publication_side_effects(monkeypatch, tmp_path):
+    import importlib
+
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unexpected side effect")
+
+    for module, name in (
+        ("batch", "discover_batch_providers"),
+        ("publish", "publish_revision"),
+        ("preflight", "preflight"),
+        ("memory_batch", "admit_memory"),
+        ("streaming", "open_stream"),
+        ("host", "locate"),
+    ):
+        monkeypatch.setattr(importlib.import_module(f"joseph_dal.{module}"), name, forbidden)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    data = market()
+    catalog = [
+        {
+            "symbol": c.symbol,
+            "product": "A",
+            "day": FRI,
+            "listing_date": c.listed,
+            "maturity_date": c.expiry,
+            "known_at": data.cutoff,
+        }
+        for c in data.roster
+    ]
+    result = FuturesUniverseFilter().ranked_window(
+        [FRI],
+        "A$1",
+        contract_day_rows=[dict(asdict(b), product="A") for b in data.bars],
+        contract_catalog_rows={FRI: catalog},
+        cutoffs={FRI: data.cutoff},
+        rule="raw",
+    )
+    assert result.physical_bar.symbol == "A1"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_ranked_window_requires_each_session_cutoff():
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    with pytest.raises(RankedFuturesError, match="invalid_cutoff"):
+        FuturesUniverseFilter().ranked_window(
+            [FRI], "A$1", contract_day_rows=[], contract_catalog_rows={}, cutoffs={}, rule="raw"
+        )
+
+
+def test_ranked_window_rejects_estimated_amount_and_late_field_clock():
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    data = market()
+    catalog = [
+        {
+            "symbol": c.symbol,
+            "product": "A",
+            "day": FRI,
+            "listing_date": c.listed,
+            "maturity_date": c.expiry,
+            "known_at": data.cutoff,
+        }
+        for c in data.roster
+    ]
+    rows = [dict(asdict(bar), product="A") for bar in data.bars]
+    kwargs = {
+        "contract_day_rows": rows,
+        "contract_catalog_rows": {FRI: catalog},
+        "cutoffs": {FRI: data.cutoff},
+        "rule": "raw",
+    }
+    rows[0]["amount_basis"] = "estimated"
+    with pytest.raises(RankedFuturesError, match="invalid_amount_basis"):
+        FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
+    rows[0]["amount_basis"] = "vendor_reported"
+    rows[0]["availability"] = {"amount": data.cutoff}
+    rows[0]["field_known_at"] = {"amount": data.cutoff + timedelta(hours=1)}
+    with pytest.raises(RankedFuturesError, match="late"):
+        FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
+    rows[0]["field_known_at"] = {"amount": data.cutoff}
+    result = FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
+    assert result.contract_mappings[FRI].products == {"A1": "A", "A2": "A"}
+    assert len(result.contract_mappings[FRI].source_digest) == 64
+
+
+def test_point_in_time_window_retains_validated_mapping_digest():
+    data = market()
+    mapping = ranked_futures.ContractMapping(
+        {contract.symbol: data.product for contract in data.roster}, data.cutoff, "b" * 64
+    )
+    result = ranked_futures.point_in_time_window(
+        [FRI], {FRI: data}, 1, rule="raw", contract_products={FRI: mapping}
+    )
+    assert result.contract_mappings[FRI] is mapping
+    assert result.contract_mappings[FRI].source_digest == "b" * 64

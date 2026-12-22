@@ -34,13 +34,27 @@ def test_dataset_table_pins_modes_coverage_and_derivation(
     start: date | None,
     derived: tuple[str, ...] | None,
 ) -> None:
+    from joseph_dal_cnequity import _DATASETS
+
+    from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
+
     provider = CnequityProvider(cne_bin=cne(default_lake()))
     caps = {c.capability_id: c for c in provider.capabilities}
-    assert set(caps) == {row[0] for row in DATASET_EXPECTATIONS}
-    assert caps[name].history_mode == mode
-    assert caps[name].coverage_start == start
-    assert caps[name].derived_from == derived
-    assert caps[name].window_limits is None
+    publishable = {
+        row[0]
+        for row in DATASET_EXPECTATIONS
+        if CANONICAL_CAPABILITY_IDS.get(row[0], row[0]) == row[0]
+    }
+    assert set(caps) == publishable
+    assert set(_DATASETS) == {row[0] for row in DATASET_EXPECTATIONS}
+    assert _DATASETS[name].mode == mode
+    assert _DATASETS[name].coverage_start == start
+    assert _DATASETS[name].derived_from == derived
+    if name in publishable:
+        assert caps[name].history_mode == mode
+        assert caps[name].coverage_start == start
+        assert caps[name].derived_from == derived
+        assert caps[name].window_limits is None
 
 
 def test_window_before_coverage_start_is_refused_before_any_lake_call(

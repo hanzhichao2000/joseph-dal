@@ -18,7 +18,7 @@ from joseph_dal import (
 from joseph_dal.preflight import GapError
 
 DECLARATION = CapabilityDeclaration(
-    capability_id="daily_bars",
+    capability_id="spot-bar",
     source="fake",
     schema_version="fake-memory-v1",
     history_mode="by_date",
@@ -39,7 +39,7 @@ class FakeSource:
 
 
 def _cells(*days, symbol="X"):
-    return frozenset(CoverageCell("daily_bars", day, symbol) for day in days)
+    return frozenset(CoverageCell("spot-bar", day, symbol) for day in days)
 
 
 def _close(day):
@@ -53,8 +53,8 @@ def _row(day, symbol="X", close=10.0):
 def test_complete_demand_yields_ordered_events_and_a_digest_only_record(tmp_path):
     source = FakeSource(
         [
-            (CoverageCell("daily_bars", B, "X"), _close(B), _row(B, close=11.0)),
-            (CoverageCell("daily_bars", A, "X"), _close(A), _row(A)),
+            (CoverageCell("spot-bar", B, "X"), _close(B), _row(B, close=11.0)),
+            (CoverageCell("spot-bar", A, "X"), _close(A), _row(A)),
         ]
     )
     result = admit_memory(_cells(A, B), source)
@@ -79,8 +79,8 @@ def test_complete_demand_yields_ordered_events_and_a_digest_only_record(tmp_path
             _cells(A, B),
             FakeSource(
                 [
-                    (CoverageCell("daily_bars", A, "X"), _close(A), _row(A, close=9.0)),
-                    (CoverageCell("daily_bars", B, "X"), _close(B), _row(B, close=11.0)),
+                    (CoverageCell("spot-bar", A, "X"), _close(A), _row(A, close=9.0)),
+                    (CoverageCell("spot-bar", B, "X"), _close(B), _row(B, close=11.0)),
                 ]
             ),
         )
@@ -91,7 +91,7 @@ def test_complete_demand_yields_ordered_events_and_a_digest_only_record(tmp_path
 
 
 def test_missing_cell_reports_a_gap_like_file_preflight():
-    source = FakeSource([(CoverageCell("daily_bars", A, "X"), _close(A), _row(A))])
+    source = FakeSource([(CoverageCell("spot-bar", A, "X"), _close(A), _row(A))])
     with pytest.raises(GapError) as error:
         admit_memory(_cells(A, B), source)
     assert error.value.gaps == _cells(B)
@@ -102,29 +102,29 @@ def test_missing_cell_reports_a_gap_like_file_preflight():
     [
         (
             [
-                (CoverageCell("daily_bars", A, "X"), _close(A), _row(A)),
-                (CoverageCell("daily_bars", A, "X"), _close(A), _row(A)),
+                (CoverageCell("spot-bar", A, "X"), _close(A), _row(A)),
+                (CoverageCell("spot-bar", A, "X"), _close(A), _row(A)),
             ],
             _cells(A),
             "duplicate",
         ),
         (
-            [(CoverageCell("daily_bars", A, "Y"), _close(A), _row(A, "Y"))],
+            [(CoverageCell("spot-bar", A, "Y"), _close(A), _row(A, "Y"))],
             _cells(A),
             "undemanded",
         ),
         (
-            [(CoverageCell("daily_bars", A, "X"), datetime(2024, 1, 2, 21), _row(A))],
+            [(CoverageCell("spot-bar", A, "X"), datetime(2024, 1, 2, 21), _row(A))],
             _cells(A),
             "UTC",
         ),
         (
-            [(CoverageCell("daily_bars", A, "X"), _close(A), _row(A, symbol="Y"))],
+            [(CoverageCell("spot-bar", A, "X"), _close(A), _row(A, symbol="Y"))],
             _cells(A),
             "symbol",
         ),
         (
-            [(CoverageCell("daily_bars", A, "X"), _close(A), _row(B))],
+            [(CoverageCell("spot-bar", A, "X"), _close(A), _row(B))],
             _cells(A),
             "date",
         ),
@@ -147,7 +147,7 @@ def test_empty_or_mixed_demand_is_rejected():
     with pytest.raises(ValueError, match="nonempty"):
         admit_memory(set(), FakeSource([]))
     with pytest.raises(ValueError, match="capability"):
-        admit_memory({CoverageCell("trading_calendar", A, None)}, FakeSource([]))
+        admit_memory({CoverageCell("trading-calendar", A, None)}, FakeSource([]))
 
 
 def test_discovery_refuses_an_in_memory_declaration_without_sources():

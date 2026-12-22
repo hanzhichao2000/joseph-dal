@@ -27,7 +27,7 @@ from joseph_dal.preflight import PreflightResult, SourceSpec, _cells, _preflight
 from joseph_dal.streaming import ScopedRevision, _decode_scoped
 from joseph_dal.verify import AdmittedRevision
 
-INDEX_CONSTITUENTS = "index_constituents"
+INDEX_CONSTITUENTS = "index-constituents"
 
 
 class _FrozenModel(BaseModel):

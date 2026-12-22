@@ -11,6 +11,7 @@ from typing import Protocol
 
 from joseph_api import RevisionRecord
 
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.protocols import Window
 from joseph_dal.verify import _safe_path, admit_receipt_file, verify_revision
@@ -58,6 +59,9 @@ def publish_revision(
     *,
     receipt_name: str,
 ) -> RevisionRecord:
+    replacement = CANONICAL_CAPABILITY_IDS.get(capability, capability)
+    if replacement != capability:
+        raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     if not _safe_path(receipt_name):
         raise RevisionVerificationError("unsafe revision receipt path")
     destination = Path(destination)

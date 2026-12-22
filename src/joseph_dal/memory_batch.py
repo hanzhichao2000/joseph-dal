@@ -80,6 +80,7 @@ def _canonical(cell: CoverageCell, stamp: datetime, row: Mapping[str, Any]) -> s
         "capability_id": cell.capability_id,
         "day": cell.day.isoformat() if cell.day else None,
         "symbol": cell.symbol,
+        **({"interval": cell.interval} if cell.interval is not None else {}),
         "timestamp": stamp.isoformat(),
         "row": dict(row),
     }
@@ -129,6 +130,10 @@ def admit_memory(demand: Iterable[CoverageCell], source: MemorySource) -> Memory
         raise ValueError("memory admission requires a nonempty demand")
     declaration = source.declaration
     capability = declaration.capability_id
+    if capability == "corporate-action":
+        raise ValueError(
+            "corporate-action requires a cutoff-aware revision reader; in-memory admission is unavailable"
+        )
     if any(cell.capability_id != capability for cell in requested):
         raise ValueError("demand capability mismatch")
     availability = getattr(source, "availability", None)
@@ -152,7 +157,7 @@ def admit_memory(demand: Iterable[CoverageCell], source: MemorySource) -> Memory
         raise ValueError("invalid empty coverage")
     if missing := requested - seen - empty:
         raise GapError(missing)
-    collected.sort(key=lambda item: (item[0], item[1], item[2].day))
+    collected.sort(key=lambda item: (item[0], item[1], item[2].day, str(item[2].interval)))
     rows = tuple(
         (
             stamp,
@@ -198,17 +203,24 @@ def admit_memory(demand: Iterable[CoverageCell], source: MemorySource) -> Memory
     return MemoryPreflight((revision,), [], manifest, frozenset(), rows)
 
 
-def _cells(cells: Iterable[CoverageCell]) -> list[dict[str, str | None]]:
+def _cells(cells: Iterable[CoverageCell]) -> list[dict[str, str | int | None]]:
+    result = [
+        {
+            "capability_id": cell.capability_id,
+            "day": cell.day.isoformat() if cell.day else None,
+            "symbol": cell.symbol,
+            **({"interval": cell.interval} if cell.interval is not None else {}),
+        }
+        for cell in cells
+    ]
     return sorted(
-        (
-            {
-                "capability_id": cell.capability_id,
-                "day": cell.day.isoformat() if cell.day else None,
-                "symbol": cell.symbol,
-            }
-            for cell in cells
+        result,
+        key=lambda row: (
+            str(row["capability_id"] or ""),
+            str(row["day"] or ""),
+            str(row["symbol"] or ""),
+            str(row.get("interval", "")),
         ),
-        key=lambda row: (row["capability_id"] or "", row["day"] or "", row["symbol"] or ""),
     )
 
 

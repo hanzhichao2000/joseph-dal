@@ -12,27 +12,35 @@ from joseph_dal.schemas import default_registry
 from joseph_dal.verify import admit_receipt_file
 
 SHARED = (
-    "contract-day",
-    "contract-catalog",
-    "trading_calendar",
+    "future-bar",
+    "future-contract-catalog",
+    "trading-calendar",
     "execution-costs",
     "contract-observation",
-    "contract-bars-5m",
-    "index-bars-5m",
+    "future-bar-minute",
+    "spot-bar-minute",
 )
 CATALOG = Path(__file__).parents[1] / "docs" / "provider-contracts" / "capability-schemas.md"
 
 
 def test_registry_owns_one_schema_per_shared_capability():
     registry = default_registry()
-    for capability in (*SHARED, "daily_bars", "local-daily"):
+    for capability in (*SHARED, "spot-bar", "customized-data"):
         assert registry.for_capability(capability).capability_id == capability
+    assert registry.for_capability("spot-bar-minute").capability_id == "spot-bar-minute"
+    assert "index-bar-minute" not in registry
     with pytest.raises(RowProviderError, match="already has a DAL schema"):
         registry.register(schemas.CONTRACT_DAY)
 
 
+def test_existing_spot_v1_field_clocks_remain_unchanged():
+    schema = default_registry().for_capability("spot-bar")
+    assert schema.schema_version == "1"
+    assert schema.pit_fields == ("close", "adj_close", "amount")
+
+
 def test_contract_day_carries_point_in_time_amount_and_its_basis():
-    schema = default_registry().for_capability("contract-day")
+    schema = default_registry().for_capability("future-bar")
     assert {"amount", "amount_basis", "amount_derived_from"} <= set(schema.fields)
     assert {"amount", "multiplier", "margin_rate"} <= set(schema.pit_fields)
     assert schemas.AMOUNT_BASES == ("vendor_reported", "estimated")
@@ -58,7 +66,7 @@ def test_catalog_states_amount_basis_estimator_and_exclusion_rule():
 
 
 def test_contract_day_fields_and_pit_fields_are_pinned():
-    schema = default_registry().for_capability("contract-day")
+    schema = default_registry().for_capability("future-bar")
     assert schema.schema_version == "1"
     assert schema.fields == (
         "product",
@@ -98,10 +106,10 @@ def test_contract_day_fields_and_pit_fields_are_pinned():
 
 def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
     registry = default_registry()
-    schema = registry.for_capability("contract-day")
+    schema = registry.for_capability("future-bar")
     spec = RowProviderSpec(
         provider_id="fixture",
-        capability_id="contract-day",
+        capability_id="future-bar",
         fields=(
             "close",
             "amount",
@@ -114,7 +122,7 @@ def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
         ),
         pit_fields=("close", "amount"),
         cell_key=lambda row: CoverageCell(
-            "contract-day", date.fromisoformat(row["day"]), row["symbol"]
+            "future-bar", date.fromisoformat(row["day"]), row["symbol"]
         ),
         fetch=lambda cells: (),
     )
@@ -167,9 +175,7 @@ def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
                 conditional_fields=schema.conditional_fields,
             )
 
-    record = publish_revision(
-        Export(), "contract-day", None, tmp_path / "rev", receipt_name="r.json"
-    )
+    record = publish_revision(Export(), "future-bar", None, tmp_path / "rev", receipt_name="r.json")
     revision = admit_receipt_file(tmp_path / "rev", "r.json", record)
     seen = {cell.day.isoformat(): row for cell, _, row in iter_rows(revision, spec=spec)}
     assert {day: (row.get("missing") or []) for day, row in seen.items()} == {

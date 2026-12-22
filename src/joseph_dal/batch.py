@@ -26,6 +26,11 @@ from joseph_dal._cache_store import (
     retire_corrupt,
 )
 from joseph_dal.cache_policy import check_uncached_features, resolve_cache_policy
+from joseph_dal.capability_ids import (
+    CANONICAL_CAPABILITY_IDS,
+    LEGACY_EXPLICIT_MINUTE_IDS,
+    LEGACY_MINUTE_INTERVALS,
+)
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -412,6 +417,11 @@ def discover_batch_providers(
         ):
             raise ProviderDiscoveryError(f"provider {name!r} has invalid in-memory declaration")
         for item in capabilities:
+            canonical = CANONICAL_CAPABILITY_IDS.get(item.capability_id, item.capability_id)
+            if canonical != item.capability_id and not getattr(provider, "legacy_adapter", None):
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} declares retired capability {item.capability_id!r}; use {canonical!r}"
+                )
             if item.projected_from is not None and (
                 not item.projected_from
                 or any(not upstream.strip() for upstream in item.projected_from)
@@ -530,6 +540,10 @@ class _BatchSource:
     @property
     def legacy_adapter(self) -> dict[str, str] | None:
         return getattr(self.registration.provider, "legacy_adapter", None)
+
+    @property
+    def legacy_capability_id(self) -> str | None:
+        return getattr(self.registration.provider, "legacy_capability_id", None)
 
     @property
     def single_revision(self) -> bool:
@@ -679,7 +693,21 @@ class _BatchSource:
             has_manifest = any(f.path == _MANIFEST_PATH for f in revision.record.files)
             if has_manifest or self.legacy_adapter is None:
                 manifest = read_partition_manifest(revision)
-                if not value <= manifest.empty_cells:
+                proven = manifest.empty_cells
+                if self.legacy_adapter is not None and self.legacy_capability_id:
+                    interval = LEGACY_MINUTE_INTERVALS.get(self.legacy_capability_id)
+                    proven = frozenset(
+                        CoverageCell(
+                            self.declaration.capability_id,
+                            cell.day,
+                            cell.symbol,
+                            cell.interval
+                            if self.legacy_capability_id in LEGACY_EXPLICIT_MINUTE_IDS
+                            else interval,
+                        )
+                        for cell in proven
+                    )
+                if not value <= proven:
                     raise ValueError("invalid empty coverage proof")
             return value
         except Exception as exc:  # noqa: BLE001
@@ -839,6 +867,9 @@ def select_preflight(
         cache_dir = resolve_cache_root(cache_dir)
 
     capability = next(iter(capabilities))
+    replacement = CANONICAL_CAPABILITY_IDS.get(capability, capability)
+    if replacement != capability:
+        raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     last_gap = requested
     for provider_id in provider_ids:
         registration = providers[provider_id]
@@ -878,6 +909,8 @@ def select_preflight(
                     declaration,
                     registration.provider.row_conditional_fields,
                     registration.provider.row_covered_empty,
+                    registration.provider.row_optional_pit_fields,
+                    registration.provider.row_schema_fields,
                 )
             try:
                 admitted = admit_memory(requested, source_rows)

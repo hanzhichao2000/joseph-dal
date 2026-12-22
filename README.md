@@ -82,7 +82,7 @@ select a prepared root. An empty cache reports a gap and never triggers acquisit
 - For `unsupported`, run `joseph-dal daily --list` and check `installed_capabilities`.
   An unknown capability has `reason: unregistered_capability` and `suggestions`
   with a close installed name when available. A registered capability outside
-  this command has `reason: unsupported_capability`. Daily reads use `contract-day`.
+  this command has `reason: unsupported_capability`. Daily reads use `future-bar`.
   For `conflict`, verify overlapping revisions. Failures exit nonzero without
   partial rows.
 
@@ -95,10 +95,14 @@ preserved, and a field gap returns no partial rows.
 For prepared five-minute contract bars, use explicit timezone-aware inclusive bounds:
 
 ```sh
-joseph-dal bars --capability contract-bars-5m --provider "$PROVIDER" \
+joseph-dal bars --capability future-bar-minute --interval 5 --provider "$PROVIDER" \
   --product A --symbol X.A1 --start 2024-01-02T09:00:00+00:00 \
   --end 2024-01-02T11:00:00+00:00 --require-field close
 ```
+
+For `spot-bar-minute`, supply the complete exchange-qualified `--symbol`; `--product`
+is optional, and coverage and any supplied instrument must match that symbol exactly.
+Futures minute queries still require `--product`.
 
 Both bounds must use the same provider-compatible offset. They expand to their supplied local
 calendar dates for cache coverage and may span at most 367 dates; the provider's coverage dates
@@ -154,109 +158,19 @@ call for two consumers, a warm read, window expansion and a late observation.
 
 ## Rank physical futures and build price windows
 
-Use the opt-in functions in `joseph_dal.ranked_futures` on verified local data.
-They do no I/O and leave existing Universe selectors unchanged.
+Use `FuturesUniverseFilter.ranked_window` on already admitted `future-bar` and
+catalog rows grouped by session. Pass an offset-aware decision cutoff for each
+session; DAL does not infer it from the rows. Use an exchange-qualified `$1` or
+`$2` selector for reported turnover, or `%1` or `%2` with
+`open_interest_min_days` for open-interest ranking. The caller must admit complete
+rosters and verify source revisions and the calendar. Missing, late and tied inputs
+fail closed. Explicitly estimated turnover is rejected; for older rows without an
+amount basis, the caller must verify that the source amount is reported.
 
-For each product and trading session, build a `MarketDay` with the following inputs.
-
-- Supply a complete, independently verified roster of `Contract(symbol, listed, expiry)`
-  with inclusive first and last trading dates. Do not infer the roster from returned quotes.
-- Supply one `ContractBar(symbol, day, open, high, low, close, volume, amount,
-  known_at, source_digest)` per listed symbol. Use the day's reported turnover in
-  consistent units for `amount`. Supply finite values, with nonnegative volume and amount.
-- Set the offset-aware `cutoff` on the session date. Use the latest availability
-  of the relevant fields for each bar and of the complete listing for `roster_known_at`.
-  Unknown, naive and post-cutoff availability disqualify the evidence. Equality is allowed.
-- Provide the verified lowercase SHA-256 content digests of the roster and bars.
-  The caller verifies revision contents, coverage, units and clocks before construction.
-  These functions check the supplied digest format and retain the source identities.
-
-Given a mapping of session dates to those snapshots for one product and an ordered
-slice of its verified trading calendar, request either rank independently.
-
-```python
-from joseph_dal.ranked_futures import continuous_window, rank_turnover
-
-first = rank_turnover(markets[sessions[-1]], rank=1)
-second = continuous_window(sessions, markets, rank=2, allow_expiry_overlap=True)
-print(first.symbol, first.rule, first.roster_digest)
-print(second.decisions[-1].symbol, second.values[-1], second.rolls)
-```
-
-Rank 2 is the second highest reported amount regardless of maturity. A tie affecting
-the requested rank, missing session, inconsistent listing or unusable quote raises a
-`RankedFuturesError` with `day`, `reason` and, when applicable, `symbol` and `field`.
-Supply all consecutive trading sessions without gaps. Each decision retains the
-physical bar, complete roster, candidate evidence and cutoff.
-
-To audit two rosters independently of price adjustment, pass the results of
-`rank_turnover` for consecutive sessions of one product to
-`validate_listings(previous, current)`. It returns `None` on success and raises
-`RankedFuturesError` if a live contract disappears, a previously listed contract
-is missing from the earlier roster, or listing dates conflict. The caller supplies
-calendar adjacency. This check uses no overlap quotes and does not establish
-whether the window can be adjusted.
-
-At a switch from A to B, multiply only earlier OHLC by the switch day's positive
-close ratio B/A. Volume and amount stay raw. If A already expired,
-`allow_expiry_overlap=True` permits the immediately preceding session only,
-with positive closes and traded volume for both contracts. The default rejects
-that link. Each roll records both bars, the switch and overlap dates, ratio and
-whether the expiry exception was used. Later sessions cannot change the window.
-
-For rank 2 only, `allow_expiry_overlap=True, allow_main_bridge=True` also permits a
-switch without any shared session when A expires on the preceding trading session
-p and B first lists on the switch day d. Both days must have the same first-ranked
-contract H. Require positive closes and traded volume for A(p), H(p), H(d) and
-B(d), each known by that day's cutoff. Multiply earlier OHLC by
-`(B(d) / H(d)) * (H(p) / A(p))` using closes. This assigns H's return to the gap,
-which can differ from the unobservable second-rank return. It changes no physical
-selections or activity. A missing live quote still raises an error.
-
-For this exception the roll has `main_bridge=True`, `expiry_overlap=False` and
-`overlap_day=None`. Its `old_bar`, `main_previous`, `main_current` and `new_bar`
-retain all four dates, quotes, availability times and source digests. The bridge
-is disabled by default. Direct overlaps retain their original calculation.
-
-For a separate previous-close series, use
-`continuous_window(sessions, markets, rank=1, roll_basis="previous_close")`.
-At each switch this requires positive, traded closes of A and B on the preceding
-session, even if A remains live. With closes 100 and 105, followed by B closing
-at 107, the linked return is 107/105 − 1. Missing overlap fails rather than
-using the switch day's ratio. Do not enable expiry or bridge exceptions with
-this basis. The window records `roll_basis` (default `"switch_close"`), while
-each roll retains the actual overlap day. Only use adjusted prices for analysis.
-
-To rank by open interest, include `open_interest` on each `ContractBar` and pass
-`open_interest_min_days=15` to `point_in_time_window` with `rule="ratio"`.
-This selects among listed contracts with at least 15 calendar days remaining,
-by descending open interest then ascending symbol. All eligible observations
-need finite nonnegative open interest. The same source, amount and clock
-checks apply. A selected contract must have positive volume and close.
-This option uses only the previous-close basis. Pass it explicitly as
-`roll_basis="previous_close"` if using `continuous_window` directly.
-
-For a physical pair call `far_leg(result.window.decisions[-1], target_days=365,
-tolerance_days=90, min_gap_days=60)`. This selects the nearest qualifying
-expiry to the session plus 365 calendar days, then ascending symbol. It
-returns the original traded bar, or `None` if the complete roster has no
-qualifying expiry. Missing or invalid quotes raise an error. Neither helper
-establishes source authorization or calendar completeness.
-
-For point-in-time analysis use `point_in_time_window`, supplying sessions ending at
-one decision day, an explicit `rule="ratio"` or `rule="raw"`, and a dated
-`ContractMapping(products, known_at, source_digest)` for every session. The caller
-must verify that each mapping is authoritative for that day, its revision and clock,
-and that the calendar is complete; DAL checks digest format and availability and
-rejects missing or conflicting roster mappings. It cannot authenticate a source or
-find omitted sessions. Only requested dates are read. Raw retains switch jumps and
-is a diagnostic, not an adjusted series. Turnover ranking uses the switch-close rule for ratio windows.
-Recompute each historical decision window using only sessions through that decision;
-a later window's retrospectively adjusted values are not earlier signals. The output's
-`available_after` is the final cutoff; its `physical_bar` is the unadjusted selected
-contract observation, not a fill. Signals based on the cutoff cannot be used before
-it, and order timing and physical execution prices remain the caller's responsibility;
-this API does not enforce order execution.
+The result includes the physical bar, the window and per-session contract mappings.
+Ratio windows are for analysis; execution uses unadjusted prices. Recompute each
+decision using only sessions through that decision, since later adjustments cannot
+be used as earlier signals. This operation does no provider discovery or publication.
 
 ## Universe filter prototype
 
@@ -267,7 +181,7 @@ and delegates each group to `select_preflight`. Each capability's manifest and j
 `work_dir/capability-<sha256 of UTF-8 capability ID>/`, including for separate single-capability calls;
 reuse of a directory for the same capability replaces its previous manifest. Callers retain fixed and carried contract demand by
 unioning those cells. Sparse contract snapshots do not prove catalog completeness. A complete catalog
-requires an admitted `contract-catalog` revision whose provider coverage explicitly declares complete
+requires an admitted `future-contract-catalog` revision whose provider coverage explicitly declares complete
 and contains the product cell. Its `CatalogCompleteness` evidence must bind that cell, revision ID,
 content digest, and a timezone-aware availability time no later than the cutoff. Providers must derive
 this evidence from verified revision content, not caller assertions. Observation payloads must carry
@@ -842,7 +756,7 @@ atomic publication and verification. An exception reaches the caller; the publis
 remains available for an idempotent retry, which calls the callback again. Register the entry
 with the cache owner in that callback; this API does not itself maintain an index.
 
-Publish authority lineage as a separate `contract-authority` revision with a metadata file
+Publish authority lineage as a separate `future-contract-authority` revision with a metadata file
 made by `authority_lineage(records)`. `load_authority(root, receipt_name, sources,
 lineage_path=...)` admits the authority and checks every source before the caller makes a
 decision. Its `provenance()` returns a receipt and `pinned: false`. Lineage identities contain
@@ -850,6 +764,10 @@ both the content digest and a SHA-256 of the complete canonical `RevisionRecord`
 including window; whitespace in the raw receipt is not identity. The caller selects and
 admits sources, performs overlap checks, and invokes authority validation before consumption.
 Downstream integrations must record the provenance and enforce this call at the decision boundary.
+A historical `contract-authority` receipt is accepted by `validate_authority` only when the
+caller supplies its independently trusted complete `expected_record`. The original receipt and
+lineage identities remain unchanged; `load_authority` does not admit an unpinned historical
+receipt.
 
 ### File provider example
 
@@ -899,7 +817,10 @@ Each result contains symbol, ISO date, raw close and volume. Tiingo retains its
 single-mapping API and returns adjusted prices and optional actions in memory.
 CNE reads the current catalog via `cne storage inspect`, isolates cached exports
 by lake root, revision and source version, and uses DAL preflight to acquire
-missing session ranges via local export. Only verified rows count as coverage.
+missing session ranges via local export. DAL stores the admitted rows as `spot-bar`
+revisions; the source export is temporary and the new cache does not reuse the old
+plugin layout. The returned `revision_id` still names the source lake revision.
+Only verified rows count as coverage.
 For CNE a close must be finite and positive, and volume finite and nonnegative.
 Invalid values leave a gap for that requested cell, including on a warm read.
 Unrequested and explicitly excluded cells do not need valid prices or volumes.
@@ -916,12 +837,14 @@ key at midnight UTC, does not establish when the close or an action was known.
 
 ## Frozen daily securities
 
-The `joseph_dal_cnequity` plugin registers file-only `cnequity_daily` for
-`daily_bars` and `cnequity_calendar` for `trading_calendar`. Use
-`publish_daily_revision` and `publish_calendar_revision` from
-`joseph_dal_cnequity.daily_batch` to publish local inputs into separate revision
-folders. Pin each resulting `RevisionRecord` independently with the consuming
-configuration. These providers do not download data.
+Historical CNE daily and calendar revisions retain their original capability IDs.
+Read them through a configured legacy adapter with the original expected record.
+The retired `publish_daily_revision` and `publish_calendar_revision` helpers
+reject new publications. Use `joseph-dal ingest` with `cnequity_daily_rows`
+for `spot-bar` or `cnequity_calendar_rows` for `trading-calendar` and a
+[verified static source](providers/cnequity/README.md). The new row providers
+mark session labels with `availability_basis="assumed"` and omit `known_at`.
+Existing pins and verified action terms retain their original evidence.
 
 Use `verified_daily_terms(config)` to get listings, dated actions and the
 admitted daily revision record together. Coverage applies to every selected
@@ -929,7 +852,7 @@ symbol for the record window, including symbols with no events. The provider
 checks the external pin and action inventories before returning this tuple.
 The two-value `daily_terms` interface remains available.
 
-Daily publication takes a CNE lake export with the `daily_bars`, `instruments`,
+The static daily source includes a CNE lake export with the `daily_bars`, `instruments`,
 `trading_calendar`, and `trading_status` datasets, a folder of archived
 announcement pages, and two caller-supplied JSON files. The metadata file declares
 `symbols` as logical-to-native identities, `halts`, `conversions`, an explicit
@@ -947,7 +870,7 @@ gives `record`, `ex`, `cash` per unit, and `payment`. The inventory must be prep
 independently of the archived pages and conversion metadata: an empty list
 is an affirmative claim of checked coverage, not a default for missing evidence.
 
-The publisher checks archived distributions against the inventory, previous
+The CNE provider checks archived distributions against the inventory, previous
 trading-session record dates, the supplied halts, conversions, listings, and every
 expected daily bar before publishing. It also checks adjusted ex-event price moves
 against the declared tolerance. Replay verifies both the revision and the caller's
@@ -971,10 +894,10 @@ reused within the same window. A configured previous reader uses the offline set
 when that reader was registered. For published-only cache reuse, its per-revision boundary
 method determines whether an older revision is eligible. Older versions are refused by name.
 
-The registered `contract-day` amount metadata has explicit applicability rules for fields whose
+The registered `future-bar` amount metadata has explicit applicability rules for fields whose
 `None` means not applicable. Other absent or `None` fields require a `missing` diagnostic;
 a declaration alone does not establish an applicability rule. `missing` is a reserved row key; use
-`row.get("missing") or []` when reading a row. For `contract-day`, an amount requires
+`row.get("missing") or []` when reading a row. For `future-bar`, an amount requires
 `amount_basis`; an estimate additionally requires the declared input list, estimator and version,
 and `amount_exact=False`. An amount NaN is treated as missing and needs a diagnostic.
 
@@ -1023,6 +946,26 @@ from verified revision files. Callbacks are trusted local code, not a sandbox. T
 cannot acquire or publish. The index-constituents reader also validates stored row dictionaries
 as observation models before applying its existing scope and availability rules.
 
+The [capability directory](docs/provider-contracts/capability-schemas.md) lists the
+registry's canonical IDs and schema versions. `installed_support(registrations)` from
+`joseph_dal.schemas` reports declarations from the supplied discovery result, including declared
+minute intervals; it does not claim providers are installed in another environment. New
+publications and requests use those IDs.
+A `future-bar-minute` or `spot-bar-minute` `CoverageCell` requires a positive integer
+`interval` in minutes; a row provider declares its `supported_intervals` on `RowProviderSpec`.
+The provider returns the interval in each row so its `cell_key` can reproduce the requested
+`CoverageCell`. One acquisition contains a single interval. The interval is part of coverage
+and revision identity; unsupported values fail before fetch. Other capabilities reject it.
+`spot-bar-minute` keeps the full exchange-qualified symbol as the instrument identity and adds
+no asset-type dimension. New minute rows require an explicit timezone-aware availability
+`timestamp` or `known_at`; when both are supplied, `timestamp` cannot precede `known_at`
+or a supplied `bar_timestamp`. This does not change daily row timestamps or historical pins.
+For `ingest`, include `interval` in each minute cell. Legacy adapters
+retain the original receipt and map only a verified `contract-bars-5m` pin to `future-bar-minute`
+or an `index-bars-5m` pin to `spot-bar-minute`, read-only at interval 5. A verified
+`index-bar-minute` pin retains its recorded interval when read as `spot-bar-minute`.
+A historical ID cannot be used to acquire new data.
+
 Installed row sources may expose a `RowProviderFactory(provider_id, capability_id, create)`
 in `DAL_PROVIDERS` and as the matching entry point. Its provider-owned `create` callable
 accepts named source settings and returns a matching `RowProviderSpec`; it validates its own
@@ -1046,7 +989,7 @@ The reserved argument cannot be supplied in source settings.
 
 Row publication directories distinguish the source identity, capability, schema
 version, boundary and rows. Equal values from different source configurations
-can coexist. Local legacy detection skips staging directories and linked receipts.
+can coexist. Historical revisions are replayed only from explicit pins.
 The receipt binds the supplied field names. A cached revision is reusable only
 when it contains every requested field. Older revisions use their Parquet
 column names for this check.

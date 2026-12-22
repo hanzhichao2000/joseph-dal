@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from joseph_dal.batch import BatchProviderRegistration
+
 from joseph_dal.row_provider import CapabilityReview, CapabilitySchema, SchemaBump, SchemaRegistry
 
 DAILY_BARS = CapabilitySchema(
-    capability_id="daily_bars",
+    capability_id="spot-bar",
     schema_version="1",
     fields=(
         "open",
@@ -22,11 +28,39 @@ DAILY_BARS = CapabilitySchema(
         "asset_type",
     ),
     pit_fields=("close", "adj_close", "amount"),
+    optional_pit_fields=("open", "high", "low", "volume"),
+)
+
+
+CORPORATE_ACTION = CapabilitySchema(
+    capability_id="corporate-action",
+    schema_version="1",
+    fields=(
+        "event_id",
+        "event_type",
+        "publication_date",
+        "record_date",
+        "ex_date",
+        "payment_date",
+        "cash_dividend",
+        "currency",
+        "conversion_ratio",
+    ),
+    pit_fields=(
+        "event_type",
+        "publication_date",
+        "record_date",
+        "ex_date",
+        "payment_date",
+        "cash_dividend",
+        "currency",
+        "conversion_ratio",
+    ),
 )
 
 
 LOCAL_DAILY = CapabilitySchema(
-    capability_id="local-daily",
+    capability_id="customized-data",
     # v2 stores rows in DAL's partitioned layout; v1 revisions used a whole-file JSON layout.
     schema_version="local-daily-v2",
     # A researcher function chooses its own value columns, so they travel as one
@@ -45,7 +79,7 @@ AMOUNT_ESTIMATOR_VERSION = "1"
 AMOUNT_ESTIMATOR_INPUTS = ("volume", "multiplier", "high", "low", "close")
 
 CONTRACT_DAY = CapabilitySchema(
-    capability_id="contract-day",
+    capability_id="future-bar",
     schema_version="1",
     fields=(
         "product",
@@ -93,14 +127,14 @@ CONTRACT_DAY = CapabilitySchema(
 )
 
 CONTRACT_CATALOG = CapabilitySchema(
-    capability_id="contract-catalog",
+    capability_id="future-contract-catalog",
     schema_version="1",
     fields=("product", "listing_date", "maturity_date"),
     pit_fields=("product", "listing_date", "maturity_date"),
 )
 
 TRADING_CALENDAR = CapabilitySchema(
-    capability_id="trading_calendar",
+    capability_id="trading-calendar",
     schema_version="1",
     fields=("is_trading",),
     pit_fields=("is_trading",),
@@ -139,14 +173,14 @@ CONTRACT_OBSERVATION = CapabilitySchema(
 _BAR_FIELDS = ("bar_timestamp", "instrument", "open", "high", "low", "close", "volume")
 
 CONTRACT_BARS_5M = CapabilitySchema(
-    capability_id="contract-bars-5m",
+    capability_id="future-bar-minute",
     schema_version="1",
     fields=_BAR_FIELDS,
     pit_fields=("open", "high", "low", "close", "volume"),
 )
 
-INDEX_BARS_5M = CapabilitySchema(
-    capability_id="index-bars-5m",
+SPOT_BAR_MINUTE = CapabilitySchema(
+    capability_id="spot-bar-minute",
     schema_version="1",
     fields=_BAR_FIELDS,
     pit_fields=("open", "high", "low", "close", "volume"),
@@ -155,7 +189,7 @@ INDEX_BARS_5M = CapabilitySchema(
 
 # Authority rows retain per-field value, known-at and source evidence in ``fields``.
 CONTRACT_AUTHORITY = CapabilitySchema(
-    capability_id="contract-authority",
+    capability_id="future-contract-authority",
     schema_version="1",
     fields=("observed_at", "fields"),
     pit_fields=("observed_at", "fields"),
@@ -163,22 +197,15 @@ CONTRACT_AUTHORITY = CapabilitySchema(
 
 # Membership is the existing snapshot/change-series observation; absent weights need a diagnostic.
 INDEX_CONSTITUENTS = CapabilitySchema(
-    capability_id="index_constituents",
+    capability_id="index-constituents",
     schema_version="1",
     fields=("provider_code", "membership", "weights"),
     pit_fields=("membership", "weights"),
 )
 
 
-INDEX_BARS = CapabilitySchema(
-    capability_id="index_bars",
-    schema_version="1",
-    fields=("open", "high", "low", "close", "volume", "amount"),
-    pit_fields=("open", "high", "low", "close", "volume", "amount"),
-)
-
 MEMBER_POSITIONS = CapabilitySchema(
-    capability_id="futures-member-positions",
+    capability_id="future-member-positions",
     schema_version="1",
     fields=(
         "observed_at",
@@ -208,15 +235,15 @@ def default_registry() -> SchemaRegistry:
     registry.register(LOCAL_DAILY)
     for schema in (
         CONTRACT_DAY,
+        CORPORATE_ACTION,
         CONTRACT_CATALOG,
         TRADING_CALENDAR,
         EXECUTION_COSTS,
         CONTRACT_OBSERVATION,
         CONTRACT_BARS_5M,
-        INDEX_BARS_5M,
+        SPOT_BAR_MINUTE,
         CONTRACT_AUTHORITY,
         INDEX_CONSTITUENTS,
-        INDEX_BARS,
         MEMBER_POSITIONS,
     ):
         registry.register(
@@ -231,6 +258,8 @@ def default_registry() -> SchemaRegistry:
                         if schema is CONTRACT_DAY and name == "amount_basis"
                         else "required for estimated amount; otherwise not applicable"
                         if schema is CONTRACT_DAY and name in CONTRACT_DAY.conditional_fields
+                        else "known_at: actual provider-evidenced availability of this event field"
+                        if schema is CORPORATE_ACTION and name in schema.pit_fields
                         else "known_at: provider publication time for this observation"
                         if name in schema.pit_fields
                         else "availability: provided with the row at its publication time"
@@ -240,3 +269,39 @@ def default_registry() -> SchemaRegistry:
             ),
         )
     return registry
+
+
+def render_directory() -> str:
+    """Render the official capability table from the default registry."""
+    lines = ["| Capability | Version | Fields and point-in-time rules |", "| --- | --- | --- |"]
+    for schema in default_registry().schemas():
+        fields = ", ".join(
+            f"`{name}`" + (" (known_at)" if name in schema.pit_fields else " (with row)")
+            for name in schema.fields
+        )
+        lines.append(f"| `{schema.capability_id}` | `{schema.schema_version}` | {fields} |")
+    return "\n".join(lines)
+
+
+def installed_support(
+    registrations: Mapping[str, BatchProviderRegistration],
+) -> dict[str, list[dict[str, object]]]:
+    """Describe only capability declarations in the supplied discovery result."""
+    result: dict[str, list[dict[str, object]]] = {
+        schema.capability_id: [] for schema in default_registry().schemas()
+    }
+    for name, registration in sorted(registrations.items()):
+        if getattr(registration.provider, "legacy_adapter", None):
+            continue
+        row_spec = getattr(registration.provider, "row_spec", None)
+        for capability in registration.capabilities:
+            if capability not in result:
+                continue
+            item: dict[str, object] = {"provider": name}
+            intervals = getattr(row_spec, "supported_intervals", None)
+            if intervals is None:
+                intervals = getattr(registration.provider, "supported_intervals", None)
+            if intervals:
+                item["intervals"] = list(intervals)
+            result[capability].append(item)
+    return result

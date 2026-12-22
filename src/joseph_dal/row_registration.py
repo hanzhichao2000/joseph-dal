@@ -19,6 +19,7 @@ from typing import Any, cast
 from joseph_api import RevisionRecord
 
 from joseph_dal.batch import BatchProviderRegistration, _BatchSource, discover_batch_providers
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, MINUTE_CAPABILITY_IDS
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.protocols import CapabilityDeclaration, Transport, Window
 from joseph_dal.publish import publish_revision
@@ -29,6 +30,7 @@ from joseph_dal.row_provider import (
     RowProviderSpec,
     SchemaReaderMissing,
     SchemaRegistry,
+    _clocked_fields,
     check_missing,
     iter_cells,
 )
@@ -80,18 +82,69 @@ class _Export:
         )
 
 
+def validate_intervals(spec: RowProviderSpec, demand: frozenset[CoverageCell]) -> None:
+    if spec.capability_id in MINUTE_CAPABILITY_IDS:
+        intervals = {cell.interval for cell in demand}
+        if len(intervals) != 1 or not intervals <= set(spec.supported_intervals):
+            raise RowProviderError(f"unsupported minute interval: {sorted(intervals, key=str)!r}")
+
+
 def _fetch(
     spec: RowProviderSpec,
     demand: frozenset[CoverageCell],
     attestation: Callable[[frozenset[CoverageCell], tuple[Row, ...]], Iterable[CoverageCell]]
     | None = None,
+    *,
+    optional_pit_fields: tuple[str, ...] = (),
+    schema_fields: tuple[str, ...] = (),
 ) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell]]:
+    validate_intervals(spec, demand)
     result = spec.fetch(demand)
     if isinstance(result, RowFetchResult):
         rows, empty = result.rows, frozenset(result.covered_empty)
     else:
         rows, empty = result, frozenset()
     pairs = list(iter_cells(spec, rows))
+    optional_enabled = bool(set(spec.pit_fields) & set(optional_pit_fields))
+    checked = []
+    for cell, row in pairs:
+        is_index = row.get("asset_type") == "INDEX"
+        if is_index:
+            if not schema_fields:
+                raise RowProviderError("index observations require a validated schema")
+            undeclared = (
+                (set(row) & set(schema_fields)) - set(spec.fields) - {"asset_type", "tradable"}
+            )
+            if undeclared:
+                raise RowProviderError(
+                    f"index observation contains undeclared fields: {sorted(undeclared)}"
+                )
+            if row.get("tradable", False) is not False:
+                raise RowProviderError("index observations cannot be tradable")
+            row = {**row, "tradable": False}
+        fields = (
+            set(spec.pit_fields) if optional_enabled or spec.capability_id == "spot-bar" else set()
+        )
+        if is_index:
+            fields.update(set(spec.fields) - {"asset_type", "tradable"})
+        if fields:
+            if row.get("availability_basis") == "assumed":
+                raise RowProviderError("assumed availability cannot support point-in-time fields")
+            if (
+                spec.capability_id == "spot-bar"
+                and row.get("timestamp") is None
+                and row.get("known_at") is not None
+            ):
+                row = {**row, "timestamp": row["known_at"]}
+            row = _clocked_fields(row, _timestamp(cell, row), fields)
+        checked.append((cell, row))
+    pairs = checked
+    if spec.capability_id == "corporate-action":
+        identities = [(cell, row.get("event_id")) for cell, row in pairs]
+        if any(not isinstance(event_id, str) or not event_id.strip() for _, event_id in identities):
+            raise RowProviderError("corporate-action requires a nonempty event_id")
+        if len(set(identities)) != len(identities):
+            raise RowProviderError("duplicate corporate-action event_id in coverage cell")
     if any(cell not in demand for cell, _ in pairs):
         raise RowProviderError(f"row provider {spec.provider_id!r} returned an unrequested cell")
     if attestation is not None:
@@ -118,7 +171,11 @@ class RowMemorySource:
         conditional_fields: tuple[str, ...] = (),
         covered_empty: Callable[[frozenset[CoverageCell], tuple[Row, ...]], Iterable[CoverageCell]]
         | None = None,
+        optional_pit_fields: tuple[str, ...] = (),
+        schema_fields: tuple[str, ...] = (),
     ) -> None:
+        self.schema_fields = schema_fields
+        self.optional_pit_fields = optional_pit_fields
         self.spec, self.declaration = spec, declaration
         self.conditional_fields = conditional_fields
         self.attestation = covered_empty
@@ -130,7 +187,13 @@ class RowMemorySource:
 
     def rows(self, demand: frozenset[CoverageCell]) -> Iterator[tuple[CoverageCell, datetime, Row]]:
         spec = self.spec
-        pairs, self.empty = _fetch(spec, demand, self.attestation)
+        pairs, self.empty = _fetch(
+            spec,
+            demand,
+            self.attestation,
+            optional_pit_fields=self.optional_pit_fields,
+            schema_fields=self.schema_fields,
+        )
         for cell, row in pairs:
             missing = check_missing(spec, cell, row, conditional_fields=self.conditional_fields)
             shaped = dict(row)
@@ -160,6 +223,9 @@ def register_row_provider(
     ``published_only`` selects the boundary per revision instead of the clock, as a
     file-only replay registration does; ``week`` supplies the current closed-week boundary.
     """
+    canonical = CANONICAL_CAPABILITY_IDS.get(spec.capability_id, spec.capability_id)
+    if canonical != spec.capability_id:
+        raise RowProviderError(f"retired capability {spec.capability_id!r}; use {canonical!r}")
     registry.validate(spec)
     schema = registry.for_capability(spec.capability_id)
     schema_version = schema.schema_version
@@ -201,6 +267,8 @@ def register_row_provider(
             staticmethod(empty_attestation) if empty_attestation is not None else None
         )
         row_conditional_fields = schema.conditional_fields
+        row_optional_pit_fields = schema.optional_pit_fields
+        row_schema_fields = schema.fields
 
         capabilities = (
             CapabilityDeclaration(
@@ -286,7 +354,13 @@ def register_row_provider(
             return iter_rows(revision, spec=spec, cells=cells)
 
         def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
-            pairs, empty = _fetch(spec, gaps, covered_empty)
+            pairs, empty = _fetch(
+                spec,
+                gaps,
+                covered_empty,
+                optional_pit_fields=schema.optional_pit_fields,
+                schema_fields=schema.fields,
+            )
             if not pairs and not empty:
                 return
             boundary = week()
@@ -295,6 +369,7 @@ def register_row_provider(
                     {
                         "source": spec.source,
                         "capability": spec.capability_id,
+                        "interval": next(iter(gaps)).interval if gaps else None,
                         "schema_version": schema_version,
                         "fields": spec.fields,
                         "boundary": boundary.isoformat(),

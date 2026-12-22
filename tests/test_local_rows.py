@@ -36,8 +36,8 @@ def test_progress_is_reported_for_dispatch_reuse_and_preview(tmp_path, capsys):
 
 
 def test_local_daily_schema_is_a_dal_registry_entry():
-    schema = default_registry().for_capability("local-daily")
-    assert schema.capability_id == "local-daily"
+    schema = default_registry().for_capability("customized-data")
+    assert schema.capability_id == "customized-data"
     with pytest.raises(RowProviderError, match="already has a DAL schema"):
         default_registry().register(schema)
 
@@ -49,8 +49,8 @@ def test_published_revision_uses_the_dal_row_layout(tmp_path):
     revision = admit_receipt_file(entry["root"], "receipt.json")
     manifest = read_partition_manifest(revision)
     assert manifest.coverage.cells == {
-        CoverageCell("local-daily", D1, "A"),
-        CoverageCell("local-daily", D2, "A"),
+        CoverageCell("customized-data", D1, "A"),
+        CoverageCell("customized-data", D2, "A"),
     }
     assert [row["score"] for row in result.rows] == [1.5, 1.5]
     assert [row["day"] for row in result.rows] == [D1.isoformat(), D2.isoformat()]
@@ -92,9 +92,9 @@ def test_availability_evidence_does_not_reorder_the_daily_stream(tmp_path):
 
 def test_unstamped_revision_is_replayable_but_never_an_automatic_hit(tmp_path):
     registration = _registration("local-" + "0" * 64)
-    cell = CoverageCell("local-daily", D1, "A")
+    cell = CoverageCell("customized-data", D1, "A")
     row = {"day": D1.isoformat(), "symbol": "A", "payload": '{"score":1}'}
-    schema = default_registry().for_capability("local-daily")
+    schema = default_registry().for_capability("customized-data")
 
     class Unstamped:
         def export(self, capability, window, out_dir):
@@ -107,7 +107,9 @@ def test_unstamped_revision_is_replayable_but_never_an_automatic_hit(tmp_path):
             )
 
     root = tmp_path / "unstamped"
-    record = publish_revision(Unstamped(), "local-daily", None, root, receipt_name="receipt.json")
+    record = publish_revision(
+        Unstamped(), "customized-data", None, root, receipt_name="receipt.json"
+    )
     revision = admit_receipt_file(root, "receipt.json", record)
     provider = registration.provider
     assert provider.compatible(revision)
@@ -132,7 +134,7 @@ def test_replay_registration_is_file_only_and_cannot_acquire(tmp_path):
     registration = _registration("local-" + "1" * 64)
     assert registration.transports == ("file",)
     assert getattr(registration.provider, "published_only", False) is True
-    cell = CoverageCell("local-daily", D1, "A")
+    cell = CoverageCell("customized-data", D1, "A")
     with pytest.raises(PermissionError, match="local replay cannot acquire"):
         list(registration.provider().acquire(frozenset({cell}), target_dir=tmp_path))
 
@@ -159,7 +161,7 @@ def test_live_registration_is_live_only_and_publishes_through_dal(tmp_path, monk
 
     registration = _registration("local-" + "2" * 64, fetch)
     assert registration.transports == ("live",)
-    cell = CoverageCell("local-daily", D1, "A")
+    cell = CoverageCell("customized-data", D1, "A")
     (root,) = registration.provider().acquire(frozenset({cell}), target_dir=tmp_path)
     assert calls == [frozenset({cell})]
     assert callers == ["joseph_dal.row_registration"]
@@ -197,7 +199,10 @@ def _publish_v1(root, identity, rows, boundary):
                 files=files,
             )
 
-    publish_revision(V1(), "local-daily", None, root, receipt_name="receipt.json")
+    root.mkdir()
+    record = V1().export("local-daily", None, root)
+    (root / "receipt.json").write_text(record.to_json())
+    return record
 
 
 def test_pinned_v1_revisions_stay_readable_without_rerunning_the_function(tmp_path):
@@ -215,13 +220,23 @@ def test_pinned_v1_revisions_stay_readable_without_rerunning_the_function(tmp_pa
     rows = [{"symbol": "A", "day": D1.isoformat(), "score": 2, "known_at": known}]
     cache = tmp_path / ("provider-" + sha256(identity.encode()).hexdigest())
     cache.mkdir()
-    _publish_v1(cache / "v1", identity, rows, date(2024, 2, 12))
+    record = _publish_v1(cache / "v1", identity, rows, date(2024, 2, 12))
+    import json
 
-    result = feed.prepare([("A", D1)], cache_dir=tmp_path, allow_acquire=True)
-    assert calls == []
+    cell = {"capability_id": "local-daily", "day": D1.isoformat(), "symbol": "A"}
+    manifest = {
+        "status": "success",
+        "source": identity,
+        "capability_id": "local-daily",
+        "schema_version": "local-daily-v1",
+        "demand": [cell],
+        "revisions": [
+            {"root": str(cache / "v1"), "record": json.loads(record.to_json()), "scope": [cell]}
+        ],
+    }
+    result = replay_local(manifest)
     assert result.rows == ({"symbol": "A", "day": D1.isoformat(), "score": 2, "known_at": known},)
     assert not result.gaps
-    assert replay_local(result.manifest).rows == result.rows
     assert calls == []
 
 

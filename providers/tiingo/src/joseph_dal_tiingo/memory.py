@@ -19,8 +19,8 @@ from joseph_dal.protocols import CapabilityDeclaration
 
 from . import InstrumentMapping, TiingoProvider
 
-DAILY_CAPABILITY = "daily_bars"
-CALENDAR_CAPABILITY = "trading_calendar"
+DAILY_CAPABILITY = "spot-bar"
+CALENDAR_CAPABILITY = "trading-calendar"
 DAILY_SCHEMA = "tiingo-daily-memory-v1"
 CALENDAR_SCHEMA = "exchange-calendars-sessions-v1"
 DAILY_DECLARATION = CapabilityDeclaration(

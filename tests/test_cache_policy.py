@@ -16,8 +16,8 @@ from joseph_dal.row_provider import (
 from joseph_dal.row_registration import register_row_provider
 from joseph_dal.streaming import open_stream
 
-CELL_A = CoverageCell("daily_bars", date(2024, 1, 2), "AAA")
-CELL_B = CoverageCell("daily_bars", date(2024, 1, 3), "AAA")
+CELL_A = CoverageCell("spot-bar", date(2024, 1, 2), "AAA")
+CELL_B = CoverageCell("spot-bar", date(2024, 1, 3), "AAA")
 SETTINGS = {"calendar": "XNYS", "mappings": [{"symbol": "AAA", "ticker": "AAA"}]}
 
 
@@ -28,20 +28,20 @@ def registration(**overrides):
                 "day": cell.day.isoformat(),
                 "symbol": cell.symbol,
                 "close": 10.0 + cell.day.day,
-                "known_at": None,
+                "known_at": cell.day.isoformat() + "T00:00:00+00:00",
             }
             for cell in sorted(cells, key=lambda c: c.day)
         ]
 
     schemas = SchemaRegistry()
-    schemas.register(CapabilitySchema("daily_bars", "1", fields=("close",), pit_fields=("close",)))
+    schemas.register(CapabilitySchema("spot-bar", "1", fields=("close",), pit_fields=("close",)))
     base = {
         "provider_id": "fixture",
-        "capability_id": "daily_bars",
+        "capability_id": "spot-bar",
         "fields": ("close",),
         "pit_fields": ("close",),
         "cell_key": lambda row: CoverageCell(
-            "daily_bars", date.fromisoformat(row["day"]), row["symbol"]
+            "spot-bar", date.fromisoformat(row["day"]), row["symbol"]
         ),
         "fetch": fetch,
     }
@@ -63,7 +63,7 @@ def run(tmp_path, reg, settings=None, **kwargs):
 def rows_of(result, reg):
     if hasattr(result, "rows"):
         return [(stamp, dict(row)) for stamp, row in result.events()]
-    stream = open_stream(result.revisions, "daily_bars", reg.provider)
+    stream = open_stream(result.revisions, "spot-bar", reg.provider)
     out = []
     while stream.peek() is not None:
         row = stream.next()
@@ -159,7 +159,7 @@ def test_uncached_row_provider_settings_pass_unchanged(tmp_path):
         (
             {
                 "expected_record": RevisionRecord(
-                    capability_id="daily_bars",
+                    capability_id="spot-bar",
                     schema_version="1",
                     source="fixture",
                     revision_id="r",

@@ -57,7 +57,7 @@ def test_authority_requires_exact_admitted_source_identity(tmp_path: Path) -> No
     first = _revision(tmp_path / "first", "bars", b"one")
     second = _revision(tmp_path / "second", "bars", b"two", "r2")
     authority = _revision(
-        tmp_path / "authority", "contract-authority", authority_lineage([first.record])
+        tmp_path / "authority", "future-contract-authority", authority_lineage([first.record])
     )
     validate_authority(authority, [first], path="data")
     with pytest.raises(RevisionVerificationError, match="not listed"):
@@ -119,7 +119,7 @@ def test_loaded_authority_receipt_and_unlisted_diagnostic(tmp_path: Path) -> Non
     source = _revision(tmp_path / "source", "bars", b"one")
     other = _revision(tmp_path / "other", "bars", b"two", "r2")
     authority = _revision(
-        tmp_path / "authority", "contract-authority", authority_lineage([source.record])
+        tmp_path / "authority", "future-contract-authority", authority_lineage([source.record])
     )
     loaded = load_authority(tmp_path / "authority", "receipt", [source], lineage_path="data")
     assert loaded.provenance() == {
@@ -355,3 +355,28 @@ def test_publication_preserves_auxiliary_and_scoped_partition_proofs(tmp_path):
     (source_dir / "raw.parquet").write_bytes(b"changed")
     with pytest.raises(RevisionVerificationError):
         publish_files(source, "bars", window, tmp_path / "bad-raw", **options)
+
+
+def test_historical_authority_requires_exact_explicit_pin_and_preserves_lineage(tmp_path):
+    source = _revision(tmp_path / "source", "bars", b"one")
+    other = _revision(tmp_path / "other", "bars", b"two", "r2")
+    historical = _revision(
+        tmp_path / "old", "contract-authority", authority_lineage([source.record])
+    )
+    original = historical.record
+    with pytest.raises(RevisionVerificationError, match="exact expected record"):
+        validate_authority(historical, [source], path="data")
+    with pytest.raises(RevisionVerificationError, match="exact expected record"):
+        validate_authority(
+            historical,
+            [source],
+            path="data",
+            expected_record=original.model_copy(update={"revision_id": "other"}),
+        )
+    validate_authority(historical, [source], path="data", expected_record=original)
+    assert historical.record == original
+    with pytest.raises(RevisionVerificationError, match="not listed"):
+        validate_authority(historical, [other], path="data", expected_record=original)
+    (tmp_path / "old" / "data").write_bytes(b"tampered")
+    with pytest.raises(RevisionVerificationError):
+        validate_authority(historical, [source], path="data", expected_record=original)

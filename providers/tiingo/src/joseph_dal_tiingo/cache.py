@@ -31,7 +31,7 @@ class TiingoLocalReader:
 
     source = SOURCE
     schema_version = SCHEMA
-    capability_id = CAPABILITY
+    capability_id = "spot-bar"
     receipt_name = "receipt.json"
     read_policy = "strict_local"
     on_gap = "reject"
@@ -54,7 +54,7 @@ class TiingoLocalReader:
             revision.record.source,
             revision.record.schema_version,
             revision.record.capability_id,
-        ) != (SOURCE, self.schema_version, CAPABILITY):
+        ) != (SOURCE, self.schema_version, self.capability_id):
             raise ValueError("revision identity mismatch")
         if len(revision.record.files) != 1 or revision.record.files[0].path != "bars.jsonl":
             raise ValueError("unsupported revision files")
@@ -106,7 +106,7 @@ class TiingoLocalReader:
                     raise TypeError("extra must be an object")
                 row["extra"] = extra
                 stamp = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
-                cell = CoverageCell(CAPABILITY, day, symbol)
+                cell = CoverageCell(self.capability_id, day, symbol)
                 if cell in seen or (previous is not None and stamp < previous):
                     raise ValueError("duplicate or unordered row")
                 seen.add(cell)
@@ -131,7 +131,7 @@ class TiingoLocalReader:
     def iter_events(
         self, revision: AdmittedRevision, capability: str
     ) -> Iterator[tuple[CoverageCell, datetime, dict[str, Any]]]:
-        if capability != CAPABILITY:
+        if capability != self.capability_id:
             raise ValueError("unsupported capability")
         return self._rows(revision)
 
@@ -140,6 +140,8 @@ class TiingoLegacyLocalReader(TiingoLocalReader):
     """Read existing raw-v1 snapshots without rewriting or claiming adjusted prices."""
 
     schema_version = LEGACY_SCHEMA
+    capability_id = CAPABILITY
+    requires_expected_record = True
 
 
 class _Batch:
@@ -162,7 +164,7 @@ class _Batch:
         ).encode()
 
     def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
-        if capability != CAPABILITY:
+        if capability != "spot-bar":
             raise ValueError("unsupported batch")
         (out_dir / "bars.jsonl").write_bytes(self.data)
         files = (
@@ -170,9 +172,9 @@ class _Batch:
                 path="bars.jsonl", size=len(self.data), digest=hashlib.sha256(self.data).hexdigest()
             ),
         )
-        digest = RevisionRecord.compute_content_digest(CAPABILITY, SCHEMA, SOURCE, files)
+        digest = RevisionRecord.compute_content_digest("spot-bar", SCHEMA, SOURCE, files)
         return RevisionRecord(
-            capability_id=CAPABILITY,
+            capability_id="spot-bar",
             schema_version=SCHEMA,
             source=SOURCE,
             revision_id=digest,
@@ -197,9 +199,9 @@ class TiingoRows:
     """Row provider for cached daily bars: DAL packages, admits and reads what ``fetch`` returns."""
 
     provider_id = SOURCE
-    capability_id = CAPABILITY
+    capability_id = "spot-bar"
     fields = ("open", "high", "low", "close", "adj_close", "volume")
-    pit_fields = ("close", "adj_close")
+    pit_fields: tuple[str, ...] = ()
     cache_default = False
 
     def __init__(
@@ -234,13 +236,13 @@ class TiingoRows:
 
     @staticmethod
     def cell_key(row: dict[str, Any]) -> CoverageCell:
-        return CoverageCell(CAPABILITY, date.fromisoformat(row["day"]), row["symbol"])
+        return CoverageCell("spot-bar", date.fromisoformat(row["day"]), row["symbol"])
 
     def fetch(self, cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
         groups: dict[InstrumentMapping, set[date]] = {}
         for cell in cells:
             if (
-                cell.capability_id != CAPABILITY
+                cell.capability_id != self.capability_id
                 or type(cell.day) is not date
                 or not isinstance(cell.symbol, str)
             ):
@@ -258,6 +260,7 @@ class TiingoRows:
                 rows.append(
                     {
                         "day": raw["date"],
+                        "availability_basis": "assumed",
                         "symbol": raw["symbol"],
                         "adj_close": raw.get("adj_close", math.nan),
                         **{name: raw[name] for name in ("open", "high", "low", "close", "volume")},
@@ -288,7 +291,7 @@ def row_provider(
         cell_key=rows.cell_key,
         fetch=rows.fetch,
         cache_default=rows.cache_default,
-        source_identity=f"{SOURCE}-{rows.mapping_digest}",
+        source_identity=f"{SOURCE}-assumed-{rows.mapping_digest}",
         auth_source=lambda: provider._credentials.auth_source.as_dict(),
     )
 
@@ -296,7 +299,7 @@ def row_provider(
 def merged_rows(revisions: Iterable[ScopedRevision[AdmittedRevision]]) -> Iterator[dict[str, Any]]:
     """Merge individually ordered scoped revisions (by day) without repeating cached cells."""
     streams: list[Stream[AdmittedRevision, dict[str, Any]]] = [
-        open_stream((revision,), CAPABILITY) for revision in revisions
+        open_stream((revision,), next(iter(revision.scope)).capability_id) for revision in revisions
     ]
     pending: list[tuple[datetime, int]] = []
     seen: set[tuple[str, str]] = set()

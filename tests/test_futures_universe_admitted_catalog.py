@@ -14,7 +14,7 @@ from joseph_dal.universe_filter import DataError, NormalNull
 DAY = date(2024, 1, 3)
 PREV = date(2024, 1, 2)
 CUTOFF = datetime(2024, 1, 3, 8, tzinfo=UTC)
-CELL = CoverageCell("contract-catalog", PREV, "CFFEX.IF")
+CELL = CoverageCell("future-contract-catalog", PREV, "CFFEX.IF")
 
 
 class Catalog:
@@ -80,12 +80,12 @@ def admitted(
         RevisionFile(path="data", size=len(payload), digest=hashlib.sha256(payload).hexdigest()),
     )
     record = RevisionRecord(
-        capability_id="contract-catalog",
+        capability_id="future-contract-catalog",
         schema_version="1",
         source="test",
         revision_id=root.name,
         content_digest=RevisionRecord.compute_content_digest(
-            "contract-catalog", "1", "test", files
+            "future-contract-catalog", "1", "test", files
         ),
         files=files,
     )
@@ -140,7 +140,7 @@ def test_late_complete_empty_catalog_is_error(tmp_path):
     [
         ("revision_id", "other"),
         ("content_digest", "other"),
-        ("cell", CoverageCell("contract-catalog", DAY, "CFFEX.IF")),
+        ("cell", CoverageCell("future-contract-catalog", DAY, "CFFEX.IF")),
         ("known_at", None),
         ("known_at", datetime(2024, 1, 2)),
     ],

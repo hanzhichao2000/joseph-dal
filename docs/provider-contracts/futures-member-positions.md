@@ -1,6 +1,6 @@
 # Futures member positions
 
-The capability is `futures-member-positions` and its schema version is `"1"`.
+The capability is `future-member-positions` and its schema version is `"1"`.
 Use the exact exchange trading date and canonical internal physical symbol. Schema 1
 accepts the shared `EXCHANGE.<letter root><YYMM>` format with a valid delivery month.
 For example, use `CFFEX.IF2506` and normalize native three-digit exchange codes to

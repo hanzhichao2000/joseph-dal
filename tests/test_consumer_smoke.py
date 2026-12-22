@@ -20,6 +20,14 @@ def test_discovered_option_declarations(cne, monkeypatch):
     monkeypatch.setenv("PATH", str(executable.parent))
     provider = discover_providers()["cnequity"]
     declarations = {item.capability_id: item for item in provider.capabilities}
+    assert (
+        not {"index_constituents", "index_bars", "daily_bars", "trading_calendar"}
+        & declarations.keys()
+    )
+    assert (
+        not {"index-constituents", "index-bar", "spot-bar", "trading-calendar"}
+        & declarations.keys()
+    )
     for name, mode, start, derived in (
         ("option_contracts", "snapshot_only", None, None),
         ("option_bars", "by_date", date(2023, 11, 1), None),

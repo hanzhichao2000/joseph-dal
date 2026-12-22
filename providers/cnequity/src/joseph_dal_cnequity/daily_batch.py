@@ -91,6 +91,20 @@ def _snapshot(
         SCHEMA,
     ) or record.window is None:
         raise ValueError("daily revision identity mismatch")
+    return _normalize_source(revision)
+
+
+def _normalize_source(
+    revision: Any,
+) -> tuple[
+    dict[tuple[str, date], tuple[float, int | float]],
+    dict[str, date],
+    dict[tuple[date, str], dict[str, Any]],
+]:
+    """Validate linked raw source evidence, independent of its publication identity."""
+    record = revision.record
+    if record.window is None:
+        raise ValueError("daily source window required")
     meta = _json(revision, "daily-metadata.json")
     inventory = _json(revision, "action-inventory.json")
     if not isinstance(meta, dict) or not isinstance(inventory, dict):
@@ -422,6 +436,7 @@ class CnequityDailyBatchProvider:
                         "asset_type": "ETF",
                         "timestamp": stamp,
                         "known_at": stamp,
+                        "availability_basis": "assumed",
                         "close": close,
                         "volume": volume,
                     },
@@ -438,159 +453,14 @@ def publish_daily_revision(
     start: date,
     end: date,
 ) -> RevisionRecord:
-    """Publish a frozen revision after checking source and independent action inventory.
-
-    The caller owns the source provenance and must retain a separate expected record.
-    No live download or inference of absent corporate actions is performed.
-    """
-    import hashlib
-    import shutil
-
-    from joseph_api import RevisionFile, RevisionWindow
-
-    from joseph_dal.protocols import Window
-    from joseph_dal.publish import publish_revision
-
-    class Staging:
-        def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
-            if capability != CAPABILITY or window is None or window.end < window.start:
-                raise ValueError("invalid daily publication window")
-            sources: list[tuple[Path, str]] = []
-            for group in (
-                "daily_bars",
-                "instruments",
-                "trading_calendar",
-                "trading_status",
-            ):
-                files = sorted((lake / group).rglob("*.parquet"))
-                if not files:
-                    raise ValueError(f"missing source dataset {group}")
-                sources.extend(
-                    (p, f"lake/{group}/{p.relative_to(lake / group).as_posix()}") for p in files
-                )
-            files = sorted(archives.glob("*.html"))
-            if not files:
-                raise ValueError("missing archived announcements")
-            sources.extend((p, f"notices/{p.name}") for p in files)
-            sources.extend(
-                (
-                    (metadata, "daily-metadata.json"),
-                    (inventory, "action-inventory.json"),
-                )
-            )
-            entries = []
-            for source, name in sources:
-                if source.is_symlink() or not source.is_file():
-                    raise ValueError("source file must be regular and unlinked")
-                target = out_dir / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source, target)
-                content = target.read_bytes()
-                entries.append(
-                    RevisionFile(
-                        path=name,
-                        digest=hashlib.sha256(content).hexdigest(),
-                        size=len(content),
-                    )
-                )
-            files_record = tuple(entries)
-            digest = RevisionRecord.compute_content_digest(CAPABILITY, SCHEMA, SOURCE, files_record)
-            record = RevisionRecord(
-                capability_id=CAPABILITY,
-                schema_version=SCHEMA,
-                source=SOURCE,
-                revision_id=f"{CAPABILITY}:{digest}",
-                content_digest=digest,
-                files=files_record,
-                window=RevisionWindow(start=window.start, end=window.end),
-            )
-
-            class Staged:
-                def __init__(self) -> None:
-                    self.record = record
-
-                def open_verified(self, name: str) -> Any:
-                    return (out_dir / name).open("rb")
-
-            _snapshot(Staged())
-            return record
-
-    return publish_revision(
-        Staging(),
-        CAPABILITY,
-        Window(start=start, end=end),
-        Path(destination),
-        receipt_name=RECEIPT,
-    )
+    """Retired. Use the verified daily row source for new publications."""
+    raise ValueError("retired daily_bars publisher; use cnequity_daily_rows with spot-bar")
 
 
 def publish_calendar_revision(
     source: Path, destination: Path, *, start: date, end: date
 ) -> RevisionRecord:
-    """Publish a frozen calendar with explicit complete civil-day coverage."""
-    import hashlib
-    import shutil
-
-    from joseph_api import RevisionFile, RevisionWindow
-
-    from joseph_dal.protocols import Window
-    from joseph_dal.publish import publish_revision
-
-    class Staging:
-        def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
-            if capability != "trading_calendar" or window is None or window.end < window.start:
-                raise ValueError("invalid calendar publication window")
-            paths = sorted(Path(source).rglob("*.parquet"))
-            if not paths:
-                raise ValueError("missing calendar source")
-            entries = []
-            flags: dict[date, bool] = {}
-            for path in paths:
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError("calendar source must be regular and unlinked")
-                name = f"trading_calendar/{path.relative_to(source).as_posix()}"
-                target = out_dir / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target)
-                content = target.read_bytes()
-                entries.append(
-                    RevisionFile(
-                        path=name,
-                        digest=hashlib.sha256(content).hexdigest(),
-                        size=len(content),
-                    )
-                )
-                for row in pq.read_table(target).to_pylist():
-                    day, flag = row.get("trade_date"), row.get("is_trading")
-                    if (
-                        type(day) is not date
-                        or type(flag) is not bool
-                        or (day in flags and flags[day] != flag)
-                    ):
-                        raise ValueError("invalid or conflicting calendar")
-                    flags[day] = flag
-            if not all(
-                window.start + timedelta(days=i) in flags
-                for i in range((window.end - window.start).days + 1)
-            ):
-                raise ValueError("calendar does not cover requested window")
-            files = tuple(entries)
-            schema, source_name = "cne-contract-0.25.0", "cnequity@0.25.0"
-            digest = RevisionRecord.compute_content_digest(capability, schema, source_name, files)
-            return RevisionRecord(
-                capability_id=capability,
-                schema_version=schema,
-                source=source_name,
-                revision_id=f"{capability}:{digest}",
-                content_digest=digest,
-                files=files,
-                window=RevisionWindow(start=window.start, end=window.end),
-            )
-
-    return publish_revision(
-        Staging(),
-        "trading_calendar",
-        Window(start=start, end=end),
-        Path(destination),
-        receipt_name="trading_calendar.revision.json",
+    """Retired. Use the verified calendar row source for new publications."""
+    raise ValueError(
+        "retired trading_calendar publisher; use cnequity_calendar_rows with trading-calendar"
     )

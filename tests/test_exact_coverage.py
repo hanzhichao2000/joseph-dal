@@ -58,7 +58,7 @@ def test_calendar_batch_discovery_preflight_scoped_stream_and_pin(tmp_path: Path
     registrations = discover_batch_providers(
         [joseph_dal_cnequity], trusted_local_providers={"cnequity_calendar": provider}
     )
-    cell = CoverageCell("trading_calendar", d2, None)
+    cell = CoverageCell("trading-calendar", d2, None)
     with pytest.raises(ValueError, match="expected record"):
         select_preflight(
             {cell}, ["cnequity_calendar"], registrations, work_dir=tmp_path, revisions=(tmp_path,)
@@ -72,7 +72,7 @@ def test_calendar_batch_discovery_preflight_scoped_stream_and_pin(tmp_path: Path
         expected_record=rev.record,
     )
     assert result.manifest["status"] == "success"
-    rows = list(provider.iter_events_scoped(rev, "trading_calendar", cells=frozenset({cell})))
+    rows = list(provider.iter_events_scoped(rev, "trading-calendar", cells=frozenset({cell})))
     assert len(rows) == 1 and rows[0][0] == cell and rows[0][2]["is_trading"] is True
     with pytest.raises(RevisionVerificationError):
         select_preflight(
@@ -163,13 +163,15 @@ def test_calendar_preflight_rejects_nested_fields(
         pa.table({"trade_date": [day, day], "is_trading": [True, True], "extra": values}),
     )
     (tmp_path / "trading_calendar.revision.json").write_text(revision.record.to_json())
-    provider = joseph_dal_cnequity.CnequityCalendarBatchProvider
+    with pytest.raises(ValueError, match="calendar fields must be scalar"):
+        extract_coverage(revision)
+    provider = joseph_dal_cnequity.DAL_PROVIDERS["cnequity_calendar"]
     registrations = discover_batch_providers(
         [joseph_dal_cnequity], trusted_local_providers={"cnequity_calendar": provider}
     )
     with pytest.raises(DalHostError, match="failed coverage check \\(ValueError\\)"):
         select_preflight(
-            {CoverageCell("trading_calendar", day, None)},
+            {CoverageCell("trading-calendar", day, None)},
             ["cnequity_calendar"],
             registrations,
             work_dir=tmp_path,

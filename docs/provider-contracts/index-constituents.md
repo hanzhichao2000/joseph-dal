@@ -19,7 +19,7 @@ A membership-only result indicates missing weights with `weights=None`.
 
 ## Provider evidence
 
-A batch provider declares the `index_constituents` capability and exposes its
+A batch provider declares the `index-constituents` capability and exposes its
 existing offline revision methods. Coverage cells use the canonical index as
 `symbol` and trading session as `day`. The provider reports exact coordinates
 with raw observations and decodes an `IndexConstituentObservation` from verified revision

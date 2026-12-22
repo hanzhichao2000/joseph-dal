@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Generic, Protocol, TypeVar
@@ -73,7 +73,13 @@ class Stream(Generic[Revision, Event]):
         provider: StreamingProvider[Revision, Event]
         | ScopedStreamingProvider[Revision, Event]
         | None,
+        cutoff: datetime | None = None,
     ) -> None:
+        if cutoff is not None and (not isinstance(cutoff, datetime) or cutoff.utcoffset() is None):
+            raise ValueError("cutoff must be timezone-aware")
+        if capability == "corporate-action" and cutoff is None:
+            raise ValueError("corporate-action reads require an explicit cutoff")
+        self._cutoff = cutoff
         self._revisions = iter(revisions)
         self._capability = capability
         self._provider = provider
@@ -106,7 +112,11 @@ class Stream(Generic[Revision, Event]):
                         raise ValueError("scope capability mismatch")
                     if not isinstance(scoped.revision, AdmittedRevision):
                         raise TypeError("revision must be an AdmittedRevision")
-                    if scoped.revision.record.capability_id != self._capability:
+                    selected_provider = (
+                        self._provider if self._provider is not None else scoped.provider
+                    )
+                    legacy_id = getattr(selected_provider, "legacy_capability_id", None)
+                    if scoped.revision.record.capability_id not in (self._capability, legacy_id):
                         raise ValueError("revision capability mismatch")
                     self._scope = scoped.scope
                     scoped.revision._verify_files()
@@ -127,6 +137,24 @@ class Stream(Generic[Revision, Event]):
                     raise ValueError("event time must be timezone-aware UTC")
                 if self._last is not None and timestamp < self._last:
                     raise ValueError("event time decreased")
+                if self._cutoff is not None and timestamp > self._cutoff:
+                    continue
+                if (
+                    self._cutoff is not None
+                    and isinstance(event, Mapping)
+                    and event.get("availability_basis") == "assumed"
+                ):
+                    raise ValueError("assumed replay times cannot establish cutoff availability")
+                if (
+                    self._cutoff is not None
+                    and self._capability == "spot-bar"
+                    and isinstance(event, Mapping)
+                ):
+                    # Cached rows can predate acquisition-time checks. Never rewrite their receipts.
+                    from joseph_dal.row_provider import _clocked_fields
+                    from joseph_dal.schemas import DAILY_BARS
+
+                    _clocked_fields(dict(event), self._cutoff, DAILY_BARS.pit_fields)
                 self._pending = timestamp, event
                 return timestamp
         except Exception as exc:
@@ -163,12 +191,13 @@ def open_stream(
     | None = None,
     *,
     single_revision: bool = False,
+    cutoff: datetime | None = None,
 ) -> Stream[Revision, Event]:
     if single_revision:
         revisions = tuple(revisions)
         if len(revisions) > 1:
             raise ValueError("single revision policy requires at most one scoped revision")
-    return Stream(revisions, capability, provider)
+    return Stream(revisions, capability, provider, cutoff)
 
 
 open = open_stream

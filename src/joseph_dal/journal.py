@@ -8,8 +8,9 @@ remaining cells. ``asked`` optionally persists a redacted ``auth_source`` — th
 ``Credentials.auth_source.as_dict()`` record of source kind, file path, and
 present field names, never a value — validated on write and re-validated on
 every read.
-Cells are structural objects with capability_id, day (date or None), and symbol
-(str or None), including joseph_dal.coverage.CoverageCell. ``events()`` returns
+Cells are structural objects with capability_id, day (date or None), symbol (str or None),
+and a positive integer interval for minute data. Historical three-field records
+remain readable without inferring an interval. ``events()`` returns
 JSON-safe records in append order. An unresolved asked event is evidence only:
 opening the journal never sends requests, and callers must recompute gaps from
 admitted revision coverage, not from journal entries.
@@ -29,7 +30,9 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
-from typing import IO, Any, Protocol
+from typing import IO, Any, Protocol, runtime_checkable
+
+from joseph_dal.coverage import CoverageCell
 
 _AUTH_SOURCE_KINDS = frozenset({"explicit", "file", "environment"})
 _AUTH_SOURCE_KEYS = frozenset({"kind", "path", "keys_present"})
@@ -58,7 +61,12 @@ class Cell(Protocol):
     symbol: str | None
 
 
-def _cells(cells: Iterable[Cell]) -> list[dict[str, str | None]]:
+@runtime_checkable
+class _IntervalCell(Protocol):
+    interval: int | None
+
+
+def _cells(cells: Iterable[Cell]) -> list[dict[str, str | int | None]]:
     result = []
     for cell in cells:
         if not isinstance(cell.capability_id, str) or not cell.capability_id:
@@ -67,11 +75,15 @@ def _cells(cells: Iterable[Cell]) -> list[dict[str, str | None]]:
             raise ValueError("invalid day")
         if cell.symbol is not None and not isinstance(cell.symbol, str):
             raise ValueError("invalid symbol")
-        item = {
+        interval = cell.interval if isinstance(cell, _IntervalCell) else None
+        CoverageCell(cell.capability_id, cell.day, cell.symbol, interval)
+        item: dict[str, str | int | None] = {
             "capability_id": cell.capability_id,
             "day": cell.day.isoformat() if cell.day else None,
             "symbol": cell.symbol,
         }
+        if interval is not None:
+            item["interval"] = interval
         if item in result:
             raise ValueError("duplicate cell")
         result.append(item)
@@ -87,16 +99,20 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _read_cells(value: Any) -> list[dict[str, str | None]]:
+def _read_cells(value: Any) -> list[dict[str, str | int | None]]:
     if not isinstance(value, list):
         raise ValueError("invalid journal cells")  # noqa: TRY004
-    result: list[dict[str, str | None]] = []
+    result: list[dict[str, str | int | None]] = []
     for cell in value:
-        if not isinstance(cell, dict) or set(cell) != {"capability_id", "day", "symbol"}:
+        if not isinstance(cell, dict) or set(cell) not in (
+            {"capability_id", "day", "symbol"},
+            {"capability_id", "day", "symbol", "interval"},
+        ):
             raise ValueError("invalid journal cell")
         capability, day, symbol = cell["capability_id"], cell["day"], cell["symbol"]
         if not isinstance(capability, str) or not capability:
             raise ValueError("invalid journal cell")
+        parsed_day = None
         if day is not None:
             if not isinstance(day, str):
                 raise ValueError("invalid journal cell")
@@ -108,6 +124,10 @@ def _read_cells(value: Any) -> list[dict[str, str | None]]:
                 raise ValueError("invalid journal cell")
         if symbol is not None and not isinstance(symbol, str):
             raise ValueError("invalid journal cell")
+        if "interval" in cell:
+            if cell["interval"] is None:
+                raise ValueError("invalid journal interval")
+            CoverageCell(capability, parsed_day, symbol, cell["interval"])
         if cell in result:
             raise ValueError("duplicate journal cell")
         result.append(cell)
@@ -142,7 +162,7 @@ class RequestJournal:
             ]
         except (ValueError, UnicodeDecodeError) as exc:
             raise ValueError("invalid journal record") from exc
-        requests: dict[tuple[str, str], list[dict[str, str | None]] | None] = {}
+        requests: dict[tuple[str, str], list[dict[str, str | int | None]] | None] = {}
         for record in records:
             if not isinstance(record, dict):
                 raise ValueError("invalid journal record")  # noqa: TRY004

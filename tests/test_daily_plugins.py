@@ -10,6 +10,7 @@ from joseph_api import resolve_auth
 from joseph_dal_cnequity import CnequityProvider
 from joseph_dal_tiingo import InstrumentMapping, TiingoProvider
 
+from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import GapError
 
 DAYS = [date(2020, 1, d) for d in (2, 3, 6)]
@@ -45,7 +46,22 @@ def test_lake_daily_exact_coverage(tmp_path, monkeypatch):
     assert len(read(DAYS)) == 3
     assert calls == [(DAYS[i], DAYS[i]) for i in (1, 0, 2)]
     assert len(read(DAYS)) == 3 and len(calls) == 3
-    next(tmp_path.rglob("bars.parquet")).write_bytes(b"broken")
+    receipts = list(tmp_path.rglob("receipt.json"))
+    assert receipts and all(
+        json.loads(path.read_text())["capability_id"] == "spot-bar" for path in receipts
+    )
+    partition = next(
+        path
+        for path in tmp_path.rglob("partitions/*.parquet")
+        if sum(
+            len(part["cells"])
+            for part in json.loads((path.parent.parent / "partitions.json").read_text())[
+                "partitions"
+            ]
+        )
+        == 1
+    )
+    partition.write_bytes(b"broken")
     assert len(read(DAYS)) == 3 and len(calls) == 4
     current["revision_id"] = "two"
     assert read(DAYS)[0]["revision_id"] == "daily_bars@lake:two"
@@ -115,5 +131,25 @@ def test_bad_daily_values_never_cover_demand(tmp_path, monkeypatch, close, volum
     assert len(provider.daily(symbols=["A"], **request)) == 1
     excluded = {("B", DAYS[0])}
     assert len(provider.daily(symbols=["A", "B"], excluded=excluded, **request)) == 1
-    with pytest.raises(GapError):
+    with pytest.raises(GapError) as exc:
         provider.daily(symbols=["A", "B"], **request)
+    assert exc.value.gaps == {CoverageCell("spot-bar", DAYS[0], "B")}
+
+
+def test_lake_daily_rejects_revision_changed_during_export(tmp_path, monkeypatch):
+    from joseph_dal.exceptions import DalHostError
+
+    provider = CnequityProvider(source_version="0.25.0")
+    current = {"dataset": "daily_bars", "current": True, "revision_id": "one"}
+    catalog = json.dumps({"meta_root": "local", "objects": [current]})
+    monkeypatch.setattr(
+        "joseph_dal_cnequity.daily.subprocess.run", lambda *a, **kw: SimpleNamespace(stdout=catalog)
+    )
+    monkeypatch.setattr(
+        provider,
+        "_export_raw",
+        lambda *args: {"exported": [{"dataset": "daily_bars", "revision_id": "two"}]},
+    )
+    with pytest.raises(DalHostError, match="failed acquisition"):
+        provider.daily(symbols=["A"], days={DAYS[0]}, cache_dir=tmp_path)
+    assert not list(tmp_path.rglob("receipt.json"))

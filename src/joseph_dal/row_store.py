@@ -18,6 +18,7 @@ from typing import Any
 
 from joseph_api import RevisionFile, RevisionRecord
 
+from joseph_dal.capability_ids import MINUTE_CAPABILITY_IDS
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.partitioned import (
     Partition,
@@ -64,15 +65,36 @@ def _cell_day(cell: CoverageCell) -> date:
 
 def _timestamp(cell: CoverageCell, row: Row | None = None) -> datetime:
     value = None if row is None else row.get("timestamp")
+    known = None if row is None else row.get("known_at")
+    minute = cell.capability_id in MINUTE_CAPABILITY_IDS
+    if value is None and minute:
+        value = known
+        if value is None:
+            raise RowProviderError("minute row requires explicit availability time")
     if value is None:
         return datetime.combine(_cell_day(cell), time.min, UTC)
     try:
         stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
         if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
             raise ValueError
+        if minute and known is not None:
+            available = datetime.fromisoformat(known) if isinstance(known, str) else known
+            if (
+                not isinstance(available, datetime)
+                or available.utcoffset() is None
+                or stamp < available
+            ):
+                raise ValueError
+        if minute and row is not None and row.get("bar_timestamp") is not None:
+            bar_value = row["bar_timestamp"]
+            bar = datetime.fromisoformat(bar_value) if isinstance(bar_value, str) else bar_value
+            if not isinstance(bar, datetime) or bar.utcoffset() is None or stamp < bar:
+                raise ValueError
         return stamp.astimezone(UTC)
     except (ValueError, TypeError):
-        raise RowProviderError("row timestamp must be timezone-aware") from None
+        raise RowProviderError(
+            "row timestamp or availability must be timezone-aware and not early"
+        ) from None
 
 
 def _pack(value: Any) -> Any:
@@ -250,7 +272,9 @@ def write_rows(
                 "path": path,
                 "digest": _digest(data),
                 "cells": [
-                    [_cell_day(cell).isoformat(), cell.symbol]
+                    [_cell_day(cell).isoformat(), cell.symbol, cell.interval]
+                    if cell.interval is not None
+                    else [_cell_day(cell).isoformat(), cell.symbol]
                     for cell in sorted(
                         covered,
                         key=lambda cell: (
@@ -287,7 +311,9 @@ def write_rows(
             **(
                 {
                     "empty_cells": [
-                        [_cell_day(cell).isoformat(), cell.symbol]
+                        [_cell_day(cell).isoformat(), cell.symbol, cell.interval]
+                        if cell.interval is not None
+                        else [_cell_day(cell).isoformat(), cell.symbol]
                         for cell in sorted(
                             empty_cells,
                             key=lambda c: (_cell_day(c), c.symbol is not None, c.symbol or ""),

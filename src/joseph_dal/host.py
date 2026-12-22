@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from importlib.metadata import EntryPoint, entry_points
+from inspect import getattr_static
 from pathlib import Path
 from typing import cast
 
 from joseph_api import AuthDeclaration, RevisionRecord, resolve_auth
 from joseph_api.env import Registry
 
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
 from joseph_dal.exceptions import LiveTransportRefused, ProviderDiscoveryError
 from joseph_dal.protocols import (
     PROVIDER_ENTRY_POINT_GROUP,
@@ -63,6 +65,19 @@ def discover_providers(
     for ep, obj in loaded:
         _refuse_storage_requirement(ep.name, obj)
         _refuse_mixed_provider(ep.name, obj)
+        if isinstance(obj, (RowProviderFactory, RowProviderSpec)):
+            _check_capability_ids(ep.name, (obj.capability_id,))
+        else:
+            capabilities = getattr_static(obj, "capabilities", ())
+            # A protocol property is evaluated after construction; static tuples are
+            # checked before credentials or provider activation.
+            if isinstance(obj, type) and isinstance(capabilities, property):
+                continue
+            if not isinstance(obj, type):
+                capabilities = getattr(obj, "capabilities", ())
+            if not isinstance(capabilities, tuple):
+                raise ProviderDiscoveryError(f"provider {ep.name!r} has invalid declarations")
+            _check_capability_ids(ep.name, (item.capability_id for item in capabilities))
     for ep, obj in loaded:
         if isinstance(obj, (RowProviderFactory, RowProviderSpec)):
             # Row entries are activated by batch discovery with a schema and source settings.
@@ -77,8 +92,18 @@ def discover_providers(
             obj = obj()
         if not isinstance(obj, DataProvider):
             raise ProviderDiscoveryError(f"entry point {ep.name!r} does not implement DataProvider")
+        _check_capability_ids(ep.name, (item.capability_id for item in obj.capabilities))
         providers[ep.name] = obj
     return providers
+
+
+def _check_capability_ids(name: str, identifiers: Iterable[str]) -> None:
+    for capability in identifiers:
+        replacement = CANONICAL_CAPABILITY_IDS.get(capability, capability)
+        if replacement != capability:
+            raise ProviderDiscoveryError(
+                f"provider {name!r} declares retired capability {capability!r}; use {replacement!r}"
+            )
 
 
 def _entry_points(group: str) -> list[EntryPoint]:
