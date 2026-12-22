@@ -137,14 +137,14 @@ def test_legacy_preflight_exposes_partition_empty_proof(tmp_path):
         spec.provider_id,
         spec.source,
         "1",
-        "daily_bars",
+        "spot-bar",
         original.provider.coverage,
-        lambda rev, cells: original.provider.iter_events_scoped(rev, "daily_bars", cells=cells),
+        lambda rev, cells: original.provider.iter_events_scoped(rev, "spot-bar", cells=cells),
         covered_empty=original.provider.covered_empty,
         closed_week_before_for_revision=lambda rev: date(2024, 1, 15),
     )
     reg = register_legacy_adapter(adapter)
-    source = _BatchSource(reg, reg.capabilities["daily_bars"], "strict_local", tmp_path, tmp_path)
+    source = _BatchSource(reg, reg.capabilities["spot-bar"], "strict_local", tmp_path, tmp_path)
     result = preflight(
         {CELL_A, CELL_B},
         SourceSpec(source, revisions=(root,)),
@@ -157,8 +157,6 @@ def test_legacy_preflight_exposes_partition_empty_proof(tmp_path):
     from dataclasses import replace
 
     bad = register_legacy_adapter(replace(adapter, covered_empty=lambda rev: frozenset({CELL_A})))
-    bad_source = _BatchSource(
-        bad, bad.capabilities["daily_bars"], "strict_local", tmp_path, tmp_path
-    )
+    bad_source = _BatchSource(bad, bad.capabilities["spot-bar"], "strict_local", tmp_path, tmp_path)
     with pytest.raises(Exception, match="empty coverage proof"):
         bad_source.covered_empty(admitted)

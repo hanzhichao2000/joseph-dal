@@ -9,12 +9,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from math import isnan
 from types import MappingProxyType
 from typing import Any, Literal
 
 from joseph_api import AuthDeclaration
 
+from joseph_dal.capability_ids import MINUTE_CAPABILITY_IDS
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.protocols import Transport
 
@@ -39,11 +41,51 @@ RESERVED_ROW_KEYS = frozenset(
     {"symbol", "day", "timestamp", "known_at", MISSING_KEY, "_dal_metadata", "_dal_missing"}
 )
 # Capabilities DAL registered before the review gate existed; every other id needs a review.
-ESTABLISHED_CAPABILITIES = frozenset({"daily_bars", "local-daily"})
+ESTABLISHED_CAPABILITIES = frozenset({"spot-bar", "customized-data"})
 
 
 class RowProviderError(ValueError):
     """A row-provider specification or its capability schema reference is invalid."""
+
+
+def _clocked_fields(row: Row, stamp: datetime, fields: Iterable[str]) -> Row:
+    """Require each present field to be available no later than its emitted event."""
+    if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+        raise ValueError("event needs a timezone-aware timestamp")
+
+    def clock(value: Any) -> datetime:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime) or value.utcoffset() is None:
+            raise ValueError("field lacks an explicit timezone-aware clock")
+        return value
+
+    if row.get("known_at") is not None and clock(row["known_at"]) > stamp:
+        raise ValueError("row unavailable at event time")
+    availability = row.get("availability", {})
+    field_clocks = row.get("field_known_at", {})
+    if not isinstance(availability, Mapping) or not isinstance(field_clocks, Mapping):
+        raise TypeError("invalid field clocks")
+    effective = dict(availability)
+    for name in fields:
+        if name not in row or row[name] is None:
+            continue
+        if (
+            name in availability
+            and name in field_clocks
+            and clock(availability[name]) != clock(field_clocks[name])
+        ):
+            raise ValueError("contradictory field clocks")
+        if name in availability:
+            value = availability[name]
+        elif name in field_clocks:
+            value = field_clocks[name]
+        else:
+            value = row.get("known_at")
+        if clock(value) > stamp:
+            raise ValueError("field unavailable at event time")
+        effective[name] = value
+    return {**row, "availability": effective}
 
 
 class SchemaReaderMissing(RowProviderError):
@@ -105,6 +147,7 @@ class CapabilitySchema:
     pit_fields: tuple[str, ...] = ()
     bump: SchemaBump | None = None
     conditional_fields: tuple[str, ...] = ()
+    optional_pit_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.capability_id.strip() or not self.schema_version.strip():
@@ -118,6 +161,14 @@ class CapabilitySchema:
         if self.conditional_fields:
             _check_names(
                 self.conditional_fields, owner=self.capability_id, label="conditional fields"
+            )
+        if set(self.optional_pit_fields) - set(self.fields) or set(self.optional_pit_fields) & set(
+            self.pit_fields
+        ):
+            raise RowProviderError("optional point-in-time fields must be distinct schema fields")
+        if self.optional_pit_fields:
+            _check_names(
+                self.optional_pit_fields, owner=self.capability_id, label="optional_pit_fields"
             )
         unknown = set(self.pit_fields) - set(self.fields)
         if unknown:
@@ -209,6 +260,7 @@ class RowProviderSpec:
     source_identity: str | None = None
     auth_source: Callable[[], Mapping[str, Any]] | None = None
     transports: tuple[Transport, ...] = ("live", "file")
+    supported_intervals: tuple[int, ...] = ()
 
     @property
     def source(self) -> str:
@@ -326,11 +378,26 @@ class SchemaRegistry:
         except KeyError:
             raise RowProviderError(f"capability {capability_id!r} has no DAL schema") from None
 
+    def schemas(self) -> tuple[CapabilitySchema, ...]:
+        """Return registered schemas in capability order."""
+        return tuple(self._schemas[key] for key in sorted(self._schemas))
+
     def __contains__(self, capability_id: str) -> bool:
         return capability_id in self._schemas
 
     def validate(self, spec: RowProviderSpec) -> RowProviderSpec:
         owner = f"row provider {spec.provider_id!r}"
+        if (
+            not isinstance(spec.supported_intervals, tuple)
+            or any(type(value) is not int or value <= 0 for value in spec.supported_intervals)
+            or len(set(spec.supported_intervals)) != len(spec.supported_intervals)
+        ):
+            raise RowProviderError(f"{owner} has invalid supported intervals")
+        if spec.capability_id in MINUTE_CAPABILITY_IDS:
+            if not spec.supported_intervals:
+                raise RowProviderError(f"{owner} requires supported intervals")
+        elif spec.supported_intervals:
+            raise RowProviderError(f"{owner} declares intervals for a non-minute capability")
         if not isinstance(spec.provider_id, str) or not spec.provider_id.strip():
             raise RowProviderError("row provider requires a non-empty provider_id")
         schema = self.for_capability(spec.capability_id)
@@ -340,18 +407,32 @@ class SchemaRegistry:
             raise RowProviderError(
                 f"{owner} declares reserved row key names as fields: {sorted(reserved)}"
             )
+        if spec.capability_id == "corporate-action":
+            required = {"event_id", "event_type", "publication_date"}
+            if not required <= set(spec.fields):
+                raise RowProviderError(
+                    f"{owner} requires corporate-action fields {sorted(required)}"
+                )
         undeclared = set(spec.fields) - set(schema.fields)
         if undeclared:
             raise RowProviderError(
                 f"{owner} declares fields outside capability {spec.capability_id!r}: "
                 f"{sorted(undeclared)}"
             )
+        if spec.capability_id == "corporate-action":
+            required_pit = set(spec.fields) & set(schema.pit_fields)
+            if not required_pit <= set(spec.pit_fields):
+                raise RowProviderError(
+                    f"{owner} must declare corporate-action point-in-time fields {sorted(required_pit)}"
+                )
         if spec.pit_fields:
             _check_names(spec.pit_fields, owner=owner, label="pit_fields")
         outside = set(spec.pit_fields) - set(spec.fields)
         if outside:
             raise RowProviderError(f"{owner} point-in-time fields not supplied: {sorted(outside)}")
-        unsupported = set(spec.pit_fields) - set(schema.pit_fields)
+        unsupported = (
+            set(spec.pit_fields) - set(schema.pit_fields) - set(schema.optional_pit_fields)
+        )
         if unsupported:
             raise RowProviderError(
                 f"{owner} point-in-time fields the capability schema does not define: "
@@ -381,7 +462,37 @@ def check_missing(
     """
     row = normalize_row(spec, row)
     owner = f"row provider {spec.provider_id!r} row for {cell}"
-    if spec.capability_id == "contract-day" and "amount" in spec.fields:
+    if spec.capability_id == "corporate-action":
+        for name in ("event_id", "event_type"):
+            if not isinstance(row.get(name), str) or not row[name].strip():
+                raise RowProviderError(f"{owner} requires a nonempty {name}")
+        try:
+            publication = row.get("publication_date")
+            publication = (
+                date.fromisoformat(publication) if isinstance(publication, str) else publication
+            )
+            if type(publication) is not date or publication != cell.day:
+                raise ValueError
+            clocks = []
+            for name in ("timestamp", "known_at"):
+                value = row.get(name)
+                stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+                if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+                    raise ValueError
+                clocks.append(stamp)
+            if clocks[0] != clocks[1] or clocks[1].date() < publication:
+                raise ValueError
+            for name in ("record_date", "ex_date", "payment_date"):
+                value = row.get(name)
+                if value is not None:
+                    parsed = date.fromisoformat(value) if isinstance(value, str) else value
+                    if type(parsed) is not date:
+                        raise ValueError
+        except (TypeError, ValueError):
+            raise RowProviderError(
+                f"{owner} requires publication_date matching the cell and explicit equal timezone-aware timestamp and known_at"
+            ) from None
+    if spec.capability_id == "future-bar" and "amount" in spec.fields:
         from joseph_dal.schemas import (
             AMOUNT_ESTIMATOR_ID,
             AMOUNT_ESTIMATOR_INPUTS,
@@ -434,7 +545,7 @@ def check_missing(
         if row.get(name) is None
         and name not in named
         and not (
-            spec.capability_id == "contract-day"
+            spec.capability_id == "future-bar"
             and name
             in {
                 "amount_basis",
@@ -455,7 +566,7 @@ def check_missing(
 def normalize_row(spec: RowProviderSpec, row: Row) -> Row:
     """Normalize contract-day NaN amount before either storage or memory admission."""
     amount = row.get("amount")
-    if spec.capability_id == "contract-day" and isinstance(amount, float) and isnan(amount):
+    if spec.capability_id == "future-bar" and isinstance(amount, float) and isnan(amount):
         return {**row, "amount": None}
     return row
 

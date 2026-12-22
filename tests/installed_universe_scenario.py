@@ -25,7 +25,7 @@ class LocalProvider:
         CapabilityDeclaration(
             capability_id=cap, source="fixture", schema_version="1", history_mode="by_date"
         )
-        for cap in ("contract-catalog", "contract-observation")
+        for cap in ("future-contract-catalog", "contract-observation")
     )
 
     @staticmethod
@@ -64,7 +64,7 @@ class LocalProvider:
     def iter_events(revision, capability):
         data = json.loads(revision.read_bytes("data"))
         for row in data["rows"]:
-            if capability == "contract-catalog":
+            if capability == "future-contract-catalog":
                 for field in ("listing_date", "maturity_date"):
                     row[field] = date.fromisoformat(row[field])
                 row["known_at"] = datetime.fromisoformat(row["known_at"])
@@ -116,7 +116,7 @@ def main():
     }
     catalog_root = publish(
         Path("catalog"),
-        "contract-catalog",
+        "future-contract-catalog",
         {"complete": True, "complete_known_at": clock, "cells": ["CFFEX.IF"], "rows": [row]},
     )
     obs = {
@@ -131,10 +131,10 @@ def main():
     catalog_demand = plugin.expand(["CFFEX.IF%1"], [PREV], {})
     catalog = preflight_demands(
         catalog_demand,
-        {"contract-catalog": (["fixture"], {"revisions": (catalog_root,)})},
+        {"future-contract-catalog": (["fixture"], {"revisions": (catalog_root,)})},
         providers,
         work_dir=Path("work"),
-    )["contract-catalog"][1]
+    )["future-contract-catalog"][1]
     observation_demand = plugin.observation_demand(DAY, PREV, catalog, CUTOFF, "CFFEX.IF%1")
     assert observation_demand.items == frozenset({CoverageCell("contract-observation", PREV, "A")})
     observations = preflight_demands(

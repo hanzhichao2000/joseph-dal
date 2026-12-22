@@ -225,7 +225,7 @@ def test_receipt_records_revision_identity(tmp_path):
     result = run(tmp_path, CUTOFF)
     assert isinstance(result, Resolved)
     assert any(
-        "contract-catalog" in identity and "test" in identity and "catalog" in identity
+        "future-contract-catalog" in identity and "test" in identity and "catalog" in identity
         for identity in result.receipt.input_identities
     )
     assert any(

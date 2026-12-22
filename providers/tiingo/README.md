@@ -41,13 +41,16 @@ into examples or logs.
 
 For an account and use that permit durable retention, pass `enable_persistent_cache=True` to
 `row_provider`; omission fails before any request. The plugin supplies one `fetch` over coverage
-cells and declares `cache_default = True`; DAL admits the rows, publishes them under its own
-partitioned layout and records the receipt, so the plugin never publishes or reads a revision.
+cells and declares `cache_default = False`; when caching is enabled, DAL admits the rows,
+publishes them under its own partitioned layout and records the receipt, so the plugin never
+publishes or reads a revision.
 Only dates before DAL's closed-week boundary are eligible for shared cache discovery. Protect the
 cache and work directories. Only validated rows count as coverage. Missing dates are not
 automatically interpreted as market closures. The reader uses UTC midnight as a synthetic label
-for a source trading date, not a trade time. DAL rows carry `day`, `symbol`, `known_at` and the
-`daily_bars` fields; open interest is not stored. The revision source identity includes a digest of
+for a source trading date, not a trade time. Cached daily rows carry `day`, `symbol`, the
+`spot-bar` fields and `availability_basis="assumed"`. They omit `known_at` and
+declare no point-in-time fields. The updated source identity isolates earlier
+cache entries. Open interest is not stored. The revision source identity includes a digest of
 the explicit mapping, so changing any mapping refetches instead of reusing rows chosen under the
 old one. Credential provenance (never the token) is recorded in the request journal.
 

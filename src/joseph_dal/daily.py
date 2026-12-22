@@ -21,6 +21,7 @@ from joseph_dal.batch import (
     resolve_cache_root,
     select_preflight,
 )
+from joseph_dal.capability_ids import MINUTE_CAPABILITY_IDS
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import ProviderDiscoveryError
 from joseph_dal.host import _entry_points, _load_entry_point, _refuse_mixed_provider
@@ -30,7 +31,7 @@ from joseph_dal.row_provider import RowProviderFactory, RowProviderSpec
 from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import Stream, open_stream
 
-CAPABILITY = "contract-day"
+CAPABILITY = "future-bar"
 FIELDS = (
     "day",
     "product",
@@ -58,7 +59,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     mode.add_argument(
         "--preflight", action="store_true", help="Check exact coverage without returning rows"
     )
-    parser.add_argument("--capability", default=CAPABILITY, help="Daily capability (contract-day)")
+    parser.add_argument("--capability", default=CAPABILITY, help="Daily capability (future-bar)")
     parser.add_argument("--provider", help="Installed file provider ID from --list")
     parser.add_argument("--require-field", action="append", default=[])
     parser.add_argument("--provider-priority", action="append", default=[])
@@ -76,8 +77,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 def add_bars_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--capability", required=True)
     parser.add_argument("--provider", required=True)
-    parser.add_argument("--product", required=True)
+    parser.add_argument("--product", help="Product code for futures bars")
     parser.add_argument("--symbol", required=True)
+    parser.add_argument("--interval", required=True, type=int, help="Bar interval in minutes")
     parser.add_argument("--start", required=True, type=datetime.fromisoformat)
     parser.add_argument("--end", required=True, type=datetime.fromisoformat)
     parser.add_argument("--require-field", action="append", default=[])
@@ -129,7 +131,7 @@ def _registrations(
 
 def _day(cell: CoverageCell) -> str:
     if cell.day is None:
-        raise ValueError("contract-day coverage needs a day")
+        raise ValueError("future-bar coverage needs a day")
     return cell.day.isoformat()
 
 
@@ -172,7 +174,10 @@ def _lookup(
         result["installed_capabilities"] = {
             name: sorted(reg.capabilities) for name, reg in sorted(registrations.items())
         }
-        commands = {CAPABILITY: "daily", "contract-bars-5m": "bars"}
+        commands = {
+            CAPABILITY: "daily",
+            **{capability: "bars" for capability in sorted(MINUTE_CAPABILITY_IDS)},
+        }
         result["symbol_example"] = "X.A1"
         result["capability_details"] = {
             name: {
@@ -193,7 +198,7 @@ def _lookup(
                 }
             }
         if not eligible:
-            result["next_step"] = "Install a trusted published-only contract-day file provider."
+            result["next_step"] = "Install a trusted published-only future-bar file provider."
         return result
     if not args.provider and args.preflight:
         candidates = {}
@@ -230,7 +235,15 @@ def _lookup(
             ),
         }
 
-    demand = {CoverageCell(args.capability, day, args.product) for day in args.days}
+    demand = {
+        CoverageCell(
+            args.capability,
+            day,
+            args.symbol if args.capability == "spot-bar-minute" else args.product,
+            getattr(args, "interval", None),
+        )
+        for day in args.days
+    }
     with TemporaryDirectory() as work:
         try:
             _, selection = select_preflight(
@@ -251,23 +264,43 @@ def _lookup(
             days = {_day(cell) for cell in scoped.scope}
             events: Stream[Any, dict[str, Any]] = open_stream([scoped], args.capability)
             with closing(events) as stream:
-                while stream.peek() is not None:
-                    row = stream.next()
-                    if row["symbol"] != args.symbol:
+                while (event_time := stream.peek()) is not None:
+                    row = dict(stream.next())
+                    if args.capability == "spot-bar-minute":
+                        symbol = row.get("symbol", row.get("instrument"))
+                        if symbol != args.symbol:
+                            raise ValueError("event outside declared symbol scope")
+                    elif row["symbol"] != args.symbol:
                         continue
                     day = row["day"]
+                    if type(day) is date:
+                        day = day.isoformat()
+                        row["day"] = day
                     product = row.get("product", row.get("subject") if bars else None)
                     if bars and row.get("subject", product) != product:
                         raise ValueError("ambiguous bar product")
-                    if product != args.product or day not in days:
+                    if args.capability == "spot-bar-minute":
+                        if row.get("instrument", args.symbol) != args.symbol:
+                            raise ValueError("ambiguous bar instrument")
+                        if args.product is not None and product != args.product:
+                            raise ValueError("event outside declared product scope")
+                    elif product != args.product:
+                        raise ValueError("event outside declared scope")
+                    if day not in days:
                         raise ValueError("event outside declared scope")
                     key = day
                     if bars:
-                        timestamp = datetime.fromisoformat(row["timestamp"])
-                        if timestamp.utcoffset() is None:
+                        raw_timestamp = row.get("timestamp", event_time)
+                        timestamp = (
+                            datetime.fromisoformat(raw_timestamp)
+                            if isinstance(raw_timestamp, str)
+                            else raw_timestamp
+                        )
+                        if not isinstance(timestamp, datetime) or timestamp.utcoffset() is None:
                             raise ValueError("bar timestamp needs timezone")
                         if not args.start <= timestamp <= args.end:
                             continue
+                        row.setdefault("timestamp", timestamp.isoformat())
                         key = timestamp.astimezone(UTC).isoformat()
                     if key in rows:
                         if bars:
@@ -348,6 +381,12 @@ def _conflict() -> dict[str, Any]:
     }
 
 
+def _json_value(value: Any) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    raise TypeError("unsupported query value")
+
+
 def run(args: argparse.Namespace) -> int:
     context: dict[str, Any] = {"capability": args.capability}
     bars = getattr(args, "bars", False)
@@ -392,8 +431,13 @@ def run(args: argparse.Namespace) -> int:
     try:
         cache = resolve_cache_root(args.cache_dir)
         context["cache_dir"] = str(cache)
-        supported = "contract-bars-5m" if bars else CAPABILITY
-        if args.capability != supported:
+        if bars:
+            supported = " or ".join(sorted(MINUTE_CAPABILITY_IDS))
+            supported_ok = args.capability in MINUTE_CAPABILITY_IDS
+        else:
+            supported = CAPABILITY
+            supported_ok = args.capability == CAPABILITY
+        if not supported_ok:
             rows: dict[str, str] = {}
             registrations = _registrations(
                 argparse.Namespace(list=True, module=getattr(args, "module", None)), rows
@@ -413,7 +457,8 @@ def run(args: argparse.Namespace) -> int:
                 result["reason"] = "unregistered_capability"
                 result["suggestions"] = get_close_matches(args.capability, sorted(installed), n=1)
         elif not args.list and (
-            not all((args.product, args.symbol, args.days))
+            not all((args.symbol, args.days))
+            or (args.capability != "spot-bar-minute" and not args.product)
             or (not args.provider and not args.preflight)
         ):
             result = {
@@ -422,7 +467,7 @@ def run(args: argparse.Namespace) -> int:
             }
         else:
             result = _lookup(args, cache)
-        output = json.dumps(context | result, allow_nan=False)
+        output = json.dumps(context | result, allow_nan=False, default=_json_value)
     except Exception as exc:  # noqa: BLE001
         # Provider failures can include private configuration. Do not echo them.
         if isinstance(exc, ValueError) and str(exc).startswith("cache overlap conflict"):

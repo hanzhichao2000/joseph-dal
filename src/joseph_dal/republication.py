@@ -39,11 +39,23 @@ def authority_lineage(records: Iterable[RevisionRecord]) -> bytes:
 
 
 def validate_authority(
-    authority: AdmittedRevision, sources: Iterable[AdmittedRevision], *, path: str
+    authority: AdmittedRevision,
+    sources: Iterable[AdmittedRevision],
+    *,
+    path: str,
+    expected_record: RevisionRecord | None = None,
 ) -> None:
-    """Check all admitted sources against a verified authority's lineage file."""
-    if authority.record.capability_id != "contract-authority":
-        raise RevisionVerificationError("not a contract-authority revision")
+    """Check receipt-bound lineage; historical authority requires an independent pin."""
+    capability = authority.record.capability_id
+    if capability == "contract-authority":
+        if expected_record is None or authority.record != expected_record:
+            raise RevisionVerificationError(
+                "historical contract-authority requires its exact expected record"
+            )
+    elif capability != "future-contract-authority":
+        raise RevisionVerificationError("not a future-contract-authority revision")
+    if expected_record is not None and authority.record != expected_record:
+        raise RevisionVerificationError("authority expected record mismatch")
     try:
         raw = json.loads(authority.read_bytes(path))
         if not isinstance(raw, dict) or set(raw) != {"derived_from"}:

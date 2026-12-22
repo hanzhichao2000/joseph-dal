@@ -27,7 +27,7 @@ from joseph_dal.row_registration import register_row_provider
 from joseph_dal.row_store import iter_rows
 from joseph_dal.verify import admit_receipt_file
 
-CAP = "contract-day"
+CAP = "future-bar"
 CELL = CoverageCell(CAP, date(2024, 1, 2), "IF2401")
 
 V1 = CapabilitySchema(
@@ -112,7 +112,7 @@ def test_row_spec_declaring_schema_version_is_refused_naming_provider_and_capabi
         cell_key=base.cell_key,
         fetch=base.fetch,
     )
-    with pytest.raises(ProviderDiscoveryError, match=r"'fixture'.*schema_version.*'contract-day'"):
+    with pytest.raises(ProviderDiscoveryError, match=r"'fixture'.*schema_version.*'future-bar'"):
         discover_batch_providers([module_with({"fixture": planted})], schemas=registry())
 
 
@@ -126,7 +126,7 @@ def test_row_class_declaring_schema_version_is_refused_naming_provider_and_capab
         def fetch(self, cells):
             return ()
 
-    with pytest.raises(ProviderDiscoveryError, match=r"'planted'.*schema_version.*'contract-day'"):
+    with pytest.raises(ProviderDiscoveryError, match=r"'planted'.*schema_version.*'future-bar'"):
         discover_batch_providers([module_with({"planted": Planted})], schemas=registry())
 
 
@@ -151,9 +151,9 @@ def test_current_and_previous_versions_are_admitted_with_provenance():
 
 def test_older_version_is_refused_naming_capability_and_version():
     reg = registry(V1, V2, V3)
-    with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'1'"):
+    with pytest.raises(SchemaVersionRefused, match=r"'future-bar'.*'1'"):
         reg.admit_version(CAP, "1")
-    with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'vendor-7'"):
+    with pytest.raises(SchemaVersionRefused, match=r"'future-bar'.*'vendor-7'"):
         reg.admit_version(CAP, "vendor-7")
 
 
@@ -199,7 +199,7 @@ def test_pinned_revision_window_uses_registered_previous_reader(tmp_path: Path):
     without = _BatchSource(
         no_reader, no_reader.capabilities[CAP], "strict_local", tmp_path / "w0", tmp_path / "t0"
     )
-    with pytest.raises(SchemaReaderMissing, match=r"'contract-day'.*'2'.*reader"):
+    with pytest.raises(SchemaReaderMissing, match=r"'future-bar'.*'2'.*reader"):
         preflight({CELL}, SourceSpec(without, revisions=(root,)))
     result = preflight({CELL}, SourceSpec(source, revisions=(root,)))
     assert result.revisions[0].revision.record.schema_version == "2"
@@ -210,7 +210,7 @@ def test_pinned_revision_window_uses_registered_previous_reader(tmp_path: Path):
     source = _BatchSource(
         refused, refused.capabilities[CAP], "strict_local", tmp_path / "w3", tmp_path / "t3"
     )
-    with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'2'"):
+    with pytest.raises(SchemaVersionRefused, match=r"'future-bar'.*'2'"):
         preflight({CELL}, SourceSpec(source, revisions=(root,)))
 
 
@@ -306,7 +306,7 @@ def test_rows_without_diagnostics_use_partitioned_format(tmp_path: Path):
 
 
 def test_new_data_capability_requires_a_review():
-    with pytest.raises(RowProviderError, match="'contract-day'.*review"):
+    with pytest.raises(RowProviderError, match="'future-bar'.*review"):
         SchemaRegistry().register(V1)
 
 
@@ -355,7 +355,7 @@ def test_derived_daily_bars_style_projection_provider_is_admitted():
         published_only = True
         capabilities = (
             CapabilityDeclaration(
-                capability_id="daily_bars",
+                capability_id="spot-bar",
                 schema_version="1",
                 source="derived-file",
                 history_mode="by_date",
@@ -366,7 +366,7 @@ def test_derived_daily_bars_style_projection_provider_is_admitted():
     registration = discover_batch_providers(
         [module_with({"derived_daily_bars": DerivedDailyBars})]
     )["derived_daily_bars"]
-    assert registration.capabilities["daily_bars"].projected_from == ("etf_daily_inputs",)
+    assert registration.capabilities["spot-bar"].projected_from == ("etf_daily_inputs",)
 
 
 def test_bridged_revision_at_the_previous_version_is_admitted_as_a_projection():
@@ -384,7 +384,7 @@ def test_blank_projected_from_on_a_class_declaration_is_refused():
         transports = ("file",)
         capabilities = (
             CapabilityDeclaration(
-                capability_id="daily_bars",
+                capability_id="spot-bar",
                 schema_version="1",
                 source="s",
                 history_mode="by_date",
@@ -443,7 +443,7 @@ def test_previous_revision_is_acquired_and_reused_from_cache(tmp_path: Path):
     with pytest.raises(GapError):
         cached_preflight({CELL}, latest, cache)
     rejected = AcquiredSource(newer, newer.capabilities[CAP], "live", tmp_path / "w5", cache)
-    with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'2'"):
+    with pytest.raises(SchemaVersionRefused, match=r"'future-bar'.*'2'"):
         preflight({CELL}, rejected)
     assert root.exists()
 
@@ -631,7 +631,7 @@ def test_published_cache_uses_configured_previous_revision_boundary(tmp_path: Pa
         latest = register_row_provider(
             spec(fields=("close", "margin_rate", "amount")), registry=registry(V1, V2, V3, v4)
         )
-        with pytest.raises(SchemaVersionRefused, match=r"'contract-day'.*'2'"):
+        with pytest.raises(SchemaVersionRefused, match=r"'future-bar'.*'2'"):
             latest.provider.closed_week_before_for_revision(revision)
         current = register_row_provider(
             spec(), registry=registry(V1, V2), week=lambda: date(2024, 1, 8)

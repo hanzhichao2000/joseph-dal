@@ -16,7 +16,7 @@ from joseph_dal import CapabilityDeclaration, CoverageCell
 from joseph_dal.cli import main
 from joseph_dal.coverage import Coverage
 
-CAP = "contract-day"
+CAP = "future-bar"
 DAY = "2024-01-02"
 NEXT = "2024-01-03"
 SCRIPT = Path(__file__).parents[1] / "examples" / "daily_query.py"
@@ -57,7 +57,12 @@ class Published:
         for row in json.loads(revision.read_bytes("data")):
             day = date.fromisoformat(row["day"])
             yield (
-                CoverageCell(capability, day, row["product"]),
+                CoverageCell(
+                    capability,
+                    day,
+                    row["product"],
+                    5 if capability == "future-bar-minute" else None,
+                ),
                 datetime(2024, 1, day.day, 16, tzinfo=UTC),
                 row,
             )
@@ -375,19 +380,21 @@ def test_preflight_isolates_provider_failure(daily, plugin, monkeypatch, tmp_pat
 @pytest.fixture
 def bars_query(plugin, monkeypatch, capsys, tmp_path):
     class Bars(Published):
+        supported_intervals = (5,)
+
         @staticmethod
         def iter_events(revision, capability):
             for item in json.loads(revision.read_bytes("data")):
                 product = item.get("product", item.get("subject"))
                 yield (
-                    CoverageCell(capability, date.fromisoformat(item["day"]), product),
+                    CoverageCell(capability, date.fromisoformat(item["day"]), product, 5),
                     datetime.fromisoformat(item["known_at"]),
                     item,
                 )
 
         capabilities = (
             CapabilityDeclaration(
-                capability_id="contract-bars-5m",
+                capability_id="future-bar-minute",
                 schema_version="1",
                 source="example",
                 history_mode="by_date",
@@ -399,7 +406,7 @@ def bars_query(plugin, monkeypatch, capsys, tmp_path):
             return Coverage(
                 "example",
                 "1",
-                frozenset(cell for cell, _, _ in cls.iter_events(revision, "contract-bars-5m")),
+                frozenset(cell for cell, _, _ in cls.iter_events(revision, "future-bar-minute")),
                 True,
             )
 
@@ -417,13 +424,13 @@ def bars_query(plugin, monkeypatch, capsys, tmp_path):
         receipt = next(tmp_path.glob("*/one/receipt.json"))
         record = RevisionRecord.from_json(receipt.read_text())
         replacement = RevisionRecord(
-            capability_id="contract-bars-5m",
+            capability_id="future-bar-minute",
             schema_version="1",
             source="example",
             revision_id="one",
             files=record.files,
             content_digest=RevisionRecord.compute_content_digest(
-                "contract-bars-5m", "1", "example", record.files
+                "future-bar-minute", "1", "example", record.files
             ),
         )
         receipt.write_text(replacement.to_json())
@@ -431,7 +438,9 @@ def bars_query(plugin, monkeypatch, capsys, tmp_path):
             [
                 "bars",
                 "--capability",
-                "contract-bars-5m",
+                "future-bar-minute",
+                "--interval",
+                "5",
                 "--provider",
                 "sample",
                 "--product",
@@ -573,9 +582,10 @@ def test_bars_reads_verified_rows_with_independent_states(
     plugin, monkeypatch, capsys, tmp_path, case
 ):
     class Bars(Published):
+        supported_intervals = (5,)
         capabilities = (
             CapabilityDeclaration(
-                capability_id="contract-bars-5m",
+                capability_id="future-bar-minute",
                 schema_version="1",
                 source="example",
                 history_mode="by_date",
@@ -584,7 +594,7 @@ def test_bars_reads_verified_rows_with_independent_states(
 
     @classmethod
     def coverage(cls, revision):
-        cells = frozenset(cell for cell, _, _ in cls.iter_events(revision, "contract-bars-5m"))
+        cells = frozenset(cell for cell, _, _ in cls.iter_events(revision, "future-bar-minute"))
         return Coverage("example", "1", cells, True)
 
     Bars.coverage = coverage
@@ -606,13 +616,13 @@ def test_bars_reads_verified_rows_with_independent_states(
     receipt = next(tmp_path.glob("*/one/receipt.json"))
     record = RevisionRecord.from_json(receipt.read_text())
     replacement = RevisionRecord(
-        capability_id="contract-bars-5m",
+        capability_id="future-bar-minute",
         schema_version="1",
         source="example",
         revision_id="one",
         files=record.files,
         content_digest=RevisionRecord.compute_content_digest(
-            "contract-bars-5m", "1", "example", record.files
+            "future-bar-minute", "1", "example", record.files
         ),
     )
     receipt.write_text(replacement.to_json())
@@ -620,7 +630,9 @@ def test_bars_reads_verified_rows_with_independent_states(
         [
             "bars",
             "--capability",
-            "contract-bars-5m",
+            "future-bar-minute",
+            "--interval",
+            "5",
             "--provider",
             "sample",
             "--product",
@@ -804,6 +816,90 @@ def test_daily_refuses_ambiguous_cache_on_preflight(daily, tmp_path):
     assert "rows" not in result
 
 
+def test_bars_supports_spot_bar_minute(plugin, monkeypatch, capsys, tmp_path):
+    class Bars(Published):
+        supported_intervals = (1, 5)
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="spot-bar-minute",
+                schema_version="1",
+                source="example",
+                history_mode="by_date",
+            ),
+        )
+
+        @staticmethod
+        def iter_events(revision, capability):
+            for item in json.loads(revision.read_bytes("data")):
+                yield (
+                    CoverageCell(
+                        capability,
+                        date.fromisoformat(item["day"]),
+                        item["symbol"],
+                        1,
+                    ),
+                    datetime.fromisoformat(item["known_at"]),
+                    item,
+                )
+
+        @classmethod
+        def coverage(cls, revision):
+            return Coverage(
+                "example",
+                "1",
+                frozenset(cell for cell, _, _ in cls.iter_events(revision, "spot-bar-minute")),
+                True,
+            )
+
+    plugin.Published = Bars
+    plugin.DAL_PROVIDERS["sample"] = Bars
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)
+        ],
+    )
+    sample = dict(row(), timestamp="2024-01-02T10:00:00+00:00")
+    publish(tmp_path, "one", sample)
+    receipt = next(tmp_path.glob("*/one/receipt.json"))
+    record = RevisionRecord.from_json(receipt.read_text())
+    replacement = RevisionRecord(
+        capability_id="spot-bar-minute",
+        schema_version="1",
+        source="example",
+        revision_id="one",
+        files=record.files,
+        content_digest=RevisionRecord.compute_content_digest(
+            "spot-bar-minute", "1", "example", record.files
+        ),
+    )
+    receipt.write_text(replacement.to_json())
+    status = main(
+        [
+            "bars",
+            "--capability",
+            "spot-bar-minute",
+            "--interval",
+            "1",
+            "--provider",
+            "sample",
+            "--product",
+            "A",
+            "--symbol",
+            "X.A1",
+            "--start",
+            "2024-01-02T09:00:00+00:00",
+            "--end",
+            "2024-01-02T11:00:00+00:00",
+            "--cache-dir",
+            str(tmp_path),
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert status == 0, result
+    assert result["rows"] == [sample]
+
+
 def test_bars_missing_days_keep_local_coverage_not_utc_instants(bars_query):
     rows = [dict(row(), timestamp=f"{DAY}T06:{minute}:00+08:00") for minute in (35, 40)]
     code, result = bars_query(
@@ -825,7 +921,7 @@ def test_bars_unsupported_guides_to_discovery(bars_query, extra):
     assert result["status"] == "unsupported"
     assert "joseph-dal daily --list" in result["next_step"]
     assert "installed_capabilities" in result["next_step"]
-    assert "contract-bars-5m" in result["next_step"]
+    assert "future-bar-minute" in result["next_step"]
 
 
 def test_capability_suggestions_use_installed_declarations_without_cache(daily, monkeypatch):
@@ -852,7 +948,7 @@ def test_example_capability_hint_uses_explicit_module(plugin, monkeypatch, capsy
     monkeypatch.setattr(
         sys,
         "argv",
-        [str(SCRIPT), "--module", plugin.__name__, "--list", "--capability", "contract-da"],
+        [str(SCRIPT), "--module", plugin.__name__, "--list", "--capability", "future-ba"],
     )
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(str(SCRIPT), run_name="__main__")
@@ -882,3 +978,176 @@ def test_list_includes_row_schema_without_activating_factory(daily, plugin, monk
         "schema": "1",
         "query": None,
     }
+
+
+@pytest.mark.parametrize(
+    "conflict", [None, "instrument_only", "instrument", "product_subject", "coverage"]
+)
+def test_spot_minute_symbol_only_query_uses_exact_symbol_coverage(
+    plugin, monkeypatch, capsys, tmp_path, conflict
+):
+    class Bars(Published):
+        supported_intervals = (5,)
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="spot-bar-minute",
+                schema_version="1",
+                source="example",
+                history_mode="by_date",
+            ),
+        )
+
+        @staticmethod
+        def iter_events(revision, capability):
+            for item in json.loads(revision.read_bytes("data")):
+                yield (
+                    CoverageCell(
+                        capability,
+                        date.fromisoformat(item["day"]),
+                        item.get("symbol", item["instrument"]),
+                        5,
+                    ),
+                    datetime.fromisoformat(item["known_at"]),
+                    item,
+                )
+
+        @classmethod
+        def coverage(cls, revision):
+            return Coverage(
+                "example",
+                "1",
+                frozenset(cell for cell, _, _ in cls.iter_events(revision, "spot-bar-minute")),
+                True,
+            )
+
+    plugin.Published = Bars
+    plugin.DAL_PROVIDERS["sample"] = Bars
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)
+        ],
+    )
+    sample = {
+        "day": DAY,
+        "symbol": "EX.A1",
+        "instrument": "EX.A1",
+        "timestamp": "2024-01-02T02:30:00+00:00",
+        "known_at": "2024-01-02T02:30:00+00:00",
+        "close": 10,
+    }
+    if conflict == "instrument_only":
+        sample.pop("symbol")
+    elif conflict == "instrument":
+        sample["instrument"] = "EX.OTHER"
+    elif conflict == "product_subject":
+        sample.update(product="A", subject="B")
+    elif conflict == "coverage":
+        sample["symbol"] = "EX.OTHER"
+    publish(tmp_path, "one", sample)
+    receipt = next(tmp_path.glob("*/one/receipt.json"))
+    record = RevisionRecord.from_json(receipt.read_text())
+    receipt.write_text(
+        RevisionRecord(
+            capability_id="spot-bar-minute",
+            schema_version="1",
+            source="example",
+            revision_id="one",
+            files=record.files,
+            content_digest=RevisionRecord.compute_content_digest(
+                "spot-bar-minute", "1", "example", record.files
+            ),
+        ).to_json()
+    )
+    status = main(
+        [
+            "bars",
+            "--capability",
+            "spot-bar-minute",
+            "--interval",
+            "5",
+            "--provider",
+            "sample",
+            "--symbol",
+            "EX.A1",
+            "--start",
+            "2024-01-02T02:00:00+00:00",
+            "--end",
+            "2024-01-02T03:00:00+00:00",
+            "--cache-dir",
+            str(tmp_path),
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    if conflict in (None, "instrument_only"):
+        assert status == 0, result
+        assert result["rows"] == [sample]
+    else:
+        assert status == 1, result
+        assert result["status"] == ("gap" if conflict == "coverage" else "error")
+        assert "rows" not in result
+
+
+def test_spot_minute_query_reads_row_store_without_synthetic_timestamp(
+    plugin, monkeypatch, capsys, tmp_path
+):
+    from joseph_dal.row_provider import RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    cell = CoverageCell("spot-bar-minute", date(2024, 1, 2), "EX.A1", 5)
+    row = {
+        "day": date(2024, 1, 2),
+        "symbol": "EX.A1",
+        "instrument": "EX.A1",
+        "bar_timestamp": "2024-01-02T10:25:00+08:00",
+        "known_at": "2024-01-02T10:30:00+08:00",
+        "close": 10.0,
+    }
+    spec = RowProviderSpec(
+        "sample",
+        "spot-bar-minute",
+        ("bar_timestamp", "instrument", "close"),
+        ("close",),
+        lambda row: cell,
+        lambda cells: [row],
+        transports=("file",),
+        supported_intervals=(5,),
+    )
+    provider = register_row_provider(
+        spec, registry=default_registry(), published_only=True, week=lambda: date(2024, 1, 8)
+    ).provider
+    target = tmp_path / ("provider-" + sha256(b"sample").hexdigest())
+    target.mkdir()
+    assert len(tuple(provider().acquire(frozenset({cell}), target_dir=target))) == 1
+    plugin.Published = provider
+    plugin.DAL_PROVIDERS["sample"] = provider
+    monkeypatch.setattr(
+        "joseph_dal.daily._entry_points",
+        lambda group: [
+            EntryPoint(name="sample", value=f"{plugin.__name__}:Published", group=group)
+        ],
+    )
+    status = main(
+        [
+            "bars",
+            "--capability",
+            "spot-bar-minute",
+            "--interval",
+            "5",
+            "--provider",
+            "sample",
+            "--symbol",
+            "EX.A1",
+            "--start",
+            "2024-01-02T10:00:00+08:00",
+            "--end",
+            "2024-01-02T11:00:00+08:00",
+            "--cache-dir",
+            str(tmp_path),
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert status == 0, result
+    assert result["rows"][0]["symbol"] == "EX.A1"
+    assert result["rows"][0]["known_at"] == "2024-01-02T10:30:00+08:00"

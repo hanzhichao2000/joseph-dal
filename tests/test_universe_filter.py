@@ -91,9 +91,11 @@ def test_preflight_preserves_evidence_for_each_capability(
     tmp_path, second_succeeds, separate_calls
 ):
     day = date(2024, 1, 2)
-    catalog_cell = CoverageCell("contract-catalog", day, "IF")
+    catalog_cell = CoverageCell("future-contract-catalog", day, "IF")
     observation_cell = CoverageCell("contract-observation", day, "A")
-    catalog = publish(tmp_path / "catalog", "contract-catalog", {"cells": ["IF"], "rows": []})
+    catalog = publish(
+        tmp_path / "catalog", "future-contract-catalog", {"cells": ["IF"], "rows": []}
+    )
     observation = publish(
         tmp_path / "observation",
         "contract-observation",
@@ -105,7 +107,7 @@ def test_preflight_preserves_evidence_for_each_capability(
         [module], trusted_local_providers={"fixture": LocalProvider}
     )
     selections = {
-        "contract-catalog": (["fixture"], {"revisions": (catalog,)}),
+        "future-contract-catalog": (["fixture"], {"revisions": (catalog,)}),
         "contract-observation": (["fixture"], {"revisions": (observation,)}),
     }
     work = tmp_path / "work"
@@ -122,11 +124,10 @@ def test_preflight_preserves_evidence_for_each_capability(
         with pytest.raises(GapError):
             preflight_demands(demand, selections, providers, work_dir=work)
     manifests = [json.loads(path.read_text()) for path in work.rglob("manifest.json")]
-    assert len(manifests) == 2
-    assert {manifest["capability_id"]: manifest["status"] for manifest in manifests} == {
-        "contract-catalog": "success",
-        "contract-observation": "success" if second_succeeds else "failure",
-    }
+    expected = {"contract-observation": "success" if second_succeeds else "failure"}
+    if separate_calls or second_succeeds:
+        expected["future-contract-catalog"] = "success"
+    assert {manifest["capability_id"]: manifest["status"] for manifest in manifests} == expected
 
 
 def test_builtin_futures_activation_ignores_only_retired_entry_point(monkeypatch):

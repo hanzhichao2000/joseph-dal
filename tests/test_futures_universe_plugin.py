@@ -145,7 +145,9 @@ def test_expand_demands_catalog_for_explicit_previous_sessions():
     from joseph_dal.futures_universe import FuturesUniverseFilter
 
     demand = FuturesUniverseFilter().expand(["CFFEX.IF%1"], [PREVIOUS], {})
-    assert demand.items == frozenset({CoverageCell("contract-catalog", PREVIOUS, "CFFEX.IF")})
+    assert demand.items == frozenset(
+        {CoverageCell("future-contract-catalog", PREVIOUS, "CFFEX.IF")}
+    )
 
 
 @pytest.mark.parametrize(("rule", "expected"), [("%2", "C"), ("@2", "B"), ("$2", "A"), ("*2", "B")])
@@ -169,7 +171,7 @@ def test_nth_expansion_keeps_product_case_and_fixed_demand_separate():
     plugin = FuturesUniverseFilter()
     assert require_filter({"futures": plugin}, "SHFE.rb@12") is plugin
     demand = plugin.expand(["SHFE.rb*1", "SHFE.rb*2", "SHFE.rb@12", "DCE.m2305"], [PREVIOUS], {})
-    assert demand.items == frozenset({CoverageCell("contract-catalog", PREVIOUS, "SHFE.rb")})
+    assert demand.items == frozenset({CoverageCell("future-contract-catalog", PREVIOUS, "SHFE.rb")})
     for selector in ("SHFE.rb*0", "SHFE.rb@01", "SHFE.rb%X", "SHFE.rb*1@2"):
         with pytest.raises(ValueError):
             require_filter({"futures": plugin}, selector)

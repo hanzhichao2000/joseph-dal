@@ -68,7 +68,7 @@ class TiingoProvider:
     cache_default = False
     capabilities = (
         CapabilityDeclaration(
-            capability_id="daily_bars",
+            capability_id="spot-bar",
             source="tiingo",
             schema_version="tiingo-daily-raw-adjusted-v2",
             history_mode="by_date",
@@ -248,7 +248,7 @@ class TiingoProvider:
         return [result[day] for day in sorted(result)]
 
     def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
-        if capability != "daily_bars" or window is None or self._export_config is None:
+        if capability != "spot-bar" or window is None or self._export_config is None:
             raise ValueError("daily export requires an explicit window and persistent opt-in")
         mapping, days, interval = self._export_config
         if window.end < window.start or any(not window.start <= day <= window.end for day in days):
@@ -287,12 +287,12 @@ class TiingoProvider:
                     "expected_records",
                     "corporate_actions",
                 )
-            ) or list(dal["sources"].get("daily_bars", ())) != ["tiingo"]:
+            ) or list(dal["sources"].get("spot-bar", ())) != ["tiingo"]:
                 return False
             settings = dal["providers"]["tiingo"]
             if settings.get("cache", False) is not False:
                 return False
-            for source in dal["sources"].get("trading_calendar", ()):
+            for source in dal["sources"].get("trading-calendar", ()):
                 if dal["providers"][source].get("calendar") != settings.get("calendar"):
                     return False
             declared = memory.mappings(settings)
@@ -314,7 +314,7 @@ class TiingoProvider:
 
     def memory_sources(self, capability: str, settings: Mapping[str, Any]) -> Any:
         """Build the in-memory source for one capability from the host's settings."""
-        if capability != "daily_bars":
+        if capability != "spot-bar":
             raise ValueError(f"Tiingo serves no {capability} capability in memory")
         return memory.daily_source(self, settings)
 

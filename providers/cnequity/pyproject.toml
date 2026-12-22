@@ -12,6 +12,9 @@ license = { text = "Proprietary - license to be decided by the owner" }
 
 [project.entry-points."joseph_dal.providers"]
 cnequity = "joseph_dal_cnequity:CnequityProvider"
+cnequity_action_rows = "joseph_dal_cnequity.rows:cnequity_action_rows"
+cnequity_daily_rows = "joseph_dal_cnequity.rows:cnequity_daily_rows"
+cnequity_calendar_rows = "joseph_dal_cnequity.rows:cnequity_calendar_rows"
 
 [tool.setuptools.packages.find]
 where = ["src"]

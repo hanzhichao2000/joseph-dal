@@ -22,7 +22,7 @@ from joseph_dal.row_store import (
 from joseph_dal.verify import admit_receipt_file
 
 SCHEMA = CapabilitySchema(
-    capability_id="daily_bars",
+    capability_id="spot-bar",
     schema_version="1",
     fields=("close", "amount"),
     pit_fields=("close",),
@@ -32,11 +32,11 @@ SCHEMA = CapabilitySchema(
 def spec():
     return RowProviderSpec(
         provider_id="fixture",
-        capability_id="daily_bars",
+        capability_id="spot-bar",
         fields=("close", "amount"),
         pit_fields=("close",),
         cell_key=lambda row: CoverageCell(
-            "daily_bars", date.fromisoformat(row["day"]), row["symbol"]
+            "spot-bar", date.fromisoformat(row["day"]), row["symbol"]
         ),
         fetch=lambda cells: (),
     )
@@ -52,7 +52,7 @@ def pairs():
     result = []
     for symbol in ("AAA", "BBB"):
         for index, day in enumerate(months()):
-            cell = CoverageCell("daily_bars", day, symbol)
+            cell = CoverageCell("spot-bar", day, symbol)
             row = {
                 "day": day.isoformat(),
                 "symbol": symbol,
@@ -74,7 +74,7 @@ class Export:
 
 def published(tmp_path: Path):
     record = publish_revision(
-        Export(pairs()), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+        Export(pairs()), "spot-bar", None, tmp_path / "revision", receipt_name="receipt.json"
     )
     return admit_receipt_file(tmp_path / "revision", "receipt.json", record)
 
@@ -92,7 +92,7 @@ def test_window_read_touches_only_overlapping_partitions(tmp_path):
     revision = published(tmp_path)
     manifest = read_partition_manifest(revision)
     window = {
-        CoverageCell("daily_bars", day, symbol)
+        CoverageCell("spot-bar", day, symbol)
         for symbol in ("AAA", "BBB")
         for day in months()
         if day.year == 2015
@@ -111,7 +111,7 @@ def test_window_read_touches_only_overlapping_partitions(tmp_path):
 
 def test_default_stamp_is_the_day_start(tmp_path):
     revision = published(tmp_path)
-    cell = CoverageCell("daily_bars", date(2015, 3, 15), "AAA")
+    cell = CoverageCell("spot-bar", date(2015, 3, 15), "AAA")
     ((seen, stamp, row),) = list(iter_rows(revision, spec=spec(), cells=frozenset({cell})))
     assert seen == cell
     assert stamp == datetime(2015, 3, 15, 0, 0, tzinfo=UTC)
@@ -126,7 +126,7 @@ def test_registry_still_validates_the_spec_used_for_storage():
 
 def test_existing_partition_reader_decodes_written_rows(tmp_path):
     revision = published(tmp_path)
-    cell = CoverageCell("daily_bars", date(2015, 3, 15), "AAA")
+    cell = CoverageCell("spot-bar", date(2015, 3, 15), "AAA")
     ((seen, stamp, payload),) = iter_partitioned_rows(
         revision, cells=frozenset({cell}), columns=("close",)
     )
@@ -144,7 +144,7 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
         day += timedelta(days=1)
     entries = [
         (
-            CoverageCell("daily_bars", day, symbol),
+            CoverageCell("spot-bar", day, symbol),
             {
                 "close": float(i),
                 "amount": None if i % 7 == 0 else float(i * 10),
@@ -155,7 +155,7 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
         for i, day in enumerate(days)
         for symbol in ("AAA", "BBB")
     ]
-    empty_cells = frozenset(CoverageCell("daily_bars", day, "EMPTY") for day in days[::7])
+    empty_cells = frozenset(CoverageCell("spot-bar", day, "EMPTY") for day in days[::7])
 
     class EmptyExport:
         def export(self, capability, window, out_dir):
@@ -164,14 +164,14 @@ def test_253_session_read_opens_only_overlapping_months(tmp_path, monkeypatch, c
             )
 
     record = publish_revision(
-        EmptyExport(), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+        EmptyExport(), "spot-bar", None, tmp_path / "revision", receipt_name="receipt.json"
     )
     revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
     manifest = read_partition_manifest(revision)
     chosen = days[1300:1553]
     assert len(chosen) == 253
     cells = frozenset(
-        CoverageCell("daily_bars", day, symbol) for day in chosen for symbol in ("AAA", "BBB")
+        CoverageCell("spot-bar", day, symbol) for day in chosen for symbol in ("AAA", "BBB")
     )
     cells |= frozenset(cell for cell in empty_cells if cell.day in chosen)
     assert any(cell.day in chosen for cell in empty_cells)
@@ -253,20 +253,20 @@ def test_uncovered_cell_does_not_open_same_month_partition(tmp_path, monkeypatch
         return original(path)
 
     monkeypatch.setattr(revision, "open_verified", record_open)
-    missing = CoverageCell("daily_bars", date(2015, 3, 16), "AAA")
+    missing = CoverageCell("spot-bar", date(2015, 3, 16), "AAA")
     assert list(iter_rows(revision, spec=spec(), cells=frozenset({missing}))) == []
     assert opened == []
 
 
 def test_late_known_at_does_not_reorder_or_break_the_daily_stream(tmp_path):
-    first = CoverageCell("daily_bars", date(2024, 1, 2), "AAA")
-    second = CoverageCell("daily_bars", date(2024, 1, 3), "AAA")
+    first = CoverageCell("spot-bar", date(2024, 1, 2), "AAA")
+    second = CoverageCell("spot-bar", date(2024, 1, 3), "AAA")
     entries = [
         (first, {"close": 1.0, "amount": 2.0, "known_at": datetime(2024, 1, 10, tzinfo=UTC)}),
         (second, {"close": 1.0, "amount": 2.0, "known_at": datetime(2024, 1, 4, tzinfo=UTC)}),
     ]
     record = publish_revision(
-        Export(entries), "daily_bars", None, tmp_path / "revision", receipt_name="receipt.json"
+        Export(entries), "spot-bar", None, tmp_path / "revision", receipt_name="receipt.json"
     )
     revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
     events = list(iter_rows(revision, spec=spec()))
@@ -275,6 +275,19 @@ def test_late_known_at_does_not_reorder_or_break_the_daily_stream(tmp_path):
         (second, datetime(2024, 1, 3, tzinfo=UTC)),
     ]
     assert events[0][2]["known_at"] == datetime(2024, 1, 10, tzinfo=UTC)
+
+    # Old persisted rows keep their replay order, but cannot prove an earlier cutoff.
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.streaming import ScopedRevision, open_stream
+
+    registry = SchemaRegistry()
+    registry.register(SCHEMA)
+    provider = register_row_provider(spec(), registry=registry).provider
+    scoped = ScopedRevision(revision, frozenset({first}), provider)
+    with pytest.raises(ValueError, match="unavailable"):
+        open_stream([scoped], "spot-bar", cutoff=datetime(2024, 1, 5, tzinfo=UTC)).next()
+    visible = open_stream([scoped], "spot-bar", cutoff=datetime(2024, 1, 10, tzinfo=UTC))
+    assert visible.next()["close"] == 1.0
 
 
 def test_row_missing_a_declared_field_is_refused(tmp_path):

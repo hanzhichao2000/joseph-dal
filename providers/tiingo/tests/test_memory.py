@@ -35,7 +35,7 @@ EARLY, REGULAR = date(2024, 11, 29), date(2024, 12, 2)
 
 
 def _cells(*days, symbols=(SPY, BIL)):
-    return frozenset(CoverageCell("daily_bars", day, symbol) for day in days for symbol in symbols)
+    return frozenset(CoverageCell("spot-bar", day, symbol) for day in days for symbol in symbols)
 
 
 def _payload(requests, *, adjusted=True, split=1):
@@ -187,13 +187,13 @@ def test_calendar_rows_follow_xnys_sessions_and_early_closes():
     source = mem.ExchangeCalendarMemorySource("XNYS")
     days = (date(2024, 11, 28), EARLY, date(2024, 11, 30), REGULAR)
     result = admit_memory(
-        frozenset(CoverageCell("trading_calendar", day, None) for day in days), source
+        frozenset(CoverageCell("trading-calendar", day, None) for day in days), source
     )
     rows = [row for _, row in result.events()]
     assert [row["is_trading"] for row in rows] == [False, True, False, True]
     assert [row["day"] for row in rows] == list(days)
     assert all(row["trade_date"] == row["day"] for row in rows)
-    assert result.revisions[0].record.capability_id == "trading_calendar"
+    assert result.revisions[0].record.capability_id == "trading-calendar"
 
 
 def test_validate_daily_universe_requires_mappings_for_the_whole_universe():
@@ -203,7 +203,7 @@ def test_validate_daily_universe_requires_mappings_for_the_whole_universe():
             "end": date(2024, 12, 2),
             "universe": [{"symbol": SPY}, {"symbol": BIL}],
             "dal": {
-                "sources": {"daily_bars": ["tiingo"]},
+                "sources": {"spot-bar": ["tiingo"]},
                 "providers": {"tiingo": SETTINGS, "exchange_calendars": {"calendar": "XNYS"}},
             },
         }
@@ -216,18 +216,18 @@ def test_validate_daily_universe_requires_mappings_for_the_whole_universe():
     assert TiingoProvider.validate_daily_universe(config(dal={"cache_dir": "/tmp/x"})) is False
     assert (
         TiingoProvider.validate_daily_universe(
-            config(dal={"corporate_actions": {"source": "daily_bars"}})
+            config(dal={"corporate_actions": {"source": "spot-bar"}})
         )
         is False
     )
     assert (
-        TiingoProvider.validate_daily_universe(config(dal={"revisions": {"daily_bars": ["/x"]}}))
+        TiingoProvider.validate_daily_universe(config(dal={"revisions": {"spot-bar": ["/x"]}}))
         is False
     )
     assert TiingoProvider.validate_daily_universe(config(end=date(2024, 12, 4))) is False
     assert (
         TiingoProvider.validate_daily_universe(
-            config(dal={"sources": {"daily_bars": ["tiingo", "other"]}})
+            config(dal={"sources": {"spot-bar": ["tiingo", "other"]}})
         )
         is False
     )
@@ -253,14 +253,14 @@ def test_registration_builds_sources_with_resolved_credentials(monkeypatch, tmp_
     assert providers["tiingo"].memory_batch is True
     assert providers["exchange_calendars"].memory_batch is True
     monkeypatch.setenv(TiingoProvider.auth.key("token"), "sentinel-secret")
-    source = providers["tiingo"].memory_source("daily_bars", SETTINGS)
+    source = providers["tiingo"].memory_source("spot-bar", SETTINGS)
     assert isinstance(source, mem.TiingoDailyMemorySource) and source.provider_id == "tiingo"
     calendar = providers["exchange_calendars"].memory_source(
-        "trading_calendar", {"calendar": "XNYS"}
+        "trading-calendar", {"calendar": "XNYS"}
     )
     assert isinstance(calendar, mem.ExchangeCalendarMemorySource)
-    with pytest.raises(UnsupportedDemand, match="has no daily_bars capability"):
-        providers["exchange_calendars"].memory_source("daily_bars", {"calendar": "XNYS"})
+    with pytest.raises(UnsupportedDemand, match="has no spot-bar capability"):
+        providers["exchange_calendars"].memory_source("spot-bar", {"calendar": "XNYS"})
     with pytest.raises(ProviderDiscoveryError, match="memory only"):
         select_preflight(
             _cells(REGULAR),
@@ -273,13 +273,13 @@ def test_registration_builds_sources_with_resolved_credentials(monkeypatch, tmp_
     assert list(tmp_path.iterdir()) == []
     monkeypatch.delenv(TiingoProvider.auth.key("token"))
     with pytest.raises(DalHostError, match="could not activate"):
-        providers["tiingo"].memory_source("daily_bars", SETTINGS)
+        providers["tiingo"].memory_source("spot-bar", SETTINGS)
 
 
 def test_provider_refuses_a_capability_it_does_not_serve():
     provider = TiingoProvider(resolve_auth(TiingoProvider.auth, explicit={"token": "sentinel"}))
-    with pytest.raises(ValueError, match="no trading_calendar"):
-        provider.memory_sources("trading_calendar", {"calendar": "XNYS"})
+    with pytest.raises(ValueError, match="no trading-calendar"):
+        provider.memory_sources("trading-calendar", {"calendar": "XNYS"})
 
 
 def test_calendar_source_requires_exchange_calendars_installed(monkeypatch):
@@ -301,7 +301,7 @@ def test_calendar_source_requires_exchange_calendars_installed(monkeypatch):
 def test_sparse_demand_uses_only_each_symbols_requested_days(monkeypatch):
     source, requests, opener = _source()
     monkeypatch.setattr("joseph_dal_tiingo.time.sleep", lambda _: None)
-    cells = {CoverageCell("daily_bars", EARLY, BIL), CoverageCell("daily_bars", REGULAR, SPY)}
+    cells = {CoverageCell("spot-bar", EARLY, BIL), CoverageCell("spot-bar", REGULAR, SPY)}
     with opener, pytest.warns(UserWarning):
         result = admit_memory(cells, source)
     assert len(result.rows) == len(cells)

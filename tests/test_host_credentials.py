@@ -260,3 +260,56 @@ def test_storage_declaration_refused_before_any_credentials_or_activation(
     monkeypatch.setattr("joseph_dal.host.resolve_auth", forbidden)
     with pytest.raises(ProviderDiscoveryError, match="provider 'storage'"):
         discover_providers()
+
+
+def test_property_capabilities_reject_retired_id_after_construction(fake_entry_points):
+    from joseph_dal.protocols import CapabilityDeclaration
+
+    class RetiredProvider(PlainProvider):
+        @property
+        def capabilities(self):
+            return (
+                CapabilityDeclaration(
+                    capability_id="daily_bars",
+                    schema_version="1",
+                    source="fixture",
+                    history_mode="by_date",
+                ),
+            )
+
+    fake_entry_points({"retired": RetiredProvider})
+    with pytest.raises(ProviderDiscoveryError, match="spot-bar"):
+        discover_providers()
+
+
+def test_static_retired_declaration_is_rejected_before_provider_activation(fake_entry_points):
+    from joseph_dal.protocols import CapabilityDeclaration
+
+    class RetiredProvider(PlainProvider):
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="daily_bars",
+                schema_version="1",
+                source="fixture",
+                history_mode="by_date",
+            ),
+        )
+
+        def __init__(self):
+            raise AssertionError("retired provider activated")
+
+    fake_entry_points({"retired": RetiredProvider})
+    with pytest.raises(ProviderDiscoveryError, match="spot-bar"):
+        discover_providers()
+
+
+def test_invalid_static_capabilities_rejected_before_provider_activation(fake_entry_points):
+    class InvalidProvider(PlainProvider):
+        capabilities = "not a declaration tuple"
+
+        def __init__(self):
+            raise AssertionError("invalid provider activated")
+
+    fake_entry_points({"invalid": InvalidProvider})
+    with pytest.raises(ProviderDiscoveryError, match="invalid declarations"):
+        discover_providers()

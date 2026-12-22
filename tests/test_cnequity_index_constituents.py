@@ -73,7 +73,7 @@ def test_installed_discovery_retrospective_read_and_pit_gap(tmp_path):
         )
         is None
     )
-    cls = cne.CnequityIndexConstituentsProvider
+    cls = cne.DAL_PROVIDERS["cnequity_index_constituents"]
     reg = discover_batch_providers([cne], trusted_local_providers={cls.provider_id: cls})[
         cls.provider_id
     ]
@@ -94,7 +94,12 @@ def test_installed_discovery_retrospective_read_and_pit_gap(tmp_path):
         index="399006.SZ", session=DAY, cutoff=datetime(2023, 12, 29, 7, tzinfo=UTC)
     )
     result = read_index_constituents(
-        (coord,), directory, reg, work_dir=tmp_path / "work", revisions=(root,)
+        (coord,),
+        directory,
+        reg,
+        work_dir=tmp_path / "work",
+        revisions=(root,),
+        expected_record=record,
     )
     assert result.cells[0].gap == "incomplete_membership"
     assert result.cells[0].members == ()

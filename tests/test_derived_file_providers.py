@@ -72,7 +72,8 @@ def test_pinned_scoped_file_provider(tmp_path, provider_id, capability, source, 
     registrations = discover_batch_providers(
         [joseph_dal_cnequity], trusted_local_providers={provider_id: provider}
     )
-    demand = {CoverageCell(capability, date(2001, 1, 2), symbol)}
+    requested_capability = "spot-bar" if capability == "daily_bars" else capability
+    demand = {CoverageCell(requested_capability, date(2001, 1, 2), symbol)}
     with pytest.raises(ValueError, match="expected record"):
         select_preflight(
             demand, [provider_id], registrations, work_dir=tmp_path, revisions=(tmp_path,)
@@ -89,10 +90,14 @@ def test_pinned_scoped_file_provider(tmp_path, provider_id, capability, source, 
     from joseph_dal.verify import admit_receipt_file
 
     admitted = admit_receipt_file(tmp_path, capability + ".revision.json", record)
-    events = list(provider.iter_events_scoped(admitted, capability, cells=frozenset(demand)))
+    events = list(
+        provider.iter_events_scoped(admitted, requested_capability, cells=frozenset(demand))
+    )
     assert len(events) == 1
     assert events[0][1].utcoffset().total_seconds() == 0
-    assert list(provider.iter_events_scoped(admitted, capability, cells=frozenset())) == []
+    assert (
+        list(provider.iter_events_scoped(admitted, requested_capability, cells=frozenset())) == []
+    )
     with pytest.raises(RevisionVerificationError):
         select_preflight(
             demand,
@@ -207,8 +212,11 @@ def test_stream_orders_out_of_order_rows_stably(tmp_path, capability, provider_i
     registrations = discover_batch_providers(
         [joseph_dal_cnequity], trusted_local_providers={provider_id: provider}
     )
+    requested_capability = "spot-bar" if capability == "daily_bars" else capability
     demand = {
-        CoverageCell(capability, date(2026, 3, 6), symbol if capability == "daily_bars" else None)
+        CoverageCell(
+            requested_capability, date(2026, 3, 6), symbol if capability == "daily_bars" else None
+        )
         for symbol in symbols
     }
     _, result = select_preflight(
@@ -219,7 +227,7 @@ def test_stream_orders_out_of_order_rows_stably(tmp_path, capability, provider_i
         revisions=(tmp_path,),
         expected_record=record,
     )
-    stream = open_stream(result.revisions, capability)
+    stream = open_stream(result.revisions, requested_capability)
     actual = []
     while (stamp := stream.peek()) is not None:
         actual.append((stamp.isoformat(), stream.next()["symbol"]))

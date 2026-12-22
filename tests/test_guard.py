@@ -61,6 +61,7 @@ DECLARED_PROVIDER_ATTRIBUTES = frozenset(
         "iter_events",
         "iter_events_scoped",
         "legacy_adapter",
+        "legacy_capability_id",
         "memory_batch",
         "memory_sources",
         "offline_declarations",
@@ -76,6 +77,7 @@ DECLARED_PROVIDER_ATTRIBUTES = frozenset(
         "single_revision",
         "source",
         "storage_location_required",
+        "supported_intervals",
         "transports",
         "work_dir",
     }
@@ -112,11 +114,18 @@ def provider_probes(text):
 # Reviewed literal probes on non-provider objects, scoped to the host module.
 NON_PROVIDER_PROBES = {
     "batch.py": {"DAL_PROVIDERS", "__dataclass_params__", "declaration", "field", "rows"},
-    "daily.py": {"DAL_PROVIDERS", "bars", "module", "provider_priority", "require_field"},
+    "daily.py": {
+        "DAL_PROVIDERS",
+        "bars",
+        "module",
+        "provider_priority",
+        "require_field",
+        "interval",
+    },
     "function_source.py": {"__name__"},
     "ingest.py": {"DAL_PROVIDERS"},
     "memory_batch.py": {"availability", "allow_multiple_rows", "empty"},
-    "preflight.py": {"close", "declaration", "previous_schema_version"},
+    "preflight.py": {"close", "declaration", "previous_schema_version", "registration"},
     "streaming.py": {"close"},
     "universe.py": {
         "_history_signatures",

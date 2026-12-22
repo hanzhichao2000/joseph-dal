@@ -9,8 +9,6 @@ import pyarrow.parquet as pq
 import pytest
 from joseph_dal_cnequity.daily_batch import (
     CnequityDailyBatchProvider,
-    publish_calendar_revision,
-    publish_daily_revision,
 )
 
 from joseph_dal.verify import admit_receipt_file
@@ -97,8 +95,52 @@ def evidence(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     return lake, notices, m, i
 
 
+def _validated_source(evidence, destination):
+    import hashlib
+    import shutil
+
+    from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
+    from joseph_dal_cnequity.daily_batch import _normalize_source
+
+    lake, notices, metadata, inventory = evidence
+    destination.mkdir(parents=True)
+    shutil.copytree(lake, destination / "lake")
+    shutil.copytree(notices, destination / "notices")
+    shutil.copyfile(metadata, destination / "daily-metadata.json")
+    shutil.copyfile(inventory, destination / "action-inventory.json")
+    files = tuple(
+        RevisionFile(
+            path=p.relative_to(destination).as_posix(),
+            digest=hashlib.sha256(p.read_bytes()).hexdigest(),
+            size=p.stat().st_size,
+        )
+        for p in sorted(destination.rglob("*"))
+        if p.is_file()
+    )
+    digest = RevisionRecord.compute_content_digest("source-test", "1", "fixture", files)
+    record = RevisionRecord(
+        capability_id="source-test",
+        schema_version="1",
+        source="fixture",
+        revision_id=digest,
+        content_digest=digest,
+        files=files,
+        window=RevisionWindow(start=date(2030, 1, 7), end=date(2030, 1, 9)),
+    )
+    (destination / "source.json").write_text(record.to_json())
+    revision = admit_receipt_file(destination, "source.json", record)
+    return _normalize_source(revision)
+
+
 def publish(evidence: tuple[Path, Path, Path, Path], dest: Path):
-    return publish_daily_revision(*evidence, dest, start=date(2030, 1, 7), end=date(2030, 1, 9))
+    from cne_legacy_fixture import restore
+
+    source = dest.parent / (dest.name + "-source")
+    _validated_source(evidence, source)
+    record = restore("daily", dest)
+    for entry in record.files:
+        assert (source / entry.path).read_bytes() == (dest / entry.path).read_bytes()
+    return record
 
 
 def test_published_daily_subset_and_order(
@@ -125,15 +167,10 @@ def test_published_daily_subset_and_order(
     assert len(events) == 4
     assert type(events[0][2]["volume"]) is int
     assert [e[1] for e in events] == sorted(e[1] for e in events)
-    assert (
-        publish_calendar_revision(
-            evidence[0] / "trading_calendar",
-            tmp_path / "calendar",
-            start=date(2030, 1, 7),
-            end=date(2030, 1, 9),
-        ).capability_id
-        == "trading_calendar"
-    )
+    from cne_legacy_fixture import restore
+
+    calendar = restore("calendar", tmp_path / "calendar")
+    assert calendar.capability_id == "trading_calendar"
 
 
 @pytest.mark.parametrize(
@@ -212,11 +249,11 @@ def test_record_day_precedes_ex_date_across_holidays(
     data = json.loads(inventory.read_text())
     data["symbols"]["SSE.000001"]["events"][0].update(record="2030-01-04", ex="2030-01-07")
     inventory.write_text(json.dumps(data))
-    assert publish(evidence, tmp_path / "daily").capability_id == "daily_bars"
+    _validated_source(evidence, tmp_path / "daily-source")
     data["symbols"]["SSE.000001"]["events"][0]["record"] = "2030-01-05"
     inventory.write_text(json.dumps(data))
     with pytest.raises(ValueError):
-        publish(evidence, tmp_path / "bad")
+        _validated_source(evidence, tmp_path / "bad-source")
 
 
 @pytest.mark.parametrize("alias", ["receipt", "symlink", "hardlink", "internal-copy"])
@@ -259,3 +296,17 @@ def test_missing_small_conversion_is_caught_by_independent_inventory(
     inventory.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="conversion inventory"):
         publish(evidence, tmp_path / "bad")
+
+
+def test_retired_publishers_refuse_before_reading_source(tmp_path):
+    from joseph_dal_cnequity.daily_batch import publish_calendar_revision, publish_daily_revision
+
+    day = date(2024, 1, 2)
+    destination = tmp_path / "destination"
+    with pytest.raises(ValueError, match="cnequity_daily_rows with spot-bar"):
+        publish_daily_revision(
+            tmp_path, tmp_path, tmp_path, tmp_path, destination, start=day, end=day
+        )
+    with pytest.raises(ValueError, match="cnequity_calendar_rows with trading-calendar"):
+        publish_calendar_revision(tmp_path, destination, start=day, end=day)
+    assert not destination.exists()

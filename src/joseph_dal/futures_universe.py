@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from importlib.metadata import version
 from itertools import pairwise
 from statistics import fmean, pstdev
-from typing import Any
+from typing import Any, Literal
 
+from joseph_dal._futures_selection import active, order_scores
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.ranked_futures import PointInTimeWindow, point_in_time_window
 from joseph_dal.universe_filter import (
     DataDemand,
     DataError,
@@ -72,7 +75,7 @@ def _ranked(eligible: list[dict[str, Any]], marker: str, turnover: str) -> list[
     if marker == "@":
         return eligible
     if marker == "%":
-        return sorted(eligible, key=lambda r: r["open_interest"], reverse=True)
+        return order_scores(eligible, [r["open_interest"] for r in eligible])
 
     amounts = [
         r["amount"] if turnover == "reported" else r["close"] * r["volume"] for r in eligible
@@ -87,11 +90,44 @@ def _ranked(eligible: list[dict[str, Any]], marker: str, turnover: str) -> list[
             (0 if os == 0 else (o - om) / os) + (0 if a_s == 0 else (a - am) / a_s)
             for o, a in zip(oi, amounts)
         ]
-    return [eligible[i] for i in sorted(range(len(scores)), key=scores.__getitem__, reverse=True)]
+    return order_scores(eligible, scores)
 
 
 class FuturesUniverseFilter:
     selectors = ("%1", "@1", "$1", "*1")
+
+    def ranked_window(
+        self,
+        sessions: Sequence[date],
+        selector: str,
+        *,
+        contract_day_rows: Sequence[Mapping[str, Any]],
+        contract_catalog_rows: Mapping[date, Sequence[Mapping[str, Any]]],
+        cutoffs: Mapping[date, datetime],
+        rule: Literal["ratio", "raw"],
+        open_interest_min_days: int | None = None,
+    ) -> PointInTimeWindow:
+        """Build a ranked window from rows already admitted by the caller."""
+        from joseph_dal._futures_market import _build_market_inputs
+
+        match = _SELECTOR.fullmatch(selector)
+        if match is None:
+            raise ValueError("invalid selector")
+        product, selection = match.groups()
+        expected = "%" if open_interest_min_days is not None else "$"
+        if selection[0] != expected or selection[1:] not in ("1", "2"):
+            raise ValueError("selector is incompatible with ranked window")
+        markets, mappings = _build_market_inputs(
+            sessions, [product], contract_day_rows, contract_catalog_rows, cutoffs
+        )
+        return point_in_time_window(
+            sessions,
+            markets[product],
+            int(selection[1:]),
+            rule=rule,
+            contract_products=mappings,
+            open_interest_min_days=open_interest_min_days,
+        )
 
     @staticmethod
     def matches_selector(selector: str) -> bool:
@@ -105,7 +141,7 @@ class FuturesUniverseFilter:
         products = {m[1] for selector in selectors if (m := _SELECTOR.fullmatch(selector))}
         return DataDemand(
             frozenset(
-                CoverageCell("contract-catalog", session, product)
+                CoverageCell("future-contract-catalog", session, product)
                 for product in products
                 for session in sessions
             )
@@ -119,7 +155,7 @@ class FuturesUniverseFilter:
             raise ValueError("invalid observation demand")
         product = match[1]
         rows, _ = admitted_catalog(
-            catalog, CoverageCell("contract-catalog", previous_day, product), cutoff
+            catalog, CoverageCell("future-contract-catalog", previous_day, product), cutoff
         )
         seen: dict[str, dict[str, Any]] = {}
         cells = set()
@@ -146,7 +182,7 @@ class FuturesUniverseFilter:
             if physical in seen and seen[physical] != row:
                 raise ValueError("conflicting contract metadata")
             seen[physical] = row
-            if listing <= previous_day and maturity >= day:
+            if active(listing, maturity, previous_day, day):
                 cells.add(CoverageCell("contract-observation", previous_day, symbol))
         return DataDemand(frozenset(cells))
 
@@ -178,7 +214,7 @@ class FuturesUniverseFilter:
         try:
             rows, identities = admitted_catalog(
                 admitted_inputs.get("catalog"),
-                CoverageCell("contract-catalog", previous_day, product),
+                CoverageCell("future-contract-catalog", previous_day, product),
                 cutoff,
             )
         except Exception:  # noqa: BLE001 - provider errors must not leak sensitive details
@@ -216,7 +252,7 @@ class FuturesUniverseFilter:
                     return error("conflicting contract observations")
                 continue
             seen[physical] = row
-            if listing <= previous_day and maturity >= day:
+            if active(listing, maturity, previous_day, day):
                 candidates.append(row)
         cells = frozenset(
             CoverageCell("contract-observation", previous_day, row["symbol"]) for row in candidates

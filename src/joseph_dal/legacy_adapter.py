@@ -7,15 +7,21 @@ calling them; decoders must read through the supplied AdmittedRevision interface
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any, ClassVar
 
 from joseph_dal.batch import BatchProviderRegistration, discover_batch_providers
+from joseph_dal.capability_ids import (
+    CANONICAL_CAPABILITY_IDS,
+    LEGACY_EXPLICIT_MINUTE_IDS,
+    LEGACY_MINUTE_INTERVALS,
+)
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.protocols import CapabilityDeclaration
+from joseph_dal.row_provider import _clocked_fields
 from joseph_dal.verify import AdmittedRevision
 
 LegacyEvent = tuple[CoverageCell, datetime, dict[str, Any]]
@@ -56,14 +62,46 @@ class LegacyAdapter:
             raise TypeError("legacy adapter optional callbacks must be callable")
 
 
+def _index_daily_row(row: dict[str, Any], stamp: datetime) -> dict[str, Any]:
+    """Preserve verified index identity and prevent fields arriving before their clocks."""
+    if row.get("asset_type", "INDEX") != "INDEX" or row.get("tradable", False) is not False:
+        raise ValueError("contradictory legacy index identity")
+    if {"adj_close", "dividend", "split", "payment"} & row.keys():
+        raise ValueError("legacy index row contains fields outside its contract")
+    result = _clocked_fields(row, stamp, ("open", "high", "low", "close", "volume", "amount"))
+    return {**result, "asset_type": "INDEX", "tradable": False}
+
+
 def register_legacy_adapter(adapter: LegacyAdapter) -> BatchProviderRegistration:
     """Register a pinned, file-only decoder; no publication method is supplied."""
+
+    target = CANONICAL_CAPABILITY_IDS.get(adapter.capability_id, adapter.capability_id)
+    implied_interval = LEGACY_MINUTE_INTERVALS.get(adapter.capability_id)
+
+    def translate(cell: CoverageCell) -> CoverageCell:
+        if cell.capability_id != adapter.capability_id:
+            raise ValueError("legacy adapter returned wrong capability")
+        interval = (
+            cell.interval
+            if adapter.capability_id in LEGACY_EXPLICIT_MINUTE_IDS
+            else implied_interval
+        )
+        return CoverageCell(target, cell.day, cell.symbol, interval)
+
+    def original(cell: CoverageCell) -> CoverageCell:
+        explicit = adapter.capability_id in LEGACY_EXPLICIT_MINUTE_IDS
+        if cell.capability_id != target or (not explicit and cell.interval != implied_interval):
+            raise ValueError("legacy adapter interval or capability mismatch")
+        return CoverageCell(
+            adapter.capability_id, cell.day, cell.symbol, cell.interval if explicit else None
+        )
 
     class Provider:
         provider_id = adapter.provider_id
         source = adapter.source
         schema_version = adapter.schema_version
-        capability_id = adapter.capability_id
+        capability_id = target
+        legacy_capability_id = adapter.capability_id
         receipt_name = adapter.receipt_name
         transports = ("file",)
         read_policy = "strict_local"
@@ -71,7 +109,7 @@ def register_legacy_adapter(adapter: LegacyAdapter) -> BatchProviderRegistration
         legacy_adapter: ClassVar[dict[str, str]] = {"id": adapter.adapter_id}
         capabilities = (
             CapabilityDeclaration(
-                capability_id=adapter.capability_id,
+                capability_id=target,
                 schema_version=adapter.schema_version,
                 source=adapter.source,
                 history_mode="by_date",
@@ -89,25 +127,41 @@ def register_legacy_adapter(adapter: LegacyAdapter) -> BatchProviderRegistration
 
         @staticmethod
         def coverage(revision: AdmittedRevision) -> Coverage:
-            return adapter.coverage(revision)
+            value = adapter.coverage(revision)
+            return Coverage(
+                value.source,
+                value.schema_version,
+                frozenset(map(translate, value.cells)),
+                value.supported,
+                value.complete,
+                tuple(
+                    replace(evidence, cell=translate(evidence.cell))
+                    for evidence in value.catalog_completeness
+                ),
+            )
 
         @staticmethod
         def iter_events_scoped(
             revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
         ) -> Iterator[LegacyEvent]:
-            if capability != adapter.capability_id or any(
-                cell.capability_id != capability for cell in cells
-            ):
+            if capability != target or any(cell.capability_id != capability for cell in cells):
                 raise ValueError("legacy adapter capability mismatch")
-            for cell, stamp, row in adapter.decode(revision, cells):
-                if cell not in cells:
+            originals = frozenset(map(original, cells))
+            if adapter.capability_id in ("index_bars", "index-bar") and not Provider.compatible(
+                revision
+            ):
+                raise ValueError("legacy index revision identity mismatch")
+            for cell, stamp, row in adapter.decode(revision, originals):
+                if cell not in originals:
                     raise ValueError("legacy adapter decoded an unrequested cell")
-                yield cell, stamp, row
+                if adapter.capability_id in ("index_bars", "index-bar"):
+                    row = _index_daily_row(row, stamp)
+                yield translate(cell), stamp, row
 
         @staticmethod
         def iter_events(revision: AdmittedRevision, capability: str) -> Iterator[LegacyEvent]:
             return Provider.iter_events_scoped(
-                revision, capability, cells=adapter.coverage(revision).cells
+                revision, capability, cells=Provider.coverage(revision).cells
             )
 
         def acquire(self, demand: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
@@ -124,7 +178,7 @@ def register_legacy_adapter(adapter: LegacyAdapter) -> BatchProviderRegistration
                 for cell in value
             ):
                 raise ValueError("legacy adapter returned invalid empty coverage")
-            return value
+            return frozenset(map(translate, value))
 
         Provider.covered_empty = staticmethod(covered_empty)  # type: ignore[attr-defined]
 

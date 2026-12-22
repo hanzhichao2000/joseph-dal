@@ -94,12 +94,12 @@ def _read_partition(raw: Any, record: RevisionRecord, files: dict[str, RevisionF
     cells: set[CoverageCell] = set()
     days: set[date] = set()
     for pair in raw["cells"]:
-        if not isinstance(pair, list) or len(pair) != 2:
+        if not isinstance(pair, list) or len(pair) not in (2, 3):
             raise ValueError("invalid coverage cell")
         day, symbol = _date(pair[0]), pair[1]
         if not start <= day <= end or (symbol is not None and not isinstance(symbol, str)):
             raise ValueError("invalid coverage cell")
-        cell = CoverageCell(record.capability_id, day, symbol)
+        cell = CoverageCell(record.capability_id, day, symbol, pair[2] if len(pair) == 3 else None)
         if cell in cells:
             raise ValueError("duplicate coverage cell")
         cells.add(cell)
@@ -144,12 +144,12 @@ def _parse_partition_manifest(data: bytes, record: RevisionRecord) -> PartitionM
     if not isinstance(entries, list):
         raise TypeError("invalid empty coverage")
     for pair in entries:
-        if not isinstance(pair, list) or len(pair) != 2:
+        if not isinstance(pair, list) or len(pair) not in (2, 3):
             raise ValueError("invalid empty cell")
         day, symbol = _date(pair[0]), pair[1]
         if symbol is not None and not isinstance(symbol, str):
             raise ValueError("invalid empty cell symbol")
-        cell = CoverageCell(record.capability_id, day, symbol)
+        cell = CoverageCell(record.capability_id, day, symbol, pair[2] if len(pair) == 3 else None)
         if cell in empty or cell not in cells:
             raise ValueError("duplicate or uncovered empty cell")
         empty.add(cell)
@@ -622,7 +622,16 @@ def _iter_partition_rows(
                 days, symbols, stamps = (batch.column(name) for name in _KEY_COLUMNS)
                 payload = tuple((name, batch.column(name)) for name in columns)
                 for i, (day, symbol) in enumerate(zip(days, symbols, strict=True)):
-                    cell = CoverageCell(revision.record.capability_id, day.as_py(), symbol.as_py())
+                    matches = [
+                        cell
+                        for cell in part.cells
+                        if cell.day == day.as_py() and cell.symbol == symbol.as_py()
+                    ]
+                    if not matches:
+                        raise ValueError("decoded row is outside manifest coverage")
+                    if len(matches) != 1:
+                        raise ValueError("ambiguous interval in partition coverage")
+                    cell = matches[0]
                     if cell not in part.cells:
                         raise ValueError("decoded row is outside manifest coverage")
                     stamp = stamps[i].as_py()

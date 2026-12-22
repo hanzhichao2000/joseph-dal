@@ -6,11 +6,14 @@ the source pins, units and calendar. No provider or Universe selector is invoked
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, date, datetime
 from itertools import pairwise
 from math import isfinite
 from re import compile
 from typing import Literal
+
+from joseph_dal._futures_selection import active, order_scores
 
 _DIGEST = compile("[0-9a-f]{64}")
 _BarValues = tuple[float, float, float, float, float, float]
@@ -41,6 +44,8 @@ class ContractBar:
     known_at: datetime | None
     source_digest: str
     open_interest: float | None = None
+    availability: Mapping[str, datetime | None] | None = None
+    amount_basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +113,7 @@ class PointInTimeWindow:
     physical_bar: ContractBar
     available_after: datetime
     rule: Literal["ratio", "raw"]
+    contract_mappings: Mapping[date, ContractMapping] = dataclass_field(default_factory=dict)
 
 
 class RankedFuturesError(ValueError):
@@ -136,7 +142,13 @@ def _check_source(
     return known_at
 
 
-def _check_value(bar: ContractBar, field: str) -> None:
+def _check_value(bar: ContractBar, field: str, cutoff: datetime | None = None) -> None:
+    if cutoff is not None and bar.availability is not None and field in bar.availability:
+        clock = bar.availability[field]
+        if not isinstance(clock, datetime) or clock.utcoffset() is None:
+            raise RankedFuturesError(bar.day, "unverified", bar.symbol, field)
+        if clock > cutoff:
+            raise RankedFuturesError(bar.day, "late", bar.symbol, field)
     value = getattr(bar, field)
     if value is None:
         raise RankedFuturesError(bar.day, "missing_field", bar.symbol, field)
@@ -157,7 +169,7 @@ def _roster(market: MarketDay) -> dict[str, Contract]:
             or symbol.strip() != symbol
             or type(contract.listed) is not date
             or type(contract.expiry) is not date
-            or not contract.listed <= market.day <= contract.expiry
+            or not active(contract.listed, contract.expiry, market.day, market.day)
         ):
             raise RankedFuturesError(market.day, "invalid_listing", symbol)
         if symbol in roster:
@@ -195,7 +207,9 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
         if bar.symbol in bars:
             raise RankedFuturesError(day, "duplicate_bar", bar.symbol)
         _check_source(market, bar.source_digest, bar.known_at, bar.symbol)
-        _check_value(bar, "amount")
+        _check_value(bar, "amount", market.cutoff)
+        if open_interest_min_days is None and bar.amount_basis not in (None, "vendor_reported"):
+            raise RankedFuturesError(day, "invalid_amount_basis", bar.symbol, "amount_basis")
         bars[bar.symbol] = bar
     missing = roster.keys() - bars.keys()
     if missing:
@@ -206,19 +220,21 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
         eligible = []
         for symbol, bar in bars.items():
             if (roster[symbol].expiry - day).days >= open_interest_min_days:
-                _check_value(bar, "open_interest")
+                _check_value(bar, "open_interest", market.cutoff)
                 assert bar.open_interest is not None
-                eligible.append((-bar.open_interest, symbol))
+                eligible.append((symbol, bar.open_interest))
         if len(eligible) < rank:
             raise RankedFuturesError(day, "missing_rank")
-        selected = bars[sorted(eligible)[rank - 1][1]]
-        _check_close(selected, traded=True)
+        eligible.sort(key=lambda item: item[0])
+        ordered = order_scores(eligible, [item[1] for item in eligible])
+        selected = bars[ordered[rank - 1][0]]
+        _check_close(selected, traded=True, cutoff=market.cutoff)
         rule = f"open_interest_min_days_{open_interest_min_days}_symbol_v1"
     else:
         selected = _by_amount(day, bars, rank)
         rule = "reported_turnover_v1"
     for field in ("open", "high", "low", "close", "volume"):
-        _check_value(selected, field)
+        _check_value(selected, field, market.cutoff)
     return Decision(
         market.product,
         day,
@@ -239,7 +255,8 @@ def _by_amount(day: date, bars: Mapping[str, ContractBar], rank: int) -> Contrac
     if len(bars) < rank:
         raise RankedFuturesError(day, "missing_rank")
 
-    selected = sorted(bars.values(), key=lambda b: b.amount, reverse=True)[rank - 1]
+    candidates = list(bars.values())
+    selected = order_scores(candidates, [bar.amount for bar in candidates])[rank - 1]
     if sum(bar.amount == selected.amount for bar in bars.values()) > 1:
         raise RankedFuturesError(day, "tied_rank", field="amount")
     return selected
@@ -267,16 +284,16 @@ def far_leg(
         return None
     _, symbol = min(candidates)
     bar = next(row for row in decision.evidence if row.symbol == symbol)
-    _check_close(bar, traded=True)
+    _check_close(bar, traded=True, cutoff=decision.cutoff)
     return bar
 
 
-def _check_close(bar: ContractBar, *, traded: bool) -> None:
-    _check_value(bar, "close")
+def _check_close(bar: ContractBar, *, traded: bool, cutoff: datetime | None = None) -> None:
+    _check_value(bar, "close", cutoff)
     if bar.close <= 0:
         raise RankedFuturesError(bar.day, "invalid_close", bar.symbol, "close")
     if traded:
-        _check_value(bar, "volume")
+        _check_value(bar, "volume", cutoff)
         if bar.volume <= 0:
             raise RankedFuturesError(bar.day, "untraded_overlap", bar.symbol, "volume")
 
@@ -288,8 +305,13 @@ def _main_bridge(previous: Decision, current: Decision) -> Roll:
     if prior_main.symbol != today_main.symbol:
         raise RankedFuturesError(current.day, "missing_overlap", current.symbol, "main_symbol")
     old, new = previous.bar, current.bar
-    for bar in (old, prior_main, today_main, new):
-        _check_close(bar, traded=True)
+    for bar, cutoff in (
+        (old, previous.cutoff),
+        (prior_main, previous.cutoff),
+        (today_main, current.cutoff),
+        (new, current.cutoff),
+    ):
+        _check_close(bar, traded=True, cutoff=cutoff)
     ratio = (new.close / today_main.close) * (prior_main.close / old.close)
     if not isfinite(ratio) or ratio <= 0:
         raise RankedFuturesError(current.day, "invalid_ratio")
@@ -331,7 +353,7 @@ def _roll(
     for symbol in (previous.symbol, current.symbol):
         if symbol not in quotes:
             raise RankedFuturesError(current.day, "missing_overlap", symbol)
-        _check_close(quotes[symbol], traded=expired or use_previous)
+        _check_close(quotes[symbol], traded=expired or use_previous, cutoff=overlap.cutoff)
     old, new = quotes[previous.symbol], quotes[current.symbol]
     ratio = new.close / old.close
     if not isfinite(ratio) or ratio <= 0:
@@ -498,4 +520,10 @@ def point_in_time_window(
             decisions.append(current)
         window = ContinuousWindow(tuple(_prices(d, 1.0) for d in decisions), tuple(decisions), ())
     decision = window.decisions[-1]
-    return PointInTimeWindow(window, decision.bar, decision.cutoff, rule)
+    return PointInTimeWindow(
+        window,
+        decision.bar,
+        decision.cutoff,
+        rule,
+        {day: contract_products[day] for day in sessions},
+    )

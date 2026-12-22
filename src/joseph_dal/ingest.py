@@ -18,6 +18,7 @@ from joseph_dal.batch import (
     discover_batch_providers,
     resolve_cache_root,
 )
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.host import _entry_points, _load_entry_point
 from joseph_dal.preflight import SourceSpec, preflight
@@ -31,7 +32,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--provider", required=True)
     parser.add_argument("--capability", required=True)
     parser.add_argument(
-        "--cells", required=True, help='JSON array of {"day": "YYYY-MM-DD", "symbol": "..."}'
+        "--cells",
+        required=True,
+        help='JSON array of {"day": "YYYY-MM-DD", "symbol": "...", "interval": 5}; interval is required for minute capabilities',
     )
     parser.add_argument("--cache", action="store_true")
     parser.add_argument("--source-data", type=Path, help="JSON source-data configuration")
@@ -43,7 +46,10 @@ def parse_cells(capability: str, text: str) -> frozenset[CoverageCell]:
         raise ValueError("cells must be a nonempty JSON array")
     result = set()
     for item in raw:
-        if not isinstance(item, dict) or set(item) != {"day", "symbol"}:
+        if not isinstance(item, dict) or set(item) not in (
+            {"day", "symbol"},
+            {"day", "symbol", "interval"},
+        ):
             raise ValueError("each cell requires day and symbol")
         day, symbol = item["day"], item["symbol"]
         if not isinstance(day, str) or (symbol is not None and not isinstance(symbol, str)):
@@ -51,7 +57,7 @@ def parse_cells(capability: str, text: str) -> frozenset[CoverageCell]:
         parsed = date.fromisoformat(day)
         if parsed.isoformat() != day:
             raise ValueError("cell day must be a canonical ISO date")
-        cell = CoverageCell(capability, parsed, symbol)
+        cell = CoverageCell(capability, parsed, symbol, item.get("interval"))
         if cell in result:
             raise ValueError("duplicate requested cell")
         result.add(cell)
@@ -85,6 +91,9 @@ def discover(
 
 
 def run(args: argparse.Namespace) -> int:
+    replacement = CANONICAL_CAPABILITY_IDS.get(args.capability, args.capability)
+    if replacement != args.capability:
+        raise ValueError(f"retired capability {args.capability!r}; use {replacement!r}")
     cells = parse_cells(args.capability, args.cells)
     if args.source_data is None:
         registration = discover(args.provider)

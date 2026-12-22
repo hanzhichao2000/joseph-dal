@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from inspect import signature
@@ -16,6 +16,8 @@ from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Any, ClassVar, get_args, is_typeddict
 from uuid import uuid4
+
+from joseph_api import RevisionRecord
 
 from joseph_dal.batch import (
     BatchProviderRegistration,
@@ -26,18 +28,19 @@ from joseph_dal.batch import (
     select_preflight,
 )
 from joseph_dal.coverage import Coverage, CoverageCell
-from joseph_dal.preflight import PreflightResult, _preflight
+from joseph_dal.legacy_adapter import LegacyAdapter, register_legacy_adapter
+from joseph_dal.preflight import PreflightResult, SourceSpec, _preflight, preflight
 from joseph_dal.protocols import CapabilityDeclaration
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
-from joseph_dal.schemas import default_registry
+from joseph_dal.schemas import LOCAL_DAILY, default_registry
 from joseph_dal.streaming import Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
 Key = tuple[str, date]
 Row = dict[str, Any]
 DailyFunction = Callable[..., Iterable[Mapping[str, Any]]]
-_CAP = "local-daily"
+_CAP = "customized-data"
 _V1_SCHEMA = "local-daily-v1"
 _V1_DATA = "rows.json"
 _V1_BOUNDARY = "closed-week-before.txt"
@@ -309,28 +312,6 @@ class LocalSource:
             "provider-" + sha256(identity.encode()).hexdigest()
         )
         _check_cache_namespace(cache)
-        if _has_v1(cache):
-            with TemporaryDirectory() as work:
-                legacy = _legacy_registration(identity)
-                old = _PreparingSource(
-                    legacy,
-                    legacy.capabilities[_CAP],
-                    "local_first",
-                    Path(work),
-                    cache,
-                    on_gap="reject",
-                    fetch=None,
-                )
-                selection = _preflight(
-                    demand,
-                    old,
-                    cache_dir=cache,
-                    allow_partial=True,
-                    dispatch_partial=False,
-                    persist_manifest=False,
-                )
-                if not selection.gaps:
-                    return _result(selection, self.fields)
         with TemporaryDirectory() as work:
             source = _PreparingSource(
                 reg,
@@ -389,11 +370,101 @@ def local(
     )
 
 
+def _replay_historical_local(manifest: Mapping[str, Any], identity: str) -> LocalResult:
+    """Replay only explicitly recorded old receipts; never discover them as cache hits."""
+    from joseph_dal.partitioned import read_partition_manifest
+    from joseph_dal.row_store import iter_rows
+
+    if manifest.get("status") != "success" or manifest.get("capability_id") != "local-daily":
+        raise ValueError("invalid historical local manifest")
+    version = manifest.get("schema_version")
+    if version not in (_V1_SCHEMA, LOCAL_DAILY.schema_version):
+        raise ValueError("unsupported historical local schema")
+    if any(row.get("capability_id") != "local-daily" for row in manifest["demand"]):
+        raise ValueError("invalid historical demand capability")
+    requested = frozenset(_cell(*_key(row)) for row in manifest["demand"])
+    if not requested:
+        raise ValueError("empty historical local demand")
+
+    def old_cell(row: Mapping[str, Any]) -> CoverageCell:
+        symbol, day = _key(row)
+        return CoverageCell("local-daily", day, symbol)
+
+    def coverage(revision: AdmittedRevision) -> Coverage:
+        if version == _V1_SCHEMA:
+            rows = json.loads(revision.read_bytes(_V1_DATA))
+            cells = frozenset(old_cell(row) for row in rows)
+            if len(cells) != len(rows):
+                raise DuplicateLocalRow
+            return Coverage(identity, version, cells, True)
+        return read_partition_manifest(revision).coverage
+
+    def decode(
+        revision: AdmittedRevision, cells: frozenset[CoverageCell]
+    ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+        if version == _V1_SCHEMA:
+            for raw in json.loads(revision.read_bytes(_V1_DATA)):
+                cell = old_cell(raw)
+                if cell in cells:
+                    payload = {k: v for k, v in raw.items() if k not in ("day", "symbol")}
+                    assert cell.day is not None
+                    yield (
+                        cell,
+                        datetime.combine(cell.day, time.min, UTC),
+                        {
+                            "day": cell.day,
+                            "symbol": cell.symbol,
+                            "payload": _json(payload).decode(),
+                        },
+                    )
+        else:
+            yield from iter_rows(
+                revision, spec=replace(LOCAL_DAILY, capability_id="local-daily"), cells=cells
+            )
+
+    reg = register_legacy_adapter(
+        LegacyAdapter("local-daily", identity, identity, version, "local-daily", coverage, decode)
+    )
+    revisions: list[Any] = []
+    seen: set[CoverageCell] = set()
+    rows = manifest.get("revisions")
+    if not isinstance(rows, list):
+        raise TypeError("invalid historical revisions")
+    with TemporaryDirectory() as work:
+        source = _BatchSource(reg, reg.capabilities[_CAP], "strict_local", Path(work), Path(work))
+        for item in rows:
+            record = RevisionRecord.model_validate(item["record"])
+            if (record.source, record.capability_id, record.schema_version) != (
+                identity,
+                "local-daily",
+                version,
+            ):
+                raise ValueError("historical revision identity mismatch")
+            if any(cell.get("capability_id") != "local-daily" for cell in item["scope"]):
+                raise ValueError("invalid historical scope capability")
+            scope = frozenset(_cell(*_key(cell)) for cell in item["scope"])
+            if not scope or not scope <= requested or seen & scope:
+                raise ValueError("invalid historical revision scope")
+            selected = preflight(
+                scope,
+                SourceSpec(source, revisions=(Path(item["root"]),)),
+                expected_record=record,
+                persist_manifest=False,
+            )
+            revisions.extend(selected.revisions)
+            seen.update(scope)
+    if seen != requested:
+        raise ValueError("historical manifest has uncovered demand")
+    return _result(PreflightResult(tuple(revisions), [], dict(manifest)))
+
+
 def replay_local(manifest: Mapping[str, Any]) -> LocalResult:
     """Replay a successful local daily selection from its original verified files."""
     identity = manifest["source"]
     if not isinstance(identity, str) or not re.fullmatch(r"local-[0-9a-f]{64}", identity):
         raise ValueError("expected a local daily manifest")
+    if manifest.get("capability_id") == "local-daily":
+        return _replay_historical_local(manifest, identity)
     reg = (
         _legacy_registration(identity)
         if manifest.get("schema_version") == _V1_SCHEMA

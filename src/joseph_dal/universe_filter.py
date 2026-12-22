@@ -106,7 +106,11 @@ def admitted_catalog(result: Any, cell: Any, cutoff: datetime) -> tuple[list[Any
             raise TypeError("invalid admitted catalog")
         revision = scoped.revision
         record = revision.record
-        if record.capability_id != "contract-catalog" or cell not in scoped.scope:
+        legacy_id = getattr(scoped.provider, "legacy_capability_id", None)
+        if (
+            record.capability_id not in ("future-contract-catalog", legacy_id)
+            or cell not in scoped.scope
+        ):
             continue
         coverage = cast(Any, scoped.provider).coverage(revision)
         if (
@@ -151,7 +155,7 @@ def admitted_catalog(result: Any, cell: Any, cutoff: datetime) -> tuple[list[Any
         selected.append(ScopedRevision(revision, frozenset({cell}), scoped.provider))
     if not selected:
         raise ValueError("missing admitted catalog")
-    stream: Stream[Any, Any] = open_stream(selected, "contract-catalog")
+    stream: Stream[Any, Any] = open_stream(selected, "future-contract-catalog")
     try:
         rows = []
         while stream.peek() is not None:

@@ -18,8 +18,8 @@ from joseph_dal.verify import admit_receipt_file
 DAY = date(2025, 1, 3)
 PREV = date(2025, 1, 2)
 CUTOFF = datetime.fromisoformat("2025-01-03T09:35:00+08:00")
-CAT = CoverageCell("contract-catalog", PREV, "CFFEX.IF")
-EMPTY = CoverageCell("contract-catalog", PREV, "CFFEX.IM")
+CAT = CoverageCell("future-contract-catalog", PREV, "CFFEX.IF")
+EMPTY = CoverageCell("future-contract-catalog", PREV, "CFFEX.IM")
 OBS = CoverageCell("contract-observation", PREV, "CFFEX.IF2502")
 COST = CoverageCell("execution-costs", DAY, None)
 
@@ -28,7 +28,7 @@ CLOCK = datetime.fromisoformat("2025-01-02T18:00:00+08:00")
 SOURCE = "synthetic-contract"
 SCHEMAS = {
     "execution-costs": "1",
-    "contract-catalog": "synthetic-catalog-1",
+    "future-contract-catalog": "synthetic-catalog-1",
     "contract-observation": "synthetic-observation-1",
 }
 
@@ -69,7 +69,7 @@ class _SyntheticProvider:
                 )
                 for cell in cells
             )
-            if cap == "contract-catalog"
+            if cap == "future-contract-catalog"
             else ()
         )
         return Coverage(
@@ -77,7 +77,7 @@ class _SyntheticProvider:
             revision.record.schema_version,
             cells,
             True,
-            complete=cap == "contract-catalog",
+            complete=cap == "future-contract-catalog",
             catalog_completeness=evidence,
         )
 
@@ -89,7 +89,7 @@ class _SyntheticProvider:
             if capability == "execution-costs":
                 cell = COST
                 clock = datetime.fromisoformat(row["known_at"])
-            elif capability == "contract-catalog":
+            elif capability == "future-contract-catalog":
                 cell = CoverageCell(capability, PREV, row["product"])
                 row["listing_date"] = date.fromisoformat(row["listing_date"])
                 row["maturity_date"] = date.fromisoformat(row["maturity_date"])
@@ -136,7 +136,7 @@ class _SyntheticProvider:
         }
         payload = {
             "execution-costs": [cost],
-            "contract-catalog": {"cells": ["CFFEX.IF", "CFFEX.IM"], "rows": [catalog]},
+            "future-contract-catalog": {"cells": ["CFFEX.IF", "CFFEX.IM"], "rows": [catalog]},
             "contract-observation": {"cells": ["CFFEX.IF2502"], "rows": [obs]},
         }[capability]
         if getattr(self, "invalid_cost", False):

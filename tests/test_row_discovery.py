@@ -13,10 +13,10 @@ from joseph_dal.row_provider import CapabilitySchema, RowProviderSpec, SchemaReg
 def spec():
     return RowProviderSpec(
         provider_id="rows",
-        capability_id="daily_bars",
+        capability_id="spot-bar",
         fields=("close",),
         pit_fields=("close",),
-        cell_key=lambda row: CoverageCell("daily_bars", date.fromisoformat(row["day"]), "X"),
+        cell_key=lambda row: CoverageCell("spot-bar", date.fromisoformat(row["day"]), "X"),
         fetch=lambda cells: (),
     )
 
@@ -25,7 +25,7 @@ def schemas():
     registry = SchemaRegistry()
     registry.register(
         CapabilitySchema(
-            capability_id="daily_bars", schema_version="1", fields=("close",), pit_fields=("close",)
+            capability_id="spot-bar", schema_version="1", fields=("close",), pit_fields=("close",)
         )
     )
     return registry
@@ -42,7 +42,7 @@ def test_row_provider_spec_is_discovered_and_wrapped():
         [module_with({"rows": spec()})], controlled=True, schemas=schemas()
     )
     registration = registrations["rows"]
-    declaration = registration.capabilities["daily_bars"]
+    declaration = registration.capabilities["spot-bar"]
     assert declaration.schema_version == "1"
     assert declaration.source == "rows"
     assert registration.provider.provider_id == "rows"
@@ -115,7 +115,7 @@ def test_factory_keeps_typed_inputs_and_rejects_invalid_identity():
         return replace(spec, source_identity="verified-source", cache_default=False)
 
     module = ModuleType("factory_fixture")
-    module.DAL_PROVIDERS = {"fixture": RowProviderFactory("fixture", "daily_bars", build)}
+    module.DAL_PROVIDERS = {"fixture": RowProviderFactory("fixture", "spot-bar", build)}
     regs = discover_batch_providers(
         [module],
         schemas=registry(),
@@ -130,8 +130,8 @@ def test_factory_keeps_typed_inputs_and_rejects_invalid_identity():
             schemas=registry(),
             provider_settings={"fixture": {"revision": admitted_revision, "verify": verifier}},
         )
-    module.DAL_PROVIDERS = {"fixture": RowProviderFactory("fixture", "contract-day", build)}
-    with pytest.raises(Exception, match="fixture.*contract-day.*invalid spec"):
+    module.DAL_PROVIDERS = {"fixture": RowProviderFactory("fixture", "future-bar", build)}
+    with pytest.raises(Exception, match="fixture.*future-bar.*invalid spec"):
         discover_batch_providers(
             [module],
             schemas=registry(),
@@ -160,7 +160,7 @@ def test_factory_credentials_are_lazy_controlled_and_reserved(monkeypatch):
     def build(*, credentials):
         return replace(spec(), auth_source=lambda: credentials().auth_source.as_dict())
 
-    factory = RowProviderFactory("rows", "daily_bars", build, credential_declaration=declaration)
+    factory = RowProviderFactory("rows", "spot-bar", build, credential_declaration=declaration)
     module = module_with({"rows": factory})
     with pytest.raises(ProviderDiscoveryError, match="host-managed"):
         discover_batch_providers(
@@ -181,7 +181,7 @@ def test_rejects_storage_before_factory_or_returned_spec_activation(monkeypatch)
     def build():
         pytest.fail("factory called before validating selected providers")
 
-    factory = RowProviderFactory("rows", "daily_bars", build)
+    factory = RowProviderFactory("rows", "spot-bar", build)
     monkeypatch.setattr(RowProviderSpec, "storage_location_required", True, raising=False)
     other = replace(spec(), provider_id="other")
     for entries in ({"rows": factory, "other": other}, {"rows": replace(factory, create=spec)}):
@@ -204,7 +204,7 @@ def test_factory_cannot_resolve_credentials_at_discovery(monkeypatch):
 
     factory = RowProviderFactory(
         "rows",
-        "daily_bars",
+        "spot-bar",
         build,
         credential_declaration=AuthDeclaration(provider="fixture", fields=("key",)),
     )

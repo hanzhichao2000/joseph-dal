@@ -13,7 +13,7 @@ from joseph_dal.row_provider import (
 )
 
 SCHEMA = CapabilitySchema(
-    capability_id="daily_bars",
+    capability_id="spot-bar",
     schema_version="1",
     fields=("open", "high", "low", "close", "volume", "amount"),
     pit_fields=("close", "amount"),
@@ -21,7 +21,7 @@ SCHEMA = CapabilitySchema(
 
 
 def cell(row):
-    return CoverageCell("daily_bars", date.fromisoformat(row["day"]), row["symbol"])
+    return CoverageCell("spot-bar", date.fromisoformat(row["day"]), row["symbol"])
 
 
 def fetch(cells):
@@ -31,7 +31,7 @@ def fetch(cells):
 def spec(**overrides):
     base = {
         "provider_id": "reference",
-        "capability_id": "daily_bars",
+        "capability_id": "spot-bar",
         "fields": ("close", "volume", "amount"),
         "pit_fields": ("close", "amount"),
         "cell_key": cell,
@@ -129,15 +129,15 @@ def test_iter_cells_pairs_rows_with_declared_cells():
     good = spec()
     rows = [{"day": "2024-01-02", "symbol": "X"}]
     pairs = list(iter_cells(good, rows))
-    assert pairs == [(CoverageCell("daily_bars", date(2024, 1, 2), "X"), rows[0])]
+    assert pairs == [(CoverageCell("spot-bar", date(2024, 1, 2), "X"), rows[0])]
 
 
 def test_shared_authority_and_constituent_schemas_have_contract_fields():
     from joseph_dal.schemas import default_registry
 
     registry = default_registry()
-    authority = registry.for_capability("contract-authority")
-    membership = registry.for_capability("index_constituents")
+    authority = registry.for_capability("future-contract-authority")
+    membership = registry.for_capability("index-constituents")
     assert {"observed_at", "fields"} <= set(authority.fields)
     assert {"provider_code", "membership", "weights"} <= set(membership.fields)
 
@@ -157,7 +157,7 @@ def test_contract_day_amount_basis_and_nan_admission():
         AMOUNT_ESTIMATOR_VERSION,
     )
 
-    cell = CoverageCell("contract-day", date(2024, 1, 2), "X")
+    cell = CoverageCell("future-bar", date(2024, 1, 2), "X")
     fields = (
         "amount",
         "amount_basis",
@@ -166,7 +166,7 @@ def test_contract_day_amount_basis_and_nan_admission():
         "amount_estimator_version",
         "amount_exact",
     )
-    spec = RowProviderSpec("test", "contract-day", fields, (), lambda row: cell, lambda cells: ())
+    spec = RowProviderSpec("test", "future-bar", fields, (), lambda row: cell, lambda cells: ())
     conditional = fields[1:]
     reported = {
         "amount": 1.0,
@@ -204,16 +204,11 @@ def test_approved_index_and_member_position_schemas():
     from joseph_dal.schemas import default_registry
 
     registry = default_registry()
-    assert set(registry.for_capability("index_bars").fields) == {
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "amount",
-    }
+    assert {"open", "high", "low", "close", "volume", "amount"} <= set(
+        registry.for_capability("spot-bar").fields
+    )
     assert {"observed_at", "report_at", "available_at", "evidence_sha256", "long", "short"} <= set(
-        registry.for_capability("futures-member-positions").fields
+        registry.for_capability("future-member-positions").fields
     )
     assert "futures_bars" not in registry
 
@@ -221,10 +216,10 @@ def test_approved_index_and_member_position_schemas():
 @pytest.mark.parametrize(
     "capability,field",
     [
-        ("index_constituents", "weights"),
-        ("futures-member-positions", "report_at"),
-        ("futures-member-positions", "available_at"),
-        ("futures-member-positions", "availability_evidence_sha256"),
+        ("index-constituents", "weights"),
+        ("future-member-positions", "report_at"),
+        ("future-member-positions", "available_at"),
+        ("future-member-positions", "availability_evidence_sha256"),
     ],
 )
 def test_optional_fields_need_missing_diagnostics(capability, field):

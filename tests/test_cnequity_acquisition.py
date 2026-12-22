@@ -109,55 +109,51 @@ def test_calendar_rejects_bad_staged_rows(
     assert not out.exists()
 
 
-def test_public_preflight_partial_response_remains_gap(cne: LakeConfigurer, tmp_path: Path) -> None:
-    from test_cnequity_preflight_integration import PublicCalendarProvider
+def test_public_preflight_partial_response_remains_gap(tmp_path: Path) -> None:
+    from test_cnequity_preflight_integration import NEW_CELLS, canonical_registration
 
-    from joseph_dal.preflight import GapError, preflight
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.preflight import GapError
 
-    lake = default_lake()
-    lake["calendar"]["holes"] = ["2024-02-02"]
-    provider = CnequityProvider(cne_bin=cne(lake), source_version="0.25.0")
-    source = PublicCalendarProvider(
-        provider, tmp_path / "operator", tmp_path / "run", "local_first"
-    )
-    cells = {CoverageCell("trading_calendar", date(2024, 2, d), None) for d in (1, 2, 3)}
+    provider = canonical_registration(tmp_path)
+    missing = CoverageCell("trading-calendar", date(2030, 1, 10), None)
     with pytest.raises(GapError) as exc:
-        preflight(cells, source)
-    assert exc.value.gaps == {CoverageCell("trading_calendar", date(2024, 2, 2), None)}
-    assert source.requests == [frozenset(cells)]
-    assert [event["type"] for event in exc.value.journal] == ["asked", "partial"]
-    assert exc.value.manifest["status"] == "failure"
+        select_preflight(
+            NEW_CELLS | {missing},
+            [provider.provider_id],
+            {provider.provider_id: provider},
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+        )
+    assert exc.value.gaps == {missing}
+    import json
+
+    events = [
+        json.loads(line) for line in (tmp_path / "work" / "journal.jsonl").read_text().splitlines()
+    ]
+    assert [event["type"] for event in events] == ["asked", "partial"]
+    manifest = json.loads((tmp_path / "work" / "manifest.json").read_text())
+    assert manifest["status"] == "failure"
 
 
-def test_adapter_partial_response_remains_gap(cne: LakeConfigurer, tmp_path: Path) -> None:
-    from joseph_dal_cnequity.acquisition import CalendarAcquisition
-    from joseph_dal_cnequity.coverage import extract_coverage
+def test_adapter_partial_response_remains_gap(tmp_path: Path) -> None:
+    from cne_legacy_fixture import restore
+    from joseph_dal_cnequity.legacy_adapter import calendar_adapter
 
-    from joseph_dal.journal import RequestJournal
-    from joseph_dal.preflight import GapError, TrustedExtractors
-    from joseph_dal.preflight import _legacy_preflight as preflight
+    from joseph_dal.preflight import GapError, SourceSpec, preflight
 
-    lake = default_lake()
-    lake["calendar"]["holes"] = ["2024-02-02"]
-    provider = CnequityProvider(cne_bin=cne(lake), source_version="0.25.0")
-    cells = {CoverageCell("trading_calendar", date(2024, 2, d), None) for d in (1, 2, 3)}
+    root = tmp_path / "historical"
+    pin = restore("calendar", root)
+    missing = CoverageCell("trading-calendar", date(2024, 2, 4), None)
+    demand = {CoverageCell("trading-calendar", date(2024, 2, d), None) for d in (1, 2, 3, 4)}
     with pytest.raises(GapError) as exc:
         preflight(
-            demand=cells,
-            source="cnequity@0.25.0",
-            schema_version="cne-contract-0.25.0",
-            pins=[],
-            extractors=TrustedExtractors(
-                {("cnequity@0.25.0", "cne-contract-0.25.0", "trading_calendar"): extract_coverage}
-            ),
-            journal=RequestJournal(tmp_path / "journal"),
-            manifest_path=tmp_path / "manifest",
-            run_id="run",
-            request_id="req",
-            read_policy="local_first",
-            adapter_factory=lambda: CalendarAcquisition(provider, tmp_path / "operator"),
+            demand,
+            SourceSpec(calendar_adapter().provider, revisions=(root,)),
+            expected_record=pin,
+            persist_manifest=False,
         )
-    assert exc.value.gaps == {CoverageCell("trading_calendar", date(2024, 2, 2), None)}
+    assert exc.value.gaps == {missing}
 
 
 def test_calendar_export_uses_revision_coverage(cne: LakeConfigurer, tmp_path: Path) -> None:
@@ -229,3 +225,28 @@ def test_calendar_empty_parquet_is_refused(
             Window(start=date(2024, 2, 1), end=date(2024, 2, 1)),
             tmp_path / "empty",
         )
+
+
+def test_calendar_legacy_pin_admits_canonical_cells_and_preserves_identity(tmp_path):
+    from cne_legacy_fixture import restore
+    from joseph_dal_cnequity.legacy_adapter import calendar_adapter
+
+    from joseph_dal.exceptions import RevisionVerificationError
+    from joseph_dal.preflight import SourceSpec, preflight
+    from joseph_dal.streaming import open_stream
+
+    root = tmp_path / "historical"
+    record = restore("calendar", root)
+    adapter = calendar_adapter().provider
+    cells = frozenset(CoverageCell("trading-calendar", date(2024, 2, d), None) for d in (1, 2, 3))
+    source = SourceSpec(adapter, revisions=(root,))
+    with pytest.raises(ValueError, match="expected record"):
+        preflight(cells, source, persist_manifest=False)
+    result = preflight(cells, source, expected_record=record, persist_manifest=False)
+    assert result.revisions[0].revision.record == record
+    assert record.capability_id == "trading_calendar"
+    stream = open_stream(result.revisions, "trading-calendar")
+    assert [stream.next()["is_trading"] for _ in range(3)] == [True, True, False]
+    wrong = record.model_copy(update={"source": "wrong"})
+    with pytest.raises(RevisionVerificationError, match="pin mismatch"):
+        preflight(cells, source, expected_record=wrong, persist_manifest=False)

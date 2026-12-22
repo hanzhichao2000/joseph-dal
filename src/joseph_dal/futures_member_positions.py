@@ -28,7 +28,7 @@ from joseph_dal.exceptions import DalHostError, LiveTransportRefused
 from joseph_dal.preflight import GapError
 from joseph_dal.verify import AdmittedRevision
 
-CAPABILITY = "futures-member-positions"
+CAPABILITY = "future-member-positions"
 SCHEMA_VERSION = "1"
 PAYLOAD = "futures-member-positions.json"
 _TOP_COUNT = 20
