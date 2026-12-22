@@ -55,6 +55,12 @@ def validate_authority(
     if not descriptor.policy.provider_flags.authority_receipt:
         raise RevisionVerificationError("not a future-contract-authority revision")
     policy = descriptor.policy.resolve(legacy_capability_id=capability)
+    if policy.requires_expected_record and expected_record is None:
+        raise RevisionVerificationError(
+            "historical contract-authority requires its exact expected record"
+            if policy.exact_expected_record
+            else "authority requires its expected record"
+        )
     if policy.exact_expected_record and (
         expected_record is None or authority.record != expected_record
     ):

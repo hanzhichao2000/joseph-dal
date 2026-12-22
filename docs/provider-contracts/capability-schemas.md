@@ -18,6 +18,7 @@ exchange-qualified symbol as its instrument identity and adds no asset-type dime
 | `future-contract-authority` | `1` | `observed_at` (known_at), `fields` (known_at) |
 | `future-contract-catalog` | `1` | `product` (known_at), `listing_date` (known_at), `maturity_date` (known_at) |
 | `future-member-positions` | `1` | `observed_at` (known_at), `report_at` (known_at), `available_at` (known_at), `availability_evidence_sha256` (known_at), `evidence_sha256` (known_at), `long` (known_at), `short` (known_at) |
+| `futures_open` | `1` | `day` (with row), `subject` (with row), `symbol` (with row), `timestamp` (known_at), `known_at` (known_at), `session_open` (known_at), `tradable` (known_at), `capacity` (known_at), `price` (known_at) |
 | `index-constituents` | `1` | `provider_code` (with row), `membership` (known_at), `weights` (known_at) |
 | `spot-bar` | `1` | `open` (with row), `high` (with row), `low` (with row), `close` (known_at), `adj_close` (known_at), `volume` (with row), `amount` (known_at), `dividend` (with row), `split` (with row), `payment` (with row), `tradable` (with row), `asset_type` (with row) |
 | `spot-bar-minute` | `1` | `bar_timestamp` (with row), `instrument` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at) |

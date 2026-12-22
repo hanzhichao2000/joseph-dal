@@ -2,28 +2,43 @@
 
 from types import MappingProxyType
 
+SPOT_BAR = "spot-bar"
+SPOT_BAR_MINUTE = "spot-bar-minute"
+FUTURE_BAR = "future-bar"
+FUTURE_BAR_MINUTE = "future-bar-minute"
+FUTURE_CONTRACT_CATALOG = "future-contract-catalog"
+CONTRACT_OBSERVATION = "contract-observation"
+EXECUTION_COSTS = "execution-costs"
+TRADING_CALENDAR = "trading-calendar"
+CORPORATE_ACTION = "corporate-action"
+FUTURE_CONTRACT_AUTHORITY = "future-contract-authority"
+INDEX_CONSTITUENTS = "index-constituents"
+FUTURE_MEMBER_POSITIONS = "future-member-positions"
+CUSTOMIZED_DATA = "customized-data"
+FUTURES_OPEN = "futures_open"
+
 CANONICAL_CAPABILITY_IDS = MappingProxyType(
     {
-        "daily_bars": "spot-bar",
-        "contract-day": "future-bar",
-        "contract-bars-5m": "future-bar-minute",
-        "index_bars": "spot-bar",
-        "index-bar": "spot-bar",
-        "index-bars-5m": "spot-bar-minute",
-        "index-bar-minute": "spot-bar-minute",
-        "local-daily": "customized-data",
-        "contract-catalog": "future-contract-catalog",
-        "contract-authority": "future-contract-authority",
-        "trading_calendar": "trading-calendar",
-        "index_constituents": "index-constituents",
-        "futures-member-positions": "future-member-positions",
-        "execution-costs": "execution-costs",
-        "contract-observation": "contract-observation",
+        "daily_bars": SPOT_BAR,
+        "contract-day": FUTURE_BAR,
+        "contract-bars-5m": FUTURE_BAR_MINUTE,
+        "index_bars": SPOT_BAR,
+        "index-bar": SPOT_BAR,
+        "index-bars-5m": SPOT_BAR_MINUTE,
+        "index-bar-minute": SPOT_BAR_MINUTE,
+        "local-daily": CUSTOMIZED_DATA,
+        "contract-catalog": FUTURE_CONTRACT_CATALOG,
+        "contract-authority": FUTURE_CONTRACT_AUTHORITY,
+        "trading_calendar": TRADING_CALENDAR,
+        "index_constituents": INDEX_CONSTITUENTS,
+        "futures-member-positions": FUTURE_MEMBER_POSITIONS,
+        "execution-costs": EXECUTION_COSTS,
+        "contract-observation": CONTRACT_OBSERVATION,
     }
 )
 
 # Capabilities whose coverage cells carry an explicit positive interval in minutes.
-MINUTE_CAPABILITY_IDS = frozenset({"future-bar-minute", "spot-bar-minute"})
+MINUTE_CAPABILITY_IDS = frozenset({FUTURE_BAR_MINUTE, SPOT_BAR_MINUTE})
 
 # Previously issued minute revisions carry their own interval in each coverage cell.
 LEGACY_EXPLICIT_MINUTE_IDS = frozenset({"index-bar-minute"})

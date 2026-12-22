@@ -12,6 +12,7 @@ from joseph_dal.admission import (
     admit_capabilities,
     resolve_authority,
     resolve_expected_record,
+    validate_admission_config,
 )
 from joseph_dal.batch import (
     BatchProviderRegistration,
@@ -19,6 +20,22 @@ from joseph_dal.batch import (
     discover_batch_providers,
     resolve_cache_root,
     select_preflight,
+)
+from joseph_dal.capability_ids import (
+    CONTRACT_OBSERVATION,
+    CORPORATE_ACTION,
+    CUSTOMIZED_DATA,
+    EXECUTION_COSTS,
+    FUTURE_BAR,
+    FUTURE_BAR_MINUTE,
+    FUTURE_CONTRACT_AUTHORITY,
+    FUTURE_CONTRACT_CATALOG,
+    FUTURE_MEMBER_POSITIONS,
+    FUTURES_OPEN,
+    INDEX_CONSTITUENTS,
+    SPOT_BAR,
+    SPOT_BAR_MINUTE,
+    TRADING_CALENDAR,
 )
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.daily_inputs import DailyObservation, DailyReport, prepare_daily
@@ -69,6 +86,7 @@ from joseph_dal.schemas import (
     capability_descriptor,
     capability_descriptor_for_receipt,
     capability_descriptors,
+    collect_capability_declarations,
     default_capability_registry,
     resolve_capability_id,
     validate_capability_id,
@@ -92,8 +110,22 @@ from joseph_dal.universe import (
 from joseph_dal.verify import AdmittedRevision, admit_revision, verify_revision
 
 __all__ = [
+    "CONTRACT_OBSERVATION",
+    "CORPORATE_ACTION",
+    "CUSTOMIZED_DATA",
+    "EXECUTION_COSTS",
+    "FUTURES_OPEN",
+    "FUTURE_BAR",
+    "FUTURE_BAR_MINUTE",
+    "FUTURE_CONTRACT_AUTHORITY",
+    "FUTURE_CONTRACT_CATALOG",
+    "FUTURE_MEMBER_POSITIONS",
+    "INDEX_CONSTITUENTS",
     "MEMORY_MODE",
     "PROVIDER_ENTRY_POINT_GROUP",
+    "SPOT_BAR",
+    "SPOT_BAR_MINUTE",
+    "TRADING_CALENDAR",
     "AdmissionContext",
     "AdmissionError",
     "AdmissionRequest",
@@ -159,6 +191,7 @@ __all__ = [
     "capability_descriptor",
     "capability_descriptor_for_receipt",
     "capability_descriptors",
+    "collect_capability_declarations",
     "default_capability_registry",
     "discover_batch_providers",
     "discover_providers",
@@ -176,6 +209,7 @@ __all__ = [
     "resolve_expected_record",
     "revision_identity",
     "select_preflight",
+    "validate_admission_config",
     "validate_capability_id",
     "validate_capability_keys",
     "verify_revision",

@@ -128,7 +128,13 @@ NON_PROVIDER_PROBES = {
     "ingest.py": {"DAL_PROVIDERS"},
     "memory_batch.py": {"availability", "allow_multiple_rows", "empty"},
     "preflight.py": {"close", "declaration", "previous_schema_version", "registration"},
-    "row_provider.py": {"derived_from", "history_mode", "projected_from"},
+    "row_provider.py": {
+        "DAL_PROVIDERS",
+        "derived_from",
+        "history_mode",
+        "projected_from",
+        "provider",
+    },
     "streaming.py": {"close"},
     "universe.py": {
         "_history_signatures",

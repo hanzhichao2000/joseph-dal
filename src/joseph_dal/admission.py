@@ -11,7 +11,7 @@ import json
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -28,10 +28,17 @@ from joseph_dal.batch import (
     select_preflight,
 )
 from joseph_dal.cache_policy import CachePolicy, check_uncached_features, resolve_cache_policy
-from joseph_dal.capability_ids import LEGACY_MINUTE_INTERVALS, retired_replacement
+from joseph_dal.capability_ids import retired_replacement
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
-from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, _cells, _preflight
+from joseph_dal.preflight import (
+    GapError,
+    LegacyIntervalError,
+    PreflightResult,
+    SourceSpec,
+    _cells,
+    _preflight,
+)
 from joseph_dal.protocols import ReadPolicy
 from joseph_dal.republication import revision_identity, validate_authority
 from joseph_dal.row_provider import (
@@ -39,7 +46,7 @@ from joseph_dal.row_provider import (
     CapabilityDescriptorRegistry,
     ProviderPolicyFlags,
 )
-from joseph_dal.schemas import default_capability_registry
+from joseph_dal.schemas import collect_capability_declarations, default_capability_registry
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision, admit_receipt_file
 
@@ -150,6 +157,46 @@ class AdmittedCandidate:
         return _result_scope(self.result)
 
 
+class _MemoryEventStream:
+    """Duck-compatible stream over explicitly in-memory admitted rows."""
+
+    def __init__(self, events: Iterable[tuple[datetime, Any]]) -> None:
+        self._events = iter(events)
+        self._pending: tuple[datetime, Any] | None = None
+        self._closed = False
+        self._done = False
+
+    def peek(self) -> datetime | None:
+        if self._closed:
+            raise ValueError("stream is closed")
+        if self._pending is not None:
+            return self._pending[0]
+        if self._done:
+            return None
+        try:
+            self._pending = next(self._events)
+        except StopIteration:
+            self._done = True
+            return None
+        return self._pending[0]
+
+    def next(self) -> Any:
+        if self.peek() is None:
+            raise StopIteration
+        assert self._pending is not None
+        _, event = self._pending
+        self._pending = None
+        return event
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._events, "close", None)
+        if callable(close):
+            close()
+
+
 @dataclass(frozen=True)
 class AdmittedWindow:
     """A capability's admitted window; scoped reads never re-run preflight."""
@@ -163,17 +210,28 @@ class AdmittedWindow:
     schema_version: str = ""
     context: AdmissionContext | None = None
 
-    def _candidate(self, requested: frozenset[CoverageCell]) -> AdmittedCandidate:
-        for candidate in self.candidates:
-            if requested & candidate.gaps:
-                continue
-            if requested <= candidate.scope:
-                return candidate
-        missing = requested - self.scope
-        raise AdmissionError(
-            f"insufficient coverage for capability {self.capability_id!r}: "
-            f"{len(missing)} missing cells"
-        ) from GapError(missing)
+    def _selections(
+        self, requested: frozenset[CoverageCell]
+    ) -> list[tuple[AdmittedCandidate, frozenset[CoverageCell]]]:
+        assignments: dict[int, set[CoverageCell]] = {}
+        missing: set[CoverageCell] = set()
+        for cell in requested:
+            for index, candidate in enumerate(self.candidates):
+                if cell in candidate.scope:
+                    assignments.setdefault(index, set()).add(cell)
+                    break
+            else:
+                missing.add(cell)
+        if missing:
+            raise AdmissionError(
+                f"insufficient coverage for capability {self.capability_id!r}: "
+                f"{len(missing)} missing cells"
+            ) from GapError(missing)
+        return [
+            (candidate, frozenset(assignments[index]))
+            for index, candidate in enumerate(self.candidates)
+            if index in assignments
+        ]
 
     def _check_requested(self, cells: Iterable[CoverageCell]) -> frozenset[CoverageCell]:
         requested = frozenset(cells)
@@ -217,54 +275,151 @@ class AdmittedWindow:
                 copied = dict(row)
                 copied["scope"] = _cells(scope)
                 rows.append(copied)
-        manifest: dict[str, Any] = {"revisions": rows}
-        for key in ("cache", "legacy_adapter", "mode", "availability", "source", "schema_version"):
-            if key in result.manifest:
-                manifest[key] = result.manifest[key]
+        manifest: dict[str, Any] = {
+            key: value for key, value in result.manifest.items() if key != "revisions"
+        }
+        manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
+        manifest["demand"] = _cells(requested)
+        manifest["revisions"] = rows
+        return PreflightResult(tuple(revisions), [], manifest, frozenset())
+
+    def _combined_result(
+        self, selections: Sequence[tuple[AdmittedCandidate, frozenset[CoverageCell]]]
+    ) -> PreflightResult:
+        if not selections:
+            base = self.candidates[0].result.manifest if self.candidates else {}
+            manifest = {key: value for key, value in base.items() if key != "revisions"}
+            manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
+            manifest["demand"] = []
+            manifest["revisions"] = []
+            return PreflightResult((), [], manifest, frozenset())
+        if len(selections) == 1:
+            candidate, requested = selections[0]
+            return self._scope_result(candidate, requested)
+        if self.mode == "memory":
+            raise AdmissionError(
+                f"in-memory admission for capability {self.capability_id!r} "
+                "cannot combine multiple providers"
+            )
+        base_result = selections[0][0].result
+        revisions: list[ScopedRevision[Any]] = []
+        rows: list[dict[str, Any]] = []
+        requested_union: set[CoverageCell] = set()
+        for candidate, requested in selections:
+            scoped = self._scope_result(candidate, requested)
+            revisions.extend(scoped.revisions)
+            rows.extend(
+                dict(row)
+                for row in scoped.manifest.get("revisions", ())
+                if isinstance(row, Mapping)
+            )
+            requested_union.update(requested)
+        manifest = {key: value for key, value in base_result.manifest.items() if key != "revisions"}
+        manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
+        manifest["demand"] = _cells(frozenset(requested_union))
+        manifest["revisions"] = rows
         return PreflightResult(tuple(revisions), [], manifest, frozenset())
 
     def select(self, cells: Iterable[CoverageCell]) -> PreflightResult:
         requested = self._check_requested(cells)
-        candidate = self._candidate(requested)
-        return self._scope_result(candidate, requested)
+        return self._combined_result(self._selections(requested))
 
     def scoped(self, cells: Iterable[CoverageCell]) -> tuple[str, PreflightResult]:
         requested = self._check_requested(cells)
-        candidate = self._candidate(requested)
-        return candidate.provider_id, self._scope_result(candidate, requested)
+        selections = self._selections(requested)
+        return selections[0][0].provider_id, self._combined_result(selections)
+
+    def _memory_events(
+        self,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Iterator[tuple[datetime, Any]]:
+        requested = None if cells is None else self._check_requested(cells)
+        result = cast(Any, self.candidates[0].result)
+        for stamp, row in result.events():
+            if cutoff is not None and stamp > cutoff:
+                continue
+            if requested is not None and requested != self.demand:
+                if not isinstance(row, Mapping):
+                    continue
+                raw_day = row.get("day")
+                try:
+                    day = date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
+                except ValueError:
+                    continue
+                symbol = row.get("symbol")
+                raw_interval = row.get("interval")
+                if not any(
+                    cell.day == day
+                    and cell.symbol == symbol
+                    and (
+                        raw_interval is None
+                        or cell.interval is None
+                        or cell.interval == raw_interval
+                    )
+                    for cell in requested
+                ):
+                    continue
+            yield stamp, row
+
+    def iter_events(
+        self,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Iterator[tuple[datetime, Any]]:
+        if self.mode == "memory":
+            yield from self._memory_events(cells, cutoff=cutoff)
+            return
+        requested = self.scope if cells is None else self._check_requested(cells)
+        result = self._combined_result(self._selections(requested))
+        stream: Stream[Any, Any] = open_stream(result.revisions, self.capability_id, cutoff=cutoff)
+        try:
+            while (stamp := stream.peek()) is not None:
+                yield stamp, stream.next()
+        finally:
+            stream.close()
+
+    def events(
+        self,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Iterator[Any]:
+        for _, event in self.iter_events(cells, cutoff=cutoff):
+            yield event
 
     def open_stream(
         self, cells: Iterable[CoverageCell] | None = None, *, cutoff: datetime | None = None
-    ) -> Stream[Any, Any]:
+    ) -> Stream[Any, Any] | _MemoryEventStream:
         if self.mode == "memory":
-            raise AdmissionError(
-                f"in-memory admission for capability {self.capability_id!r} has no file stream"
-            )
-        if cells is None:
-            candidate = self.candidates[0]
-            result = candidate.result
-        else:
-            requested = self._check_requested(cells)
-            candidate = self._candidate(requested)
-            result = self._scope_result(candidate, requested)
+            return _MemoryEventStream(self._memory_events(cells, cutoff=cutoff))
+        requested = self.scope if cells is None else self._check_requested(cells)
+        result = self._combined_result(self._selections(requested))
         return open_stream(result.revisions, self.capability_id, cutoff=cutoff)
 
     def provenance_for(self, cells: Iterable[CoverageCell] | None = None) -> dict[str, Any]:
-        if cells is None:
-            candidate = self.candidates[0]
-            result = candidate.result
-        else:
-            requested = self._check_requested(cells)
-            candidate = self._candidate(requested)
-            result = self._scope_result(candidate, requested)
+        requested = self.scope if cells is None else self._check_requested(cells)
+        selections = self._selections(requested)
+        result = self._combined_result(selections)
+        provider_id = (
+            selections[0][0].provider_id
+            if selections
+            else self.candidates[0].provider_id
+            if self.candidates
+            else ""
+        )
         provenance = _provenance(
             self.capability_id,
-            candidate.provider_id,
+            provider_id,
             result,
             source=self.source,
             expected_record=self.expected_record,
             mode=self.mode,
         )
+        if len(selections) > 1:
+            provenance["providers"] = [candidate.provider_id for candidate, _ in selections]
         selector = _selector_metadata(self.context)
         if selector:
             provenance["selector"] = selector
@@ -276,15 +431,15 @@ class AdmittedWindow:
 
     @property
     def result(self) -> PreflightResult:
-        return self.candidates[0].result
+        return self._combined_result(self._selections(self.scope))
 
     @property
     def gaps(self) -> frozenset[CoverageCell]:
-        return self.candidates[0].gaps
+        return self.demand - self.scope
 
     @property
     def scope(self) -> frozenset[CoverageCell]:
-        return self.candidates[0].scope
+        return frozenset(cell for candidate in self.candidates for cell in candidate.scope)
 
     @property
     def provenance(self) -> dict[str, Any]:
@@ -379,8 +534,26 @@ class AdmissionResult:
         cells: Iterable[CoverageCell] | None = None,
         *,
         cutoff: datetime | None = None,
-    ) -> Stream[Any, Any]:
+    ) -> Stream[Any, Any] | _MemoryEventStream:
         return self.window(capability_id).open_stream(cells, cutoff=cutoff)
+
+    def iter_events(
+        self,
+        capability_id: str,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Iterator[tuple[datetime, Any]]:
+        return self.window(capability_id).iter_events(cells, cutoff=cutoff)
+
+    def events(
+        self,
+        capability_id: str,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Iterator[Any]:
+        return self.window(capability_id).events(cells, cutoff=cutoff)
 
     def provenance_for(
         self, capability_id: str, cells: Iterable[CoverageCell] | None = None
@@ -504,35 +677,11 @@ def _corporate_actions_active(context: AdmissionContext, flags: ProviderPolicyFl
 
 
 def _declared_ids(request: AdmissionRequest) -> dict[str, Any]:
-    declared: dict[str, Any] = {}
-    for registration in request.providers.values():
-        legacy_adapter = getattr(registration.provider, "legacy_adapter", None) is not None
-        for capability_id, declaration in registration.capabilities.items():
-            if legacy_adapter and retired_replacement(capability_id) is not None:
-                # Legacy adapters keep their original receipt identity; their declaration
-                # is exempt from retired-ID declaration rejection.
-                continue
-            declared.setdefault(capability_id, declaration)
+    declared = collect_capability_declarations(request.providers)
     source = request.declared_capabilities
     if source is not None:
-        if isinstance(source, Mapping):
-            for name, value in source.items():
-                if isinstance(name, str):
-                    declared.setdefault(name, value)
-        elif isinstance(source, str):
-            declared.setdefault(source, None)
-        elif hasattr(source, "capability_id"):
-            name = source.capability_id
-            if isinstance(name, str):
-                declared.setdefault(name, source)
-        else:
-            for item in cast(Iterable[Any], source):
-                if isinstance(item, str):
-                    declared.setdefault(item, None)
-                else:
-                    name = getattr(item, "capability_id", None)
-                    if isinstance(name, str):
-                        declared.setdefault(name, item)
+        for name, value in collect_capability_declarations(source).items():
+            declared.setdefault(name, value)
     return declared
 
 
@@ -726,12 +875,20 @@ def resolve_authority(
     location_env: str = "JOSEPH_DAL_AUTHORITY",
 ) -> AuthorityContext | None:
     """Resolve and verify the configured authority receipt before data admission."""
-    registry = default_capability_registry(declared=declared)
+    declared_values = collect_capability_declarations(providers)
+    if declared is not None:
+        for name, value in collect_capability_declarations(declared).items():
+            declared_values.setdefault(name, value)
+    registry = default_capability_registry(declared=declared_values)
     for capability in sources:
         registry.validate(capability)
     authority_capability = _authority_capability_id()
     revision_config = revisions or {}
     expected_config = expected_records or {}
+    for capability in revision_config:
+        registry.validate(capability)
+    for capability in expected_config:
+        registry.validate(capability)
     cache_root = resolve_cache_root(cache_dir) if cache_dir is not None else resolve_cache_root()
     if authority_capability not in sources:
         governed = (
@@ -807,8 +964,17 @@ def resolve_authority(
         managed_path = False
     try:
         before = root.stat(follow_symlinks=False)
-    except OSError:
-        before = None
+    except OSError as exc:
+        raise AdmissionError(
+            f"invalid contract authority: missing or unreadable pinned authority at {root} ({exc})"
+        ) from None
+    try:
+        (root / receipt).stat()
+    except OSError as exc:
+        raise AdmissionError(
+            f"invalid contract authority: missing or unreadable pinned authority "
+            f"receipt {root / receipt} ({exc})"
+        ) from None
     try:
         revision = admit_receipt_file(root, receipt, expected)
     except RevisionVerificationError:
@@ -877,18 +1043,32 @@ def _project_catalog_demands(
     context: AdmissionContext,
     registry: CapabilityDescriptorRegistry,
 ) -> dict[str, frozenset[CoverageCell]]:
-    active: list[tuple[str, str, str]] = []
+    active: list[tuple[str, str, str, str]] = []
     for rule in descriptor.policy.derived_demands:
         if rule.relation == "catalog_to_observation":
             if context.project_catalog_to_observation:
-                active.append((rule.target_capability_id, rule.symbol_field, rule.product_field))
+                active.append(
+                    (
+                        rule.target_capability_id,
+                        rule.day_field,
+                        rule.symbol_field,
+                        rule.product_field,
+                    )
+                )
         elif rule.relation == "catalog_to_future_bar" and context.project_catalog_to_future_bar:
-            active.append((rule.target_capability_id, rule.symbol_field, rule.product_field))
+            active.append(
+                (
+                    rule.target_capability_id,
+                    rule.day_field,
+                    rule.symbol_field,
+                    rule.product_field,
+                )
+            )
     if not active:
         return {}
-    symbols: list[tuple[date | None, str]] = []
-    for rule_target, symbol_field, product_field in active:
+    for rule_target, _day_field, _symbol_field, _product_field in active:
         registry.validate(rule_target)
+    rows: list[tuple[date | None, str | None, Mapping[str, Any]]] = []
     for candidate in window.candidates:
         result = candidate.result
         if _is_memory(result):
@@ -896,22 +1076,7 @@ def _project_catalog_demands(
             for _stamp, row in events:
                 if not isinstance(row, Mapping):
                     raise AdmissionError(f"invalid catalog row in {capability!r} admission")
-                symbol = row.get("symbol")
-                product = row.get("product")
-                raw_day = row.get("day")
-                try:
-                    day = date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
-                except ValueError:
-                    day = None
-                if (
-                    not isinstance(symbol, str)
-                    or not symbol
-                    or not isinstance(product, str)
-                    or not product
-                    or type(day) is not date
-                ):
-                    raise AdmissionError(f"invalid catalog row in {capability!r} admission")
-                symbols.append((day, symbol))
+                rows.append((None, None, row))
             continue
         for scoped in result.revisions:
             provider = _PairedCatalogProvider(scoped.provider)
@@ -921,27 +1086,29 @@ def _project_catalog_demands(
                     cell, row = stream.next()
                     if not isinstance(cell, CoverageCell) or not isinstance(row, Mapping):
                         raise AdmissionError(f"invalid catalog row in {capability!r} admission")
-                    symbol = row.get("symbol")
-                    product = row.get("product")
-                    raw_day = row.get("day")
-                    try:
-                        row_day = (
-                            date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
-                        )
-                    except ValueError:
-                        row_day = None
-                    if (
-                        not isinstance(symbol, str)
-                        or not symbol
-                        or product != cell.symbol
-                        or (row_day is not None and row_day != cell.day)
-                    ):
-                        raise AdmissionError(f"invalid catalog row in {capability!r} admission")
-                    symbols.append((cell.day, symbol))
+                    rows.append((cell.day, cell.symbol, row))
     derived: dict[str, set[CoverageCell]] = {}
-    for target, _symbol_field, _product_field in active:
+    for target, day_field, symbol_field, product_field in active:
         target_cells = derived.setdefault(target, set())
-        for day, symbol in symbols:
+        for cell_day, cell_symbol, row in rows:
+            symbol = row.get(symbol_field)
+            product = row.get(product_field)
+            raw_day = row.get(day_field)
+            try:
+                row_day = date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
+            except ValueError:
+                row_day = None
+            day = cell_day if cell_day is not None else row_day
+            if (
+                not isinstance(symbol, str)
+                or not symbol
+                or not isinstance(product, str)
+                or not product
+                or type(day) is not date
+                or (cell_symbol is not None and product != cell_symbol)
+                or (cell_day is not None and row_day is not None and row_day != cell_day)
+            ):
+                raise AdmissionError(f"invalid catalog row in {capability!r} admission")
             if context.session_days is not None and day not in context.session_days:
                 continue
             try:
@@ -1031,7 +1198,6 @@ def _selector_metadata(context: AdmissionContext | None) -> dict[str, Any]:
 def _validate_candidate_result(
     *,
     capability: str,
-    provider_registration: BatchProviderRegistration,
     descriptor: CapabilityDescriptor,
     registry: CapabilityDescriptorRegistry,
     request: AdmissionRequest,
@@ -1041,19 +1207,8 @@ def _validate_candidate_result(
     candidates: Sequence[AdmittedCandidate],
 ) -> None:
     context = _context_for(request, capability)
-    records = _result_records(candidates[0].result)
-    receipts = {record.capability_id for record in records}
-    legacy_id = getattr(provider_registration.provider, "legacy_capability_id", None)
     index_ids = descriptor.policy.receipt_ids_for_role("index")
     index_set = set(index_ids)
-    recorded_index = bool(receipts & index_set)
-    marker = getattr(provider_registration.provider, "legacy_adapter", None)
-    trusted_index = (
-        legacy_id in index_set
-        and isinstance(marker, dict)
-        and isinstance(marker.get("id"), str)
-        and bool(marker["id"])
-    )
     governed_sources = any(
         registry.for_capability(other).policy.authority_governed for other in request.sources
     )
@@ -1061,55 +1216,79 @@ def _validate_candidate_result(
         futures_window = context.authority_binding == "futures"
     else:
         futures_window = authority is not None and governed_sources
-    instrument_kind = context.instrument_kind or (
-        "index" if recorded_index or legacy_id in index_set else None
-    )
-    if legacy_id in descriptor.legacy_capability_ids:
-        receipt_identity: str | None = str(legacy_id)
-    elif len(receipts) == 1:
-        receipt_identity = next(iter(receipts))
-    else:
-        receipt_identity = None
-    binding = context.authority_binding or ("futures" if futures_window else "standalone")
-    policy = descriptor.policy.resolve(
-        instrument_kind=instrument_kind,
-        authority_binding=binding,
-        legacy_capability_id=receipt_identity,
-    )
-    if (recorded_index or legacy_id in index_set) and (
-        len(receipts) != 1 or (legacy_id is not None and receipts != {legacy_id})
-    ):
-        raise AdmissionError(f"capability {capability!r}: index source identity mismatch")
     authority_capability = _authority_capability_id()
-    published_only = getattr(provider_registration.provider, "published_only", False) is True
     is_authority = descriptor.policy.provider_flags.authority_receipt
-    expects_authority = policy.requires_authority_lineage and (
-        policy.authority_governed or futures_window or recorded_index or instrument_kind == "index"
-    )
-    if expects_authority and not is_authority and authority is None:
-        if recorded_index or instrument_kind == "index":
-            raise AdmissionError(f"index source requires {authority_capability}")
-        if published_only or futures_window:
+    lineage_required = False
+    for candidate in candidates:
+        registration = request.providers.get(candidate.provider_id)
+        if registration is None:
             raise AdmissionError(
-                f"capability {capability!r}: configure dal.sources.{authority_capability} "
-                "for published market data"
+                f"capability {capability!r}: candidate provider "
+                f"{candidate.provider_id!r} is not registered"
             )
-    if policy.published_only_requires_pin and published_only and not trusted_index:
-        pins = revision_paths.get(capability, ())
-        expected_configured = capability in request.expected_records
-        expected_ids = set(policy.expected_record_capability_ids or index_ids)
-        if (
-            len(pins) != 1
-            or not expected_configured
-            or resolved_expected is None
-            or resolved_expected.capability_id not in expected_ids
-            or len(records) != 1
-            or records[0] != resolved_expected
+        records = _result_records(candidate.result)
+        receipts = {record.capability_id for record in records}
+        legacy_id = getattr(registration.provider, "legacy_capability_id", None)
+        recorded_index = bool(receipts & index_set)
+        marker = getattr(registration.provider, "legacy_adapter", None)
+        trusted_index = (
+            legacy_id in index_set
+            and isinstance(marker, dict)
+            and isinstance(marker.get("id"), str)
+            and bool(marker["id"])
+        )
+        instrument_kind = context.instrument_kind or (
+            "index" if recorded_index or legacy_id in index_set else None
+        )
+        if legacy_id in descriptor.legacy_capability_ids:
+            receipt_identity: str | None = str(legacy_id)
+        elif len(receipts) == 1:
+            receipt_identity = next(iter(receipts))
+        else:
+            receipt_identity = None
+        binding = context.authority_binding or ("futures" if futures_window else "standalone")
+        policy = descriptor.policy.resolve(
+            instrument_kind=instrument_kind,
+            authority_binding=binding,
+            legacy_capability_id=receipt_identity,
+        )
+        if (recorded_index or legacy_id in index_set) and (
+            len(receipts) != 1 or (legacy_id is not None and receipts != {legacy_id})
         ):
-            raise AdmissionError(
-                f"ambiguous published {capability} source in futures authority window"
-            )
-    if authority is not None and policy.requires_authority_lineage and not is_authority:
+            raise AdmissionError(f"capability {capability!r}: index source identity mismatch")
+        published_only = getattr(registration.provider, "published_only", False) is True
+        expects_authority = policy.requires_authority_lineage and (
+            policy.authority_governed
+            or futures_window
+            or recorded_index
+            or instrument_kind == "index"
+        )
+        if expects_authority and not is_authority and authority is None:
+            if recorded_index or instrument_kind == "index" or legacy_id in index_set:
+                raise AdmissionError(f"index source requires {authority_capability}")
+            if published_only or futures_window:
+                raise AdmissionError(
+                    f"capability {capability!r}: configure dal.sources.{authority_capability} "
+                    "for published market data"
+                )
+        if policy.published_only_requires_pin and published_only and not trusted_index:
+            pins = revision_paths.get(capability, ())
+            expected_configured = capability in request.expected_records
+            expected_ids = set(policy.expected_record_capability_ids or index_ids)
+            if (
+                len(pins) != 1
+                or not expected_configured
+                or resolved_expected is None
+                or resolved_expected.capability_id not in expected_ids
+                or len(records) != 1
+                or records[0] != resolved_expected
+            ):
+                raise AdmissionError(
+                    f"ambiguous published {capability} source in futures authority window"
+                )
+        if policy.requires_authority_lineage and not is_authority:
+            lineage_required = True
+    if authority is not None and lineage_required:
         lineage_sources: list[Any] = []
         for candidate in candidates:
             for item in candidate.result.revisions:
@@ -1178,6 +1357,142 @@ def _pinned_partial_preflight(
         cache_provenance=policy.provenance(),
     )
     return provider_id, result
+
+
+def _config_path_count(value: Any, *, capability: str, option: str) -> int:
+    if isinstance(value, (str, Path)):
+        return 1
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return len(value)
+    raise AdmissionError(f"capability {capability!r} {option} must be a path or path sequence")
+
+
+def validate_admission_config(
+    *,
+    sources: Mapping[str, Sequence[str]] | None = None,
+    revisions: Mapping[str, Any] | None = None,
+    replay_manifests: Mapping[str, Any] | None = None,
+    expected_records: Mapping[str, Any] | None = None,
+    cache_dir: Path | None = None,
+    corporate_actions: bool = False,
+    authority_capability: str = "future-contract-authority",
+    declared: Any | None = None,
+) -> None:
+    """Validate new admission configuration boundaries before data access."""
+    registry = default_capability_registry(declared=declared)
+    authority_capability = registry.validate(authority_capability)
+    source_map: dict[str, Sequence[str]] = {}
+    for capability, provider_ids in (sources or {}).items():
+        canonical = registry.validate(capability)
+        if (
+            isinstance(provider_ids, (str, bytes))
+            or not isinstance(provider_ids, Sequence)
+            or not provider_ids
+        ):
+            raise AdmissionError(
+                f"capability {canonical!r} requires a nonempty provider priority sequence"
+            )
+        ids = tuple(provider_ids)
+        if any(
+            not isinstance(provider_id, str) or not provider_id.strip() for provider_id in ids
+        ) or len(set(ids)) != len(ids):
+            raise AdmissionError(f"capability {canonical!r} has invalid or duplicate provider IDs")
+        source_map[canonical] = ids
+    revision_map: dict[str, Any] = {}
+    for capability, value in (revisions or {}).items():
+        canonical = registry.validate(capability)
+        count = _config_path_count(value, capability=canonical, option="revision")
+        if count < 1:
+            raise AdmissionError(f"capability {canonical!r} revision requires at least one path")
+        revision_map[canonical] = value
+    manifest_map: dict[str, Any] = {}
+    for capability, value in (replay_manifests or {}).items():
+        canonical = registry.validate(capability)
+        manifest_map[canonical] = value
+    expected_map: dict[str, Any] = {}
+    for capability, value in (expected_records or {}).items():
+        canonical = registry.validate(capability)
+        if not isinstance(value, (str, Path)):
+            raise AdmissionError(f"expected record for capability {canonical!r} must be a path")
+        expected_map[canonical] = value
+    conflicts = revision_map.keys() & manifest_map.keys()
+    if conflicts:
+        conflict = min(conflicts)
+        raise AdmissionError(
+            f"capability {conflict!r} appears in both revisions and replay manifests"
+        )
+    for capability in expected_map:
+        if (
+            capability not in revision_map
+            or _config_path_count(
+                revision_map[capability], capability=capability, option="revision"
+            )
+            != 1
+        ):
+            raise AdmissionError(
+                f"expected record for capability {capability!r} requires exactly one "
+                "pinned revision"
+            )
+    market_pins = (revision_map.keys() | manifest_map.keys()) - {authority_capability}
+    if market_pins and cache_dir is not None:
+        conflict = min(market_pins)
+        raise AdmissionError(
+            f"explicit pinned replay for capability {conflict!r} cannot combine with cache_dir"
+        )
+    if authority_capability in manifest_map:
+        raise AdmissionError(
+            f"use revisions to pin capability {authority_capability!r}; "
+            "replay manifests cannot pin authority"
+        )
+    if authority_capability in revision_map:
+        if (
+            authority_capability not in source_map
+            or len(source_map[authority_capability]) != 1
+            or _config_path_count(
+                revision_map[authority_capability],
+                capability=authority_capability,
+                option="revision",
+            )
+            != 1
+        ):
+            raise AdmissionError(
+                f"capability {authority_capability!r} requires one source and one revision directory"
+            )
+    elif authority_capability in source_map and len(source_map[authority_capability]) != 1:
+        raise AdmissionError(f"{authority_capability} requires one provider")
+    for capability in revision_map.keys() | manifest_map.keys():
+        if capability not in source_map:
+            raise AdmissionError(
+                f"pinned revision for capability {capability!r} has no configured source"
+            )
+        if len(source_map[capability]) != 1:
+            raise AdmissionError(
+                f"explicit replay for capability {capability!r} requires one provider"
+            )
+    if corporate_actions:
+        flagged = [
+            descriptor.capability_id
+            for descriptor in registry.descriptors()
+            if descriptor.policy.provider_flags.enabled("corporate_action_verification")
+        ]
+        if not flagged:
+            raise AdmissionError(
+                "corporate actions require a capability declaring corporate-action verification"
+            )
+        for capability in flagged:
+            if (
+                capability not in source_map
+                or len(source_map[capability]) != 1
+                or capability not in revision_map
+                or _config_path_count(
+                    revision_map[capability], capability=capability, option="revision"
+                )
+                != 1
+                or capability not in expected_map
+            ):
+                raise AdmissionError(
+                    f"corporate actions require one pinned {capability} revision and expected record"
+                )
 
 
 def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
@@ -1356,6 +1671,43 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         if legacy_alias is not None:
             legacy_requested[capability] = legacy_alias
 
+    required_map: dict[str, frozenset[CoverageCell]] = {}
+    for raw_capability, raw_required in (request.required_demands or {}).items():
+        canonical = registry.validate(raw_capability)
+        if canonical not in normalized_demands:
+            raise AdmissionError(
+                f"required demand for capability {canonical!r} has no matching demand"
+            )
+        if isinstance(raw_required, (str, bytes)) or not isinstance(raw_required, Iterable):
+            raise AdmissionError(
+                f"required demand for capability {canonical!r} must be coverage cells"
+            )
+        required_cells: set[CoverageCell] = set()
+        descriptor = registry.for_capability(canonical)
+        for cell in raw_required:
+            if not isinstance(cell, CoverageCell):
+                raise AdmissionError(
+                    f"required demand for capability {canonical!r} contains a non-cell value"
+                )
+            cell_capability = registry.validate(cell.capability_id)
+            if cell_capability != canonical:
+                raise AdmissionError(
+                    f"required demand capability mismatch for {canonical!r}: "
+                    f"got {cell.capability_id!r}"
+                )
+            if not descriptor.declared:
+                descriptor.validate_interval(cell_capability, cell.interval)
+            required_cells.add(cell)
+        if not required_cells:
+            raise AdmissionError(f"required demand for capability {canonical!r} is empty")
+        outside = required_cells - normalized_demands[canonical]
+        if outside:
+            raise AdmissionError(
+                f"required demand for capability {canonical!r} is outside its demand: "
+                f"{len(outside)} cells"
+            )
+        required_map[canonical] = frozenset(required_cells)
+
     # 2. Resolve replay manifests and configured independent expected records.
     manifest_maps: dict[str, Mapping[str, Any]] = {}
     for capability, value in manifest_raw.items():
@@ -1472,8 +1824,30 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             raise AdmissionError(f"invalid contract authority: {exc}") from None
         except DalHostError as exc:
             raise AdmissionError(f"invalid contract authority: {exc}") from None
-    if authority is not None and authority.expected_record is not None:
-        resolved_expected.setdefault(authority_capability, authority.expected_record)
+    else:
+        configured_expected = resolved_expected.get(authority_capability)
+        effective_expected = authority.expected_record
+        if configured_expected is not None:
+            if effective_expected is not None and effective_expected != configured_expected:
+                raise AdmissionError(
+                    "invalid contract authority: supplied expected record differs from "
+                    "configured expected record"
+                )
+            effective_expected = configured_expected
+        if effective_expected is not None and authority.revision.record != effective_expected:
+            raise AdmissionError("invalid contract authority: authority expected record mismatch")
+        try:
+            validate_authority(
+                authority.revision,
+                (),
+                path="lineage.json",
+                expected_record=effective_expected,
+            )
+        except (RevisionVerificationError, ValueError, OSError) as exc:
+            raise AdmissionError(f"invalid contract authority: {exc}") from None
+        authority = replace(authority, expected_record=effective_expected)
+        if effective_expected is not None:
+            resolved_expected.setdefault(authority_capability, effective_expected)
 
     # 5. Order capabilities so declared source->derived-target projections run first.
     queued: set[str] = set(normalized_demands)
@@ -1537,21 +1911,6 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             if not matching:
                 raise AdmissionError(f"retired capability {legacy_alias!r}; use {capability!r}")
             provider_ids = matching
-        # Legacy implied-minute interval validation happens before any decode.
-        for provider_id in provider_ids:
-            registration = request.providers[provider_id]
-            legacy_id = getattr(registration.provider, "legacy_capability_id", None)
-            implied = LEGACY_MINUTE_INTERVALS.get(legacy_id) if isinstance(legacy_id, str) else None
-            if implied is None:
-                continue
-            for cell in cells:
-                interval = cell.interval
-                if interval is None or interval != implied:
-                    shown = "missing interval" if interval is None else repr(interval)
-                    raise AdmissionError(
-                        f"legacy capability {legacy_id!r} for {capability!r} requires "
-                        f"implied minute interval {implied}; got {shown}"
-                    )
         requested = frozenset(cells)
         expected_record = resolved_expected.get(capability)
         pinned = capability in revision_paths
@@ -1594,6 +1953,24 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                             frozenset(result.gaps),
                         )
                     )
+                elif manifest is not None:
+                    selected, result = select_preflight(
+                        requested,
+                        provider_ids,
+                        request.providers,
+                        work_dir=capability_work,
+                        cache_dir=None,
+                        revisions=(),
+                        manifest=manifest,
+                        persist_manifest=request.persist_manifest,
+                        expected_record=expected_record,
+                        provider_settings=request.provider_settings,
+                        read_policy=request.read_policy,
+                        corporate_actions=corporate,
+                        contract_authority=primary_flags.enabled("authority_receipt"),
+                    )
+                    primary_provider = selected
+                    candidates.append(AdmittedCandidate(selected, result, frozenset(result.gaps)))
                 else:
                     for provider_id in provider_ids:
                         provider_flags = effective_flags[capability, provider_id]
@@ -1656,6 +2033,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 )
                 primary_provider = selected
                 candidates.append(AdmittedCandidate(selected, result, frozenset(result.gaps)))
+        except LegacyIntervalError as exc:
+            raise AdmissionError(f"capability {capability!r}: {exc}") from None
         except GapError:
             raise
         except AdmissionError:
@@ -1681,7 +2060,6 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         primary_result = candidates[0].result
         _validate_candidate_result(
             capability=capability,
-            provider_registration=primary_registration,
             descriptor=descriptor,
             registry=registry,
             request=request,
@@ -1766,22 +2144,18 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     queued.add(target)
                     pending_derived.setdefault(target, set()).update(target_cells)
 
-    if request.required_demands:
-        for capability, required in request.required_demands.items():
-            canonical = registry.validate(capability)
-            admitted_window = windows.get(canonical)
-            requested_required = frozenset(required)
-            if admitted_window is None:
-                raise AdmissionError(
-                    f"insufficient coverage for capability {canonical!r}: "
-                    f"{len(requested_required)} missing cells"
-                ) from GapError(requested_required)
-            missing = requested_required - admitted_window.scope
-            if missing:
-                raise AdmissionError(
-                    f"insufficient coverage for capability {canonical!r}: "
-                    f"{len(missing)} missing cells"
-                ) from GapError(missing)
+    for canonical, requested_required in required_map.items():
+        admitted_window = windows.get(canonical)
+        if admitted_window is None:
+            raise AdmissionError(
+                f"insufficient coverage for capability {canonical!r}: "
+                f"{len(requested_required)} missing cells"
+            ) from GapError(requested_required)
+        missing = requested_required - admitted_window.scope
+        if missing:
+            raise AdmissionError(
+                f"insufficient coverage for capability {canonical!r}: {len(missing)} missing cells"
+            ) from GapError(missing)
     return AdmissionResult(
         capabilities=capabilities,
         windows=windows,

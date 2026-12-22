@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
-from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, FUTURES_OPEN
 
 if TYPE_CHECKING:
     from joseph_dal.batch import BatchProviderRegistration
@@ -26,6 +26,9 @@ from joseph_dal.row_provider import (
     RowProviderError,
     SchemaBump,
     SchemaRegistry,
+)
+from joseph_dal.row_provider import (
+    collect_capability_declarations as _collect_row_declarations,
 )
 
 DAILY_BARS = CapabilitySchema(
@@ -245,6 +248,30 @@ MEMBER_POSITIONS = CapabilitySchema(
     ),
 )
 
+FUTURES_OPEN_SCHEMA = CapabilitySchema(
+    capability_id=FUTURES_OPEN,
+    schema_version="1",
+    fields=(
+        "day",
+        "subject",
+        "symbol",
+        "timestamp",
+        "known_at",
+        "session_open",
+        "tradable",
+        "capacity",
+        "price",
+    ),
+    pit_fields=(
+        "session_open",
+        "known_at",
+        "price",
+        "tradable",
+        "capacity",
+        "timestamp",
+    ),
+)
+
 
 _NON_MINUTE = IntervalRule()
 _DAY_SYMBOL = DemandShape(("day", "symbol"))
@@ -290,7 +317,6 @@ _CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
                 authority_governed=True,
                 requires_authority_lineage=True,
                 published_only_requires_pin=True,
-                requires_expected_record=True,
                 expected_record_capability_ids=_INDEX_LEGACY_MINUTE_IDS,
             ),
             PolicyRule(
@@ -299,7 +325,6 @@ _CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
                 authority_governed=True,
                 requires_authority_lineage=True,
                 published_only_requires_pin=True,
-                requires_expected_record=True,
                 expected_record_capability_ids=_INDEX_LEGACY_MINUTE_IDS,
             ),
             PolicyRule(
@@ -313,6 +338,7 @@ _CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
                 PolicyPredicate(
                     instrument_kind=("tradable_spot", "etf"),
                     authority_binding="standalone",
+                    exclude_legacy_capability_ids=_INDEX_LEGACY_MINUTE_IDS,
                 ),
                 role="standalone_spot",
                 authority_governed=False,
@@ -368,6 +394,7 @@ _CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
     "future-member-positions": CapabilityPolicy(
         legacy_receipt_roles={"futures-member-positions": "legacy_snapshot"}
     ),
+    FUTURES_OPEN: CapabilityPolicy(),
     "trading-calendar": CapabilityPolicy(
         legacy_receipt_roles={"trading_calendar": "legacy_calendar"}
     ),
@@ -405,6 +432,7 @@ _CAPABILITY_SHAPES: Mapping[str, DemandShape] = {
     "corporate-action": _DAY_SYMBOL_EVENT,
     "index-constituents": _DAY_SYMBOL_SNAPSHOT,
     "future-member-positions": _DAY_SYMBOL_SNAPSHOT,
+    FUTURES_OPEN: _DAY_SYMBOL,
 }
 
 _CAPABILITY_DERIVED_FROM: Mapping[str, tuple[str, ...]] = {
@@ -474,6 +502,7 @@ def default_registry() -> SchemaRegistry:
         CONTRACT_AUTHORITY,
         INDEX_CONSTITUENTS,
         MEMBER_POSITIONS,
+        FUTURES_OPEN_SCHEMA,
     ):
         registry.register(
             schema,
@@ -570,6 +599,11 @@ def validate_capability_keys(
                 raise ValueError(f"{exc} in {label}") from None
             raise
     return tuple(result)
+
+
+def collect_capability_declarations(source: Any) -> dict[str, Any]:
+    """Collect capability declarations from registrations, specs, modules or mappings."""
+    return _collect_row_declarations(source)
 
 
 def render_directory() -> str:

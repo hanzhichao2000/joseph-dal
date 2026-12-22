@@ -16,7 +16,11 @@ from typing import Any, Literal
 
 from joseph_api import AuthDeclaration
 
-from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, MINUTE_CAPABILITY_IDS
+from joseph_dal.capability_ids import (
+    CANONICAL_CAPABILITY_IDS,
+    MINUTE_CAPABILITY_IDS,
+    retired_replacement,
+)
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.protocols import Transport
 
@@ -236,6 +240,7 @@ class PolicyPredicate:
     instrument_kind: str | tuple[str, ...] | None = None
     authority_binding: str | tuple[str, ...] | None = None
     legacy_capability_id: str | tuple[str, ...] | None = None
+    exclude_legacy_capability_ids: tuple[str, ...] = ()
 
     @staticmethod
     def _matches(expected: str | tuple[str, ...] | None, actual: str | None) -> bool:
@@ -251,6 +256,11 @@ class PolicyPredicate:
         authority_binding: str | None = None,
         legacy_capability_id: str | None = None,
     ) -> bool:
+        if (
+            legacy_capability_id is not None
+            and legacy_capability_id in self.exclude_legacy_capability_ids
+        ):
+            return False
         return (
             self._matches(self.instrument_kind, instrument_kind)
             and self._matches(self.authority_binding, authority_binding)
@@ -454,34 +464,113 @@ class CapabilityDescriptor:
         )
 
 
-def _declaration_entries(
-    declarations: Mapping[str, Any] | Iterable[Any],
-) -> list[tuple[str, Any]]:
+def _capability_items(capabilities: Any, *, legacy: bool) -> list[tuple[str, Any]]:
     entries: list[tuple[str, Any]] = []
-    if not isinstance(declarations, (str, bytes, Mapping, Iterable)) or (
-        not isinstance(declarations, Mapping) and hasattr(declarations, "capability_id")
-    ):
-        identifier = getattr(declarations, "capability_id", None)
-        if not isinstance(identifier, str):
-            raise RowProviderError("provider capability declaration has no capability_id")
-        return [(identifier, declarations)]
-    if isinstance(declarations, Mapping):
-        for name, value in declarations.items():
-            if not isinstance(name, str):
-                raise RowProviderError("declared capability IDs must be strings")
-            entries.append((name, value))
-        return entries
-    for item in declarations:
-        if isinstance(item, CapabilityDescriptor):
-            entries.append((item.capability_id, item))
-        elif isinstance(item, str):
-            entries.append((item, None))
-        else:
-            identifier = getattr(item, "capability_id", None)
+    if isinstance(capabilities, Mapping):
+        items = list(capabilities.items())
+    elif isinstance(capabilities, Iterable) and not isinstance(capabilities, (str, bytes)):
+        items = []
+        for declaration in capabilities:
+            identifier = getattr(declaration, "capability_id", None)
             if not isinstance(identifier, str):
                 raise RowProviderError("provider capability declaration has no capability_id")
-            entries.append((identifier, item))
+            items.append((identifier, declaration))
+    else:
+        raise RowProviderError("provider capabilities must be a mapping or iterable")
+    for identifier, declaration in items:
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise RowProviderError("declared capability IDs must be nonempty strings")
+        if legacy and retired_replacement(identifier) is not None:
+            # Legacy adapters keep their original receipt identity and declaration exemption.
+            continue
+        entries.append((identifier, declaration))
     return entries
+
+
+def _declaration_entries(declarations: Any) -> list[tuple[str, Any]]:
+    entries: list[tuple[str, Any]] = []
+    seen: set[int] = set()
+    if declarations is None:
+        return entries
+
+    def visit(value: Any, *, key: str | None = None) -> None:
+        if value is None:
+            return
+        marker = id(value)
+        if not isinstance(value, (str, bytes)) and marker in seen:
+            return
+        if not isinstance(value, (str, bytes)):
+            seen.add(marker)
+        if isinstance(value, CapabilityDescriptor):
+            entries.append((value.capability_id, value))
+            return
+        if isinstance(value, str):
+            entries.append((value if key is None else key, None))
+            return
+        dal_providers = getattr(value, "DAL_PROVIDERS", None)
+        if isinstance(dal_providers, Mapping):
+            visit(dal_providers)
+            return
+        capabilities = getattr(value, "capabilities", None)
+        if capabilities is not None and not callable(capabilities):
+            provider = getattr(value, "provider", None)
+            legacy = (
+                getattr(value, "legacy_adapter", None) is not None
+                or getattr(provider, "legacy_adapter", None) is not None
+            )
+            entries.extend(_capability_items(capabilities, legacy=legacy))
+            return
+        if isinstance(value, Mapping):
+            for name, item in value.items():
+                if not isinstance(name, str):
+                    raise RowProviderError("declared capability IDs must be strings")
+                if isinstance(item, (str, bytes)) or item is None:
+                    entries.append((name, item))
+                elif isinstance(item, CapabilityDescriptor):
+                    entries.append((item.capability_id, item))
+                elif hasattr(item, "DAL_PROVIDERS") or hasattr(item, "capabilities"):
+                    visit(item)
+                elif hasattr(item, "capability_id") and getattr(item, "provider_id", None) == name:
+                    identifier = item.capability_id
+                    if not isinstance(identifier, str):
+                        raise RowProviderError(
+                            "provider capability declaration has no capability_id"
+                        )
+                    entries.append((identifier, item))
+                else:
+                    entries.append((name, item))
+            return
+        identifier = getattr(value, "capability_id", None)
+        if isinstance(identifier, str):
+            entries.append((identifier, value))
+            return
+        if isinstance(value, Iterable) and not isinstance(value, bytes):
+            for item in value:
+                visit(item)
+            return
+        raise RowProviderError("provider capability declaration has no capability_id")
+
+    if isinstance(declarations, Mapping) or (
+        isinstance(declarations, (str, CapabilityDescriptor))
+        or hasattr(declarations, "DAL_PROVIDERS")
+        or hasattr(declarations, "capabilities")
+        or hasattr(declarations, "capability_id")
+    ):
+        visit(declarations)
+    elif isinstance(declarations, Iterable) and not isinstance(declarations, bytes):
+        for item in declarations:
+            visit(item)
+    else:
+        raise RowProviderError("invalid capability declaration source")
+    return entries
+
+
+def collect_capability_declarations(source: Any) -> dict[str, Any]:
+    """Flatten provider registrations, specs, modules and declarations into a mapping."""
+    result: dict[str, Any] = {}
+    for capability_id, declaration in _declaration_entries(source):
+        result.setdefault(capability_id, declaration)
+    return result
 
 
 def _declared_descriptor(capability_id: str, declaration: Any) -> CapabilityDescriptor:
@@ -556,11 +645,8 @@ class CapabilityDescriptorRegistry:
         return CapabilityDescriptorRegistry(merged)
 
     def resolve(self, capability_id: str) -> str:
-        """Resolve a canonical or known legacy identity to its canonical capability ID."""
-        self.validate(capability_id)
-        if capability_id in self.descriptors_by_id:
-            return capability_id
-        return CANONICAL_CAPABILITY_IDS[capability_id]
+        """Validate and return a canonical or declared capability ID."""
+        return self.validate(capability_id)
 
     def for_capability(self, capability_id: str) -> CapabilityDescriptor:
         canonical = self.validate(capability_id)

@@ -14,6 +14,20 @@ import pytest
 from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal import (
+    CONTRACT_OBSERVATION,
+    CORPORATE_ACTION,
+    CUSTOMIZED_DATA,
+    EXECUTION_COSTS,
+    FUTURE_BAR,
+    FUTURE_BAR_MINUTE,
+    FUTURE_CONTRACT_AUTHORITY,
+    FUTURE_CONTRACT_CATALOG,
+    FUTURE_MEMBER_POSITIONS,
+    FUTURES_OPEN,
+    INDEX_CONSTITUENTS,
+    SPOT_BAR,
+    SPOT_BAR_MINUTE,
+    TRADING_CALENDAR,
     AdmissionContext,
     AdmissionError,
     AdmissionRequest,
@@ -24,17 +38,21 @@ from joseph_dal import (
     capability_descriptor,
     capability_descriptor_for_receipt,
     capability_descriptors,
+    collect_capability_declarations,
     default_capability_registry,
     resolve_authority,
     resolve_capability_id,
     resolve_expected_record,
+    validate_admission_config,
     validate_capability_id,
     validate_capability_keys,
 )
-from joseph_dal.batch import discover_batch_providers, select_preflight
+from joseph_dal._cache_store import mark_managed
+from joseph_dal.batch import _BatchSource, discover_batch_providers, select_preflight
 from joseph_dal.coverage import Coverage
+from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.legacy_adapter import LegacyAdapter, register_legacy_adapter
-from joseph_dal.preflight import GapError
+from joseph_dal.preflight import GapError, LegacyIntervalError, SourceSpec, preflight
 from joseph_dal.republication import authority_lineage
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
@@ -270,6 +288,7 @@ def _legacy_adapter(
     *,
     source: str = "fixture",
     adapter_id: str = "legacy",
+    provider_id: str = "fixture",
     pinned_events: list[tuple[CoverageCell, datetime, dict]] | None = None,
 ) -> Any:
     def coverage(revision: Any) -> Coverage:
@@ -288,7 +307,7 @@ def _legacy_adapter(
 
     adapter = LegacyAdapter(
         adapter_id,
-        "fixture",
+        provider_id,
         source,
         "1",
         old_id,
@@ -306,7 +325,7 @@ def test_every_canonical_capability_has_descriptor() -> None:
     schemas = {schema.capability_id: schema for schema in default_registry().schemas()}
     descriptors = capability_descriptors()
     assert {item.capability_id for item in descriptors} == set(schemas)
-    assert len(descriptors) == 13
+    assert len(descriptors) == 14
     for descriptor in descriptors:
         assert descriptor.schema is not None
         assert descriptor.schema.capability_id == descriptor.capability_id
@@ -316,6 +335,105 @@ def test_every_canonical_capability_has_descriptor() -> None:
         assert descriptor.demand_shape.dimensions
         assert descriptor.policy.minute == descriptor.minute
         assert capability_descriptor(descriptor.capability_id) is descriptor
+
+
+def test_canonical_constant_exports_match_descriptor_registry() -> None:
+    constants = {
+        SPOT_BAR: "spot-bar",
+        SPOT_BAR_MINUTE: "spot-bar-minute",
+        FUTURE_BAR: "future-bar",
+        FUTURE_BAR_MINUTE: "future-bar-minute",
+        FUTURE_CONTRACT_CATALOG: "future-contract-catalog",
+        CONTRACT_OBSERVATION: "contract-observation",
+        EXECUTION_COSTS: "execution-costs",
+        TRADING_CALENDAR: "trading-calendar",
+        CORPORATE_ACTION: "corporate-action",
+        FUTURE_CONTRACT_AUTHORITY: "future-contract-authority",
+        INDEX_CONSTITUENTS: "index-constituents",
+        FUTURE_MEMBER_POSITIONS: "future-member-positions",
+        CUSTOMIZED_DATA: "customized-data",
+        FUTURES_OPEN: "futures_open",
+    }
+    registry_ids = {descriptor.capability_id for descriptor in capability_descriptors()}
+    assert set(constants) == registry_ids
+    assert all(name == value for name, value in constants.items())
+    assert validate_capability_keys({name: None for name in constants}, declared=[]) == tuple(
+        constants
+    )
+    assert validate_capability_keys({"futures_open": None, "future-bar": None}) == (
+        "futures_open",
+        "future-bar",
+    )
+
+
+def test_futures_open_descriptor_and_provider_admission(tmp_path: Path) -> None:
+    descriptor = capability_descriptor(FUTURES_OPEN)
+    assert descriptor.capability_id == "futures_open"
+    assert descriptor.schema_version == "1"
+    assert descriptor.fields == (
+        "day",
+        "subject",
+        "symbol",
+        "timestamp",
+        "known_at",
+        "session_open",
+        "tradable",
+        "capacity",
+        "price",
+    )
+    assert descriptor.pit_fields == (
+        "session_open",
+        "known_at",
+        "price",
+        "tradable",
+        "capacity",
+        "timestamp",
+    )
+    assert not descriptor.minute
+    assert not descriptor.authority_governed
+    assert descriptor.policy.derived_demands == ()
+    assert descriptor.demand_shape.dimensions == ("day", "symbol")
+    assert descriptor.demand_shape.dated
+    assert descriptor.demand_shape.symbol_scoped
+    assert not descriptor.demand_shape.interval_scoped
+    cell = CoverageCell(FUTURES_OPEN, DAY, "CFFEX.IF2502")
+    event = (
+        cell,
+        STAMP,
+        {
+            "day": DAY.isoformat(),
+            "subject": "CFFEX.IF",
+            "symbol": "CFFEX.IF2502",
+            "timestamp": STAMP.isoformat(),
+            "known_at": STAMP.isoformat(),
+            "session_open": STAMP.isoformat(),
+            "tradable": True,
+            "capacity": 10,
+            "price": 3.0,
+        },
+    )
+    provider = _file_provider("opening", FUTURES_OPEN, [event])
+    root = tmp_path / "opening"
+    record = _event_revision(root, FUTURES_OPEN, [event])
+    result = admit_capabilities(
+        _request(
+            tmp_path,
+            {FUTURES_OPEN: {cell}},
+            {FUTURES_OPEN: ["opening"]},
+            {"opening": provider},
+            revisions={FUTURES_OPEN: [root]},
+        )
+    )
+    admitted = result.capability(FUTURES_OPEN)
+    assert admitted.scope == frozenset({cell})
+    assert admitted.result.revisions[0].revision.record == record
+    assert result.provenance[FUTURES_OPEN]["revisions"][0]["revision_id"] == record.revision_id
+    stream = result.stream(FUTURES_OPEN)
+    try:
+        row = stream.next()
+    finally:
+        stream.close()
+    assert row["symbol"] == "CFFEX.IF2502" and row["price"] == 3.0
 
 
 def test_descriptors_expose_minute_interval_and_legacy_implications() -> None:
@@ -936,6 +1054,14 @@ def test_allow_partial_windows_and_pinned_scoped_reads(tmp_path: Path) -> None:
     assert selected.manifest["revisions"][0]["scope"] == [
         {"capability_id": capability, "day": DAY.isoformat(), "symbol": "X"}
     ]
+    assert selected.manifest["demand"] == [
+        {"capability_id": capability, "day": DAY.isoformat(), "symbol": "X"}
+    ]
+    assert selected.manifest["capability_id"] == capability
+    assert selected.manifest["source"] == "fixture"
+    assert selected.manifest["schema_version"] == "1"
+    assert selected.manifest["status"] == result.capability(capability).result.manifest["status"]
+    assert "host_counters" in selected.manifest
 
     partial_provider = _file_provider("partial", capability, [first])
     partial_root = tmp_path / "partial-root"
@@ -975,8 +1101,7 @@ def test_partial_cached_window_selects_across_provider_candidates(tmp_path: Path
     cache = tmp_path / "cache"
     for name, event in (("one", first), ("two", second)):
         namespace = cache / ("provider-" + sha256(name.encode()).hexdigest())
-        _file_provider(name, capability, [event])
-        _event_revision(namespace / "revision", capability, [event])
+        _event_revision(namespace / "revision", capability, [event], revision_id=name)
     provider_one = _file_provider("one", capability, [first])
     provider_two = _file_provider("two", capability, [second])
     result = admit_capabilities(
@@ -991,8 +1116,41 @@ def test_partial_cached_window_selects_across_provider_candidates(tmp_path: Path
     )
     window = result.window(capability)
     assert len(window.candidates) == 2
+    assert window.scope == frozenset({first[0], second[0]})
+    assert window.gaps == frozenset()
     assert window.scoped({first[0]})[0] == "one"
     assert window.scoped({second[0]})[0] == "two"
+    combined = window.select({first[0], second[0]})
+    assert len(combined.revisions) == 2
+    assert len(window.result.revisions) == 2
+    events = list(window.events())
+    assert [event["day"] for event in events] == [DAY.isoformat(), NEXT.isoformat()]
+    stream = window.open_stream()
+    try:
+        rows = []
+        while stream.peek() is not None:
+            rows.append(stream.next())
+    finally:
+        stream.close()
+    assert [row["day"] for row in rows] == [DAY.isoformat(), NEXT.isoformat()]
+    provenance = window.provenance_for()
+    assert provenance["providers"] == ["one", "two"]
+    assert {revision["revision_id"] for revision in provenance["revisions"]} == {
+        "one",
+        "two",
+    }
+    required = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {first[0], second[0]}},
+            {capability: ["one", "two"]},
+            {"one": provider_one, "two": provider_two},
+            cache_dir=cache,
+            allow_partial=True,
+            required_demands={capability: {second[0]}},
+        )
+    )
+    assert required.capability(capability).scope == frozenset({first[0], second[0]})
 
 
 # ---------------------------------------------------------------------------
@@ -1910,4 +2068,570 @@ def test_expected_record_resolver_checks_provider_identity(tmp_path: Path) -> No
             [root],
             ["minute"],
             {"minute": provider},
+        )
+
+
+def test_partial_manifest_is_validated_not_dropped(tmp_path: Path) -> None:
+    capability = "spot-bar"
+    event = _spot_event()
+    provider = _file_provider("spot", capability, [event])
+    root = tmp_path / "revision"
+    _event_revision(root, capability, [event])
+    _, old_result = select_preflight(
+        {event[0]},
+        ["spot"],
+        {"spot": provider},
+        work_dir=tmp_path / "old",
+        revisions=(root,),
+        persist_manifest=False,
+    )
+    manifest = {
+        "status": "success",
+        "source": old_result.manifest["source"],
+        "schema_version": old_result.manifest["schema_version"],
+        "capability_id": capability,
+        "demand": old_result.manifest["demand"],
+        "revisions": old_result.manifest["revisions"],
+    }
+    valid = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {event[0]}},
+            {capability: ["spot"]},
+            {"spot": provider},
+            replay_manifests={capability: manifest},
+            allow_partial=True,
+        )
+    )
+    assert valid.capability(capability).scope == frozenset({event[0]})
+    wrong = {**manifest, "source": "wrong-source"}
+    with pytest.raises(
+        AdmissionError, match="capability 'spot-bar'.*manifest identity or demand mismatch"
+    ):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                {capability: {event[0]}},
+                {capability: ["spot"]},
+                {"spot": provider},
+                replay_manifests={capability: wrong},
+                allow_partial=True,
+            )
+        )
+
+
+def test_partial_window_policy_checks_every_candidate(tmp_path: Path) -> None:
+    capability = "spot-bar-minute"
+    first = CoverageCell(capability, DAY, "X", 5)
+    second = CoverageCell(capability, NEXT, "X", 5)
+    first_event = (
+        first,
+        STAMP,
+        {"day": DAY.isoformat(), "symbol": "X", "close": 1.0},
+    )
+    second_event = (
+        second,
+        datetime(2024, 1, 3, 7, tzinfo=UTC),
+        {"day": NEXT.isoformat(), "symbol": "X", "close": 2.0},
+    )
+    cache = tmp_path / "cache"
+    records = []
+    for name, event in (("one", first_event), ("two", second_event)):
+        namespace = cache / ("provider-" + sha256(name.encode()).hexdigest())
+        records.append(_event_revision(namespace / "revision", capability, [event]))
+    provider_one = _file_provider("one", capability, [first_event])
+    provider_two = _file_provider("two", capability, [second_event], published_only=True)
+    authority_root = tmp_path / "authority"
+    authority_record = _authority_revision(authority_root, records)
+    authority = AuthorityContext(
+        admit_receipt_file(authority_root, "receipt.json", authority_record),
+        pinned=True,
+    )
+    with pytest.raises(
+        AdmissionError,
+        match="ambiguous published spot-bar-minute source in futures authority window",
+    ):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                {capability: {first, second}},
+                {capability: ["one", "two"]},
+                {"one": provider_one, "two": provider_two},
+                cache_dir=cache,
+                allow_partial=True,
+                authority=authority,
+                context=AdmissionContext(
+                    instrument_kind="tradable_spot", authority_binding="futures"
+                ),
+            )
+        )
+
+
+def test_legacy_index_context_cannot_bypass_authority(tmp_path: Path) -> None:
+    capability = "spot-bar-minute"
+    cell = CoverageCell(capability, DAY, "X", 5)
+    event = (cell, STAMP, {"close": 2.0})
+    provider = _file_provider(
+        "index",
+        capability,
+        [event],
+        legacy_id="index-bars-5m",
+        marker={"id": "trusted-index"},
+        requires_expected_record=True,
+    )
+    root = tmp_path / "revision"
+    record = _event_revision(root, "index-bars-5m", [event])
+    expected = tmp_path / "expected.json"
+    expected.write_text(record.to_json())
+    for instrument_kind in ("tradable_spot", "etf"):
+        with pytest.raises(AdmissionError, match="index source requires future-contract-authority"):
+            admit_capabilities(
+                _request(
+                    tmp_path,
+                    {capability: {cell}},
+                    {capability: ["index"]},
+                    {"index": provider},
+                    revisions={capability: [root]},
+                    expected_records={capability: expected},
+                    context=AdmissionContext(
+                        instrument_kind=instrument_kind,
+                        authority_binding="standalone",
+                    ),
+                )
+            )
+
+
+def test_etf_spot_context_standalone_admissible_without_authority(tmp_path: Path) -> None:
+    capability = "spot-bar-minute"
+    cell = CoverageCell(capability, DAY, "X", 5)
+    event = (
+        cell,
+        STAMP,
+        {"day": DAY.isoformat(), "symbol": "X", "close": 2.0},
+    )
+    provider = _file_provider("etf", capability, [event])
+    root = tmp_path / "revision"
+    _event_revision(root, capability, [event])
+    result = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {cell}},
+            {capability: ["etf"]},
+            {"etf": provider},
+            revisions={capability: [root]},
+            context=AdmissionContext(instrument_kind="etf", authority_binding="standalone"),
+        )
+    )
+    assert result.authority is None
+    assert result.capability(capability).scope == frozenset({cell})
+
+
+def test_supplied_authority_enforces_expected_record_and_legacy_rule(
+    tmp_path: Path,
+) -> None:
+    capability = "future-bar"
+    cell = CoverageCell(capability, DAY, "IF2401")
+    event = (cell, STAMP, {"day": DAY.isoformat(), "symbol": "IF2401", "close": 3.0})
+    provider = _file_provider("futures", capability, [event])
+    source_root = tmp_path / "source"
+    source_record = _event_revision(source_root, capability, [event])
+    authority_root = tmp_path / "authority"
+    authority_record = _authority_revision(authority_root, [source_record])
+    authority_provider = _file_provider(
+        "authority", "future-contract-authority", [], source="authority"
+    )
+    good = AuthorityContext(
+        admit_receipt_file(authority_root, "receipt.json", authority_record),
+        pinned=True,
+    )
+    wrong = tmp_path / "wrong.json"
+    wrong.write_text(authority_record.model_copy(update={"revision_id": "wrong"}).to_json())
+
+    def request(
+        expected_records: dict[str, Any],
+        supplied: AuthorityContext,
+    ) -> AdmissionRequest:
+        return _request(
+            tmp_path,
+            {capability: {cell}},
+            {capability: ["futures"], "future-contract-authority": ["authority"]},
+            {"futures": provider, "authority": authority_provider},
+            revisions={
+                capability: [source_root],
+                "future-contract-authority": [authority_root],
+            },
+            expected_records=expected_records,
+            authority=supplied,
+        )
+
+    with pytest.raises(
+        AdmissionError, match="invalid contract authority: authority expected record mismatch"
+    ):
+        admit_capabilities(request({"future-contract-authority": wrong}, good))
+    valid = tmp_path / "valid.json"
+    valid.write_text(authority_record.to_json())
+    admitted = admit_capabilities(request({"future-contract-authority": valid}, good))
+    assert admitted.authority is not None
+    assert admitted.authority.expected_record == authority_record
+
+    historical_root = tmp_path / "historical"
+    historical = _authority_revision(
+        historical_root,
+        [source_record],
+        capability="contract-authority",
+        source="authority",
+    )
+    historical_context = AuthorityContext(
+        admit_receipt_file(historical_root, "receipt.json", historical),
+        pinned=True,
+    )
+    with pytest.raises(
+        AdmissionError, match="historical contract-authority requires its exact expected record"
+    ):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                {capability: {cell}},
+                {capability: ["futures"]},
+                {"futures": provider},
+                revisions={capability: [source_root]},
+                authority=historical_context,
+            )
+        )
+
+
+def test_validate_admission_config_and_declaration_collection(tmp_path: Path) -> None:
+    provider = _file_provider("spot", "spot-bar", [_spot_event()])
+    regs = {"spot": provider}
+    assert collect_capability_declarations(regs).keys() == {"spot-bar"}
+    assert collect_capability_declarations(provider).keys() == {"spot-bar"}
+    assert validate_capability_keys({"spot-bar": None}, declared=regs) == ("spot-bar",)
+    assert validate_capability_keys({"spot-bar": None}, declared=provider) == ("spot-bar",)
+    spec = RowProviderSpec(
+        "spec",
+        "spot-bar",
+        ("close",),
+        ("close",),
+        lambda row: _spot_event()[0],
+        lambda cells: (),
+    )
+    assert collect_capability_declarations(spec).keys() == {"spot-bar"}
+    validate_admission_config(
+        sources={"spot-bar": ["spot"]},
+        revisions={"spot-bar": [tmp_path / "revision"]},
+        expected_records={"spot-bar": tmp_path / "expected.json"},
+        cache_dir=None,
+    )
+    with pytest.raises(
+        ValueError, match="retired capability 'contract-catalog'; use 'future-contract-catalog'"
+    ):
+        validate_admission_config(sources={"contract-catalog": ["spot"]})
+    with pytest.raises(ValueError, match="unknown capability 'mystery'"):
+        validate_admission_config(revisions={"mystery": [tmp_path / "revision"]})
+    with pytest.raises(
+        ValueError,
+        match="expected record for capability 'spot-bar' requires exactly one pinned revision",
+    ):
+        validate_admission_config(
+            sources={"spot-bar": ["spot"]},
+            expected_records={"spot-bar": tmp_path / "expected.json"},
+        )
+    with pytest.raises(
+        ValueError,
+        match="expected record for capability 'spot-bar' requires exactly one pinned revision",
+    ):
+        validate_admission_config(
+            sources={"spot-bar": ["spot"]},
+            revisions={"spot-bar": [tmp_path / "a", tmp_path / "b"]},
+            expected_records={"spot-bar": tmp_path / "expected.json"},
+        )
+    with pytest.raises(ValueError, match="capability 'spot-bar'.*revisions and replay manifests"):
+        validate_admission_config(
+            sources={"spot-bar": ["spot"]},
+            revisions={"spot-bar": [tmp_path / "a"]},
+            replay_manifests={"spot-bar": tmp_path / "manifest.json"},
+        )
+    with pytest.raises(ValueError, match="capability 'spot-bar'.*cache_dir"):
+        validate_admission_config(
+            sources={"spot-bar": ["spot"]},
+            revisions={"spot-bar": [tmp_path / "a"]},
+            cache_dir=tmp_path / "cache",
+        )
+    with pytest.raises(
+        ValueError, match="use revisions to pin capability 'future-contract-authority'"
+    ):
+        validate_admission_config(
+            sources={"future-contract-authority": ["authority"]},
+            replay_manifests={"future-contract-authority": tmp_path / "manifest.json"},
+        )
+    with pytest.raises(
+        ValueError,
+        match="capability 'future-contract-authority'.*requires one source and one revision directory",
+    ):
+        validate_admission_config(
+            sources={"future-contract-authority": ["a", "b"]},
+            revisions={"future-contract-authority": [tmp_path / "revision"]},
+        )
+    with pytest.raises(ValueError, match="future-contract-authority requires one provider"):
+        validate_admission_config(sources={"future-contract-authority": ["a", "b"]})
+    with pytest.raises(
+        ValueError,
+        match="corporate actions require one pinned spot-bar revision and expected record",
+    ):
+        validate_admission_config(
+            sources={"spot-bar": ["spot"]},
+            corporate_actions=True,
+        )
+    validate_admission_config(
+        sources={"spot-bar": ["spot"]},
+        revisions={"spot-bar": [tmp_path / "revision"]},
+        expected_records={"spot-bar": tmp_path / "expected.json"},
+        corporate_actions=True,
+    )
+
+
+def test_resolve_authority_env_retirement_and_key_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capability = "future-bar"
+    event = (
+        CoverageCell(capability, DAY, "IF2401"),
+        STAMP,
+        {"day": DAY.isoformat(), "symbol": "IF2401", "close": 3.0},
+    )
+    source_root = tmp_path / "source"
+    source_record = _event_revision(source_root, capability, [event])
+    cache = tmp_path / "cache"
+    namespace = cache / ("provider-" + sha256(b"authority").hexdigest())
+    authority_root = namespace / "authority"
+    authority_record = _authority_revision(authority_root, [source_record])
+    mark_managed(
+        authority_root,
+        "receipt.json",
+        authority_record,
+        (authority_root.stat().st_dev, authority_root.stat().st_ino),
+    )
+    authority_provider = _file_provider(
+        "authority", "future-contract-authority", [], source="authority"
+    )
+    monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", f"{namespace.name}/authority")
+    authority = resolve_authority(
+        sources={"future-contract-authority": ["authority"]},
+        providers={"authority": authority_provider},
+        cache_dir=cache,
+    )
+    assert authority is not None
+    assert not authority.pinned
+    assert authority.revision.record == authority_record
+    assert authority.provenance() == {
+        "capability": "future-contract-authority",
+        "pinned": False,
+        "receipt": authority_record.model_dump(mode="json"),
+    }
+    # Corrupt managed authority is retired on re-verification.
+    (authority_root / "receipt.json").write_text("{}")
+    with pytest.raises(RevisionVerificationError):
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            cache_dir=cache,
+        )
+    assert not authority_root.exists()
+    with pytest.raises(
+        ValueError, match="retired capability 'contract-authority'; use 'future-contract-authority'"
+    ):
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            revisions={"contract-authority": [tmp_path / "revision"]},
+            cache_dir=cache,
+        )
+    with pytest.raises(ValueError, match="unknown capability 'mystery'"):
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            expected_records={"mystery": "expected.json"},
+            cache_dir=cache,
+        )
+    with pytest.raises(AdmissionError, match="missing or unreadable pinned authority"):
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            revisions={"future-contract-authority": [tmp_path / "missing"]},
+            cache_dir=cache,
+        )
+    custom = _file_provider("custom", "custom-cap", [])
+    assert (
+        resolve_authority(sources={"custom-cap": ["custom"]}, providers={"custom": custom}) is None
+    )
+
+
+def test_low_level_legacy_interval_error_and_declaration_exemption(
+    tmp_path: Path,
+) -> None:
+    old, target = "contract-bars-5m", "future-bar-minute"
+    old_cell = CoverageCell(old, DAY, "X")
+    old_event = (old_cell, STAMP, {"close": 1.0})
+    registration = _legacy_adapter(old, target, [old_cell], [old_event])
+    root = tmp_path / "revision"
+    record = _event_revision(
+        root, old, [(CoverageCell(target, DAY, "X", 5), STAMP, {"close": 1.0})]
+    )
+    source = _BatchSource(
+        registration,
+        registration.capabilities[target],
+        "strict_local",
+        tmp_path,
+        tmp_path,
+    )
+    bad = CoverageCell(target, DAY, "X", 3)
+    with pytest.raises(LegacyIntervalError, match="interval 5.*3"):
+        preflight(
+            {bad},
+            SourceSpec(source, revisions=(root,)),
+            expected_record=record,
+            persist_manifest=False,
+        )
+
+    legacy_declaration = _file_provider(
+        "legacy_decl",
+        "contract-catalog",
+        [],
+        legacy_id="contract-catalog",
+        marker={"id": "legacy-decl"},
+    )
+    assert set(legacy_declaration.capabilities) == {"contract-catalog"}
+    assert collect_capability_declarations(legacy_declaration) == {}
+    assert validate_capability_keys(
+        {"future-contract-catalog": None}, declared=[legacy_declaration]
+    ) == ("future-contract-catalog",)
+    with pytest.raises(
+        ValueError, match="retired capability 'contract-catalog'; use 'future-contract-catalog'"
+    ):
+        validate_capability_keys({"contract-catalog": None}, declared=[legacy_declaration])
+    declaration = CapabilityDeclaration(
+        capability_id="contract-catalog",
+        schema_version="1",
+        source="fixture",
+        history_mode="by_date",
+    )
+    nonlegacy = SimpleNamespace(
+        provider=SimpleNamespace(legacy_adapter=None),
+        capabilities={"contract-catalog": declaration},
+        provider_id="nonlegacy",
+        transports=("file",),
+    )
+    assert collect_capability_declarations(nonlegacy).keys() == {"contract-catalog"}
+    with pytest.raises(
+        ValueError, match="retired capability 'contract-catalog'; use 'future-contract-catalog'"
+    ):
+        validate_capability_keys({"future-contract-catalog": None}, declared=[nonlegacy])
+
+
+def test_legacy_interval_precheck_follows_provider_priority(tmp_path: Path) -> None:
+    capability = "future-bar-minute"
+    cell = CoverageCell(capability, DAY, "X", 1)
+    event = (
+        cell,
+        STAMP,
+        {"day": DAY.isoformat(), "symbol": "X", "close": 1.0},
+    )
+    cache = tmp_path / "cache"
+    namespace = cache / ("provider-" + sha256(b"modern").hexdigest())
+    _event_revision(namespace / "revision", capability, [event])
+    modern = _file_provider("modern", capability, [event])
+    old_cell = CoverageCell("contract-bars-5m", DAY, "X")
+    old_event = (old_cell, STAMP, {"close": 1.0})
+    legacy = _legacy_adapter(
+        "contract-bars-5m",
+        capability,
+        [old_cell],
+        [old_event],
+        provider_id="legacy",
+    )
+    result = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {cell}},
+            {capability: ["modern", "legacy"]},
+            {"modern": modern, "legacy": legacy},
+            cache_dir=cache,
+        )
+    )
+    admitted = result.capability(capability)
+    assert admitted.provider_id == "modern"
+    assert admitted.scope == frozenset({cell})
+
+
+def test_memory_admission_has_uniform_event_iteration(tmp_path: Path) -> None:
+    capability = "spot-bar"
+    cell = _spot_event()[0]
+    spec = RowProviderSpec(
+        "memory",
+        capability,
+        ("close",),
+        ("close",),
+        lambda row: cell,
+        lambda cells: [
+            {
+                "day": DAY.isoformat(),
+                "symbol": "X",
+                "close": 1.0,
+                "known_at": "2024-01-02T00:00:00+00:00",
+            }
+        ],
+        cache_default=False,
+    )
+    provider = register_row_provider(spec, registry=default_registry())
+    result = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {cell}},
+            {capability: ["memory"]},
+            {"memory": provider},
+        )
+    )
+    admitted = result.capability(capability)
+    assert admitted.mode == "memory"
+    rows = list(result.events(capability))
+    assert len(rows) == 1 and rows[0]["close"] == 1.0
+    pairs = list(result.iter_events(capability))
+    assert len(pairs) == 1 and pairs[0][1]["close"] == 1.0
+    stream = result.stream(capability)
+    try:
+        assert stream.peek() is not None
+        assert stream.next()["close"] == 1.0
+    finally:
+        stream.close()
+    with pytest.raises(ValueError, match="stream is closed"):
+        stream.peek()
+
+
+def test_required_demand_validation_precedes_data_access(tmp_path: Path) -> None:
+    capability = "spot-bar"
+    cell = _spot_event()[0]
+    provider = _file_provider("spot", capability, [_spot_event()])
+    outside = CoverageCell(capability, DAY, "OTHER")
+    with pytest.raises(
+        AdmissionError, match="required demand for capability 'spot-bar' is outside its demand"
+    ):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                {capability: {cell}},
+                {capability: ["spot"]},
+                {"spot": provider},
+                revisions={capability: [tmp_path / "missing-revision"]},
+                required_demands={capability: {outside}},
+            )
+        )
+    with pytest.raises(ValueError, match="unknown capability 'mystery'"):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                {capability: {cell}},
+                {capability: ["spot"]},
+                {"spot": provider},
+                required_demands={"mystery": {outside}},
+            )
         )
