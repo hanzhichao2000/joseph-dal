@@ -67,6 +67,7 @@ DECLARED_PROVIDER_ATTRIBUTES = frozenset(
         "offline_declarations",
         "on_gap",
         "provider_id",
+        "provider_policy_flags",
         "published_only",
         "read_policy",
         "row_spec",
@@ -113,6 +114,7 @@ def provider_probes(text):
 
 # Reviewed literal probes on non-provider objects, scoped to the host module.
 NON_PROVIDER_PROBES = {
+    "admission.py": {"_rows", "close", "record", "revision", "scope"},
     "batch.py": {"DAL_PROVIDERS", "__dataclass_params__", "declaration", "field", "rows"},
     "daily.py": {
         "DAL_PROVIDERS",
@@ -126,6 +128,13 @@ NON_PROVIDER_PROBES = {
     "ingest.py": {"DAL_PROVIDERS"},
     "memory_batch.py": {"availability", "allow_multiple_rows", "empty"},
     "preflight.py": {"close", "declaration", "previous_schema_version", "registration"},
+    "row_provider.py": {
+        "DAL_PROVIDERS",
+        "derived_from",
+        "history_mode",
+        "projected_from",
+        "provider",
+    },
     "streaming.py": {"close"},
     "universe.py": {
         "_history_signatures",

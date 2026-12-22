@@ -16,12 +16,661 @@ from typing import Any, Literal
 
 from joseph_api import AuthDeclaration
 
-from joseph_dal.capability_ids import MINUTE_CAPABILITY_IDS
+from joseph_dal.capability_ids import (
+    CANONICAL_CAPABILITY_IDS,
+    MINUTE_CAPABILITY_IDS,
+    RETIRED_CAPABILITY_IDS,
+    retired_capability_error,
+    retired_replacement,
+)
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.protocols import Transport
 
 Row = dict[str, Any]
 CellKey = Callable[[Row], CoverageCell]
+
+
+@dataclass(frozen=True)
+class IntervalRule:
+    """Declarative minute-interval contract for one capability and its legacy identities."""
+
+    minute: bool = False
+    requires_explicit_positive: bool = False
+    minute_interval: int | None = None
+    implied_interval: int | None = None
+    legacy_implied_intervals: Mapping[str, int] = field(default_factory=dict)
+    legacy_explicit_interval_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "legacy_implied_intervals", MappingProxyType(dict(self.legacy_implied_intervals))
+        )
+        if self.implied_interval is not None and (
+            type(self.implied_interval) is not int or self.implied_interval <= 0
+        ):
+            raise RowProviderError("implied minute interval must be a positive integer")
+        if self.minute_interval is not None and (
+            type(self.minute_interval) is not int or self.minute_interval <= 0
+        ):
+            raise RowProviderError("minute interval must be a positive integer")
+        if any(
+            not isinstance(value, str)
+            or not value.strip()
+            or type(interval) is not int
+            or interval <= 0
+            for value, interval in self.legacy_implied_intervals.items()
+        ):
+            raise RowProviderError("legacy implied minute intervals must name positive integers")
+        if any(
+            not isinstance(value, str) or not value.strip()
+            for value in self.legacy_explicit_interval_ids
+        ):
+            raise RowProviderError("legacy explicit interval IDs must be nonempty strings")
+        if not self.minute and (
+            self.requires_explicit_positive
+            or self.implied_interval is not None
+            or self.legacy_implied_intervals
+            or self.legacy_explicit_interval_ids
+        ):
+            raise RowProviderError("a non-minute capability cannot declare minute interval rules")
+        if (
+            self.minute
+            and self.implied_interval is not None
+            and not self.requires_explicit_positive
+        ):
+            raise RowProviderError("a minute capability must require an explicit positive interval")
+
+    def implied_interval_for(self, capability_id: str) -> int | None:
+        return self.legacy_implied_intervals.get(capability_id)
+
+    def declared_interval(self, capability_id: str) -> int | None:
+        """Return the declared canonical/framework interval or legacy implied interval."""
+        if capability_id in self.legacy_implied_intervals:
+            return self.legacy_implied_intervals[capability_id]
+        if capability_id in self.legacy_explicit_interval_ids:
+            return None
+        if self.minute:
+            return self.minute_interval
+        return None
+
+    def validate(
+        self,
+        capability_id: str,
+        interval: int | None,
+        *,
+        canonical_capability_id: str,
+    ) -> int | None:
+        """Validate one demand interval against this rule; name the offending interval."""
+        if capability_id == canonical_capability_id:
+            if self.minute:
+                if type(interval) is not int or interval <= 0:
+                    raise ValueError(
+                        f"capability {capability_id!r} requires an explicit positive minute "
+                        f"interval, got {interval!r}"
+                    )
+                return interval
+            if interval is not None:
+                raise ValueError(
+                    f"capability {capability_id!r} is not a minute capability; "
+                    f"interval {interval!r} is invalid"
+                )
+            return None
+        implied = self.legacy_implied_intervals.get(capability_id)
+        if implied is not None:
+            if interval is None:
+                raise ValueError(
+                    f"legacy capability {capability_id!r} requires implied minute interval "
+                    f"{implied}; got missing interval"
+                )
+            if type(interval) is not int or interval <= 0 or interval != implied:
+                raise ValueError(
+                    f"legacy capability {capability_id!r} requires implied minute interval "
+                    f"{implied}; got {interval!r}"
+                )
+            return implied
+        if capability_id in self.legacy_explicit_interval_ids:
+            if type(interval) is not int or interval <= 0:
+                raise ValueError(
+                    f"legacy capability {capability_id!r} requires an explicit positive minute "
+                    f"interval, got {interval!r}"
+                )
+            return interval
+        raise ValueError(
+            f"capability {capability_id!r} is not a described legacy identity of "
+            f"{canonical_capability_id!r}"
+        )
+
+
+@dataclass(frozen=True)
+class DemandShape:
+    """Declarative coverage-cell shape for a capability."""
+
+    dimensions: tuple[str, ...]
+    dated: bool = True
+    symbol_scoped: bool = True
+    interval_scoped: bool = False
+    event_scoped: bool = False
+    snapshot: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.dimensions or any(
+            name not in ("day", "symbol", "interval") for name in self.dimensions
+        ):
+            raise RowProviderError("demand shape dimensions must name coverage fields")
+        if ("interval" in self.dimensions) != self.interval_scoped:
+            raise RowProviderError("demand shape interval dimension must match interval_scoped")
+        if self.dated != ("day" in self.dimensions) or self.symbol_scoped != (
+            "symbol" in self.dimensions
+        ):
+            raise RowProviderError("demand shape flags must match its dimensions")
+
+
+@dataclass(frozen=True)
+class ProviderPolicyFlags:
+    """Declarative provider policy flags applied by DAL admission."""
+
+    requires_published_revision: bool = False
+    corporate_action_verification: bool = False
+    authority_receipt: bool = False
+    declared: Mapping[str, bool] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "declared", MappingProxyType(dict(self.declared)))
+        if any(
+            not isinstance(name, str) or not name.strip() or type(value) is not bool
+            for name, value in self.declared.items()
+        ):
+            raise RowProviderError("provider policy flags must map nonempty names to bools")
+
+    def enabled(self, name: str) -> bool:
+        if name in {
+            "requires_published_revision",
+            "corporate_action_verification",
+            "authority_receipt",
+        }:
+            return bool(getattr(self, name)) or self.declared.get(name, False)
+        return self.declared.get(name, False)
+
+    def merged(self, other: ProviderPolicyFlags | Mapping[str, bool] | None) -> ProviderPolicyFlags:
+        if other is None:
+            return self
+        if not isinstance(other, ProviderPolicyFlags):
+            if not isinstance(other, Mapping):
+                raise RowProviderError("provider policy flags must be a mapping or flags object")
+            other = ProviderPolicyFlags(declared=other)
+        declared = dict(self.declared)
+        for name, value in other.declared.items():
+            declared[name] = declared.get(name, False) or value
+        return ProviderPolicyFlags(
+            requires_published_revision=self.requires_published_revision
+            or other.requires_published_revision,
+            corporate_action_verification=self.corporate_action_verification
+            or other.corporate_action_verification,
+            authority_receipt=self.authority_receipt or other.authority_receipt,
+            declared=declared,
+        )
+
+
+@dataclass(frozen=True)
+class DerivedDemandRule:
+    """A descriptor-declared projection from admitted source rows to target demand cells."""
+
+    target_capability_id: str
+    relation: str = "catalog_to_observation"
+    day_field: str = "day"
+    symbol_field: str = "symbol"
+    product_field: str = "product"
+
+    def __post_init__(self) -> None:
+        if any(
+            not isinstance(value, str) or not value.strip()
+            for value in (
+                self.target_capability_id,
+                self.relation,
+                self.day_field,
+                self.symbol_field,
+                self.product_field,
+            )
+        ):
+            raise RowProviderError("derived demand rule requires nonempty names")
+
+
+@dataclass(frozen=True)
+class PolicyPredicate:
+    """Predicate selecting a policy rule by admission context and receipt identity."""
+
+    instrument_kind: str | tuple[str, ...] | None = None
+    authority_binding: str | tuple[str, ...] | None = None
+    legacy_capability_id: str | tuple[str, ...] | None = None
+    exclude_legacy_capability_ids: tuple[str, ...] = ()
+
+    @staticmethod
+    def _matches(expected: str | tuple[str, ...] | None, actual: str | None) -> bool:
+        if expected is None:
+            return True
+        allowed = (expected,) if isinstance(expected, str) else tuple(expected)
+        return actual in allowed
+
+    def matches(
+        self,
+        *,
+        instrument_kind: str | None = None,
+        authority_binding: str | None = None,
+        legacy_capability_id: str | None = None,
+    ) -> bool:
+        if (
+            legacy_capability_id is not None
+            and legacy_capability_id in self.exclude_legacy_capability_ids
+        ):
+            return False
+        return (
+            self._matches(self.instrument_kind, instrument_kind)
+            and self._matches(self.authority_binding, authority_binding)
+            and self._matches(self.legacy_capability_id, legacy_capability_id)
+        )
+
+
+@dataclass(frozen=True)
+class PolicyRule:
+    predicate: PolicyPredicate
+    role: str = ""
+    authority_governed: bool | None = None
+    requires_authority_lineage: bool | None = None
+    published_only_requires_pin: bool | None = None
+    requires_expected_record: bool | None = None
+    exact_expected_record: bool | None = None
+    expected_record_capability_ids: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.predicate, PolicyPredicate):
+            raise RowProviderError("policy rule requires a predicate")
+        if self.expected_record_capability_ids is not None and any(
+            not isinstance(value, str) or not value.strip()
+            for value in self.expected_record_capability_ids
+        ):
+            raise RowProviderError("expected record identities must be nonempty strings")
+
+
+@dataclass(frozen=True)
+class ResolvedPolicy:
+    authority_governed: bool
+    requires_authority_lineage: bool
+    published_only_requires_pin: bool
+    requires_expected_record: bool
+    exact_expected_record: bool
+    expected_record_capability_ids: tuple[str, ...] = ()
+    roles: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CapabilityPolicy:
+    """Declarative policy roles for one capability; admission consumes no name branches."""
+
+    authority_governed: bool = False
+    minute: bool = False
+    derived_demands: tuple[DerivedDemandRule, ...] = ()
+    provider_flags: ProviderPolicyFlags = field(default_factory=ProviderPolicyFlags)
+    policy_rules: tuple[PolicyRule, ...] = ()
+    legacy_receipt_roles: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "legacy_receipt_roles", MappingProxyType(dict(self.legacy_receipt_roles))
+        )
+        if any(
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(role, str)
+            or not role.strip()
+            for name, role in self.legacy_receipt_roles.items()
+        ):
+            raise RowProviderError("legacy receipt roles must map nonempty names")
+        if any(not isinstance(rule, PolicyRule) for rule in self.policy_rules):
+            raise RowProviderError("capability policy rules must be PolicyRule values")
+
+    def resolve(
+        self,
+        *,
+        instrument_kind: str | None = None,
+        authority_binding: str | None = None,
+        legacy_capability_id: str | None = None,
+    ) -> ResolvedPolicy:
+        governed = self.authority_governed
+        lineage = self.authority_governed
+        published_pin = False
+        expected_required = False
+        exact = False
+        identities: tuple[str, ...] = ()
+        roles: list[str] = []
+        for rule in self.policy_rules:
+            if not rule.predicate.matches(
+                instrument_kind=instrument_kind,
+                authority_binding=authority_binding,
+                legacy_capability_id=legacy_capability_id,
+            ):
+                continue
+            if rule.role:
+                roles.append(rule.role)
+            if rule.authority_governed is not None:
+                governed = rule.authority_governed
+            if rule.requires_authority_lineage is not None:
+                lineage = rule.requires_authority_lineage
+            if rule.published_only_requires_pin is not None:
+                published_pin = rule.published_only_requires_pin
+            if rule.requires_expected_record is not None:
+                expected_required = rule.requires_expected_record
+            if rule.exact_expected_record is not None:
+                exact = rule.exact_expected_record
+            if rule.expected_record_capability_ids is not None:
+                identities = rule.expected_record_capability_ids
+        return ResolvedPolicy(
+            governed,
+            lineage,
+            published_pin,
+            expected_required,
+            exact,
+            identities,
+            tuple(roles),
+        )
+
+    def receipt_role(self, capability_id: str) -> str | None:
+        return self.legacy_receipt_roles.get(capability_id)
+
+    def receipt_ids_for_role(self, role: str) -> tuple[str, ...]:
+        return tuple(
+            sorted(name for name, value in self.legacy_receipt_roles.items() if value == role)
+        )
+
+
+@dataclass(frozen=True)
+class CapabilityDescriptor:
+    """The single registry record describing one built-in or declared capability."""
+
+    capability_id: str
+    schema: CapabilitySchema | None
+    interval_rule: IntervalRule
+    demand_shape: DemandShape
+    policy: CapabilityPolicy
+    legacy_capability_ids: tuple[str, ...] = ()
+    derived_from: tuple[str, ...] = ()
+    declared_schema_version: str | None = None
+    declared_source: str | None = None
+    declared_history_mode: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.capability_id, str) or not self.capability_id.strip():
+            raise RowProviderError("capability descriptor requires a nonempty capability ID")
+        if self.schema is not None and self.capability_id != self.schema.capability_id:
+            raise RowProviderError("capability descriptor schema identity mismatch")
+        if self.schema is None and (
+            not isinstance(self.declared_schema_version, str)
+            or not self.declared_schema_version.strip()
+        ):
+            raise RowProviderError("declared capability descriptor requires a schema version")
+        if self.interval_rule.minute != self.policy.minute:
+            raise RowProviderError("capability descriptor minute role must match interval rule")
+        if self.demand_shape.interval_scoped != self.interval_rule.minute:
+            raise RowProviderError("capability descriptor interval shape must match minute role")
+        if len(set(self.legacy_capability_ids)) != len(self.legacy_capability_ids):
+            raise RowProviderError("capability descriptor repeats a legacy capability ID")
+
+    @property
+    def schema_version(self) -> str:
+        if self.schema is not None:
+            return self.schema.schema_version
+        assert self.declared_schema_version is not None
+        return self.declared_schema_version
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        return self.schema.fields if self.schema is not None else ()
+
+    @property
+    def pit_fields(self) -> tuple[str, ...]:
+        return self.schema.pit_fields if self.schema is not None else ()
+
+    @property
+    def declared(self) -> bool:
+        return self.schema is None
+
+    @property
+    def minute(self) -> bool:
+        return self.interval_rule.minute
+
+    @property
+    def authority_governed(self) -> bool:
+        return self.policy.authority_governed
+
+    @property
+    def derived_demands(self) -> tuple[DerivedDemandRule, ...]:
+        return self.policy.derived_demands
+
+    @property
+    def provider_flags(self) -> ProviderPolicyFlags:
+        return self.policy.provider_flags
+
+    @property
+    def minute_interval(self) -> int | None:
+        return self.interval_rule.minute_interval
+
+    @property
+    def legacy_minute_intervals(self) -> Mapping[str, int]:
+        return self.interval_rule.legacy_implied_intervals
+
+    def declared_interval(self, capability_id: str | None = None) -> int | None:
+        return self.interval_rule.declared_interval(capability_id or self.capability_id)
+
+    def validate_interval(self, capability_id: str, interval: int | None) -> int | None:
+        return self.interval_rule.validate(
+            capability_id, interval, canonical_capability_id=self.capability_id
+        )
+
+
+def _capability_items(capabilities: Any, *, legacy: bool) -> list[tuple[str, Any]]:
+    entries: list[tuple[str, Any]] = []
+    if isinstance(capabilities, Mapping):
+        items = list(capabilities.items())
+    elif isinstance(capabilities, Iterable) and not isinstance(capabilities, (str, bytes)):
+        items = []
+        for declaration in capabilities:
+            identifier = getattr(declaration, "capability_id", None)
+            if not isinstance(identifier, str):
+                raise RowProviderError("provider capability declaration has no capability_id")
+            items.append((identifier, declaration))
+    else:
+        raise RowProviderError("provider capabilities must be a mapping or iterable")
+    for identifier, declaration in items:
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise RowProviderError("declared capability IDs must be nonempty strings")
+        if legacy and retired_replacement(identifier) is not None:
+            # Legacy adapters keep their original receipt identity and declaration exemption.
+            continue
+        entries.append((identifier, declaration))
+    return entries
+
+
+def _declaration_entries(declarations: Any) -> list[tuple[str, Any]]:
+    entries: list[tuple[str, Any]] = []
+    seen: set[int] = set()
+    if declarations is None:
+        return entries
+
+    def visit(value: Any, *, key: str | None = None) -> None:
+        if value is None:
+            return
+        marker = id(value)
+        if not isinstance(value, (str, bytes)) and marker in seen:
+            return
+        if not isinstance(value, (str, bytes)):
+            seen.add(marker)
+        if isinstance(value, CapabilityDescriptor):
+            entries.append((value.capability_id, value))
+            return
+        if isinstance(value, str):
+            entries.append((value if key is None else key, None))
+            return
+        dal_providers = getattr(value, "DAL_PROVIDERS", None)
+        if isinstance(dal_providers, Mapping):
+            visit(dal_providers)
+            return
+        capabilities = getattr(value, "capabilities", None)
+        if capabilities is not None and not callable(capabilities):
+            provider = getattr(value, "provider", None)
+            legacy = (
+                getattr(value, "legacy_adapter", None) is not None
+                or getattr(provider, "legacy_adapter", None) is not None
+            )
+            entries.extend(_capability_items(capabilities, legacy=legacy))
+            return
+        if isinstance(value, Mapping):
+            for name, item in value.items():
+                if not isinstance(name, str):
+                    raise RowProviderError("declared capability IDs must be strings")
+                if isinstance(item, (str, bytes)) or item is None:
+                    entries.append((name, item))
+                elif isinstance(item, CapabilityDescriptor):
+                    entries.append((item.capability_id, item))
+                elif hasattr(item, "DAL_PROVIDERS") or hasattr(item, "capabilities"):
+                    visit(item)
+                elif hasattr(item, "capability_id") and getattr(item, "provider_id", None) == name:
+                    identifier = item.capability_id
+                    if not isinstance(identifier, str):
+                        raise RowProviderError(
+                            "provider capability declaration has no capability_id"
+                        )
+                    entries.append((identifier, item))
+                else:
+                    entries.append((name, item))
+            return
+        identifier = getattr(value, "capability_id", None)
+        if isinstance(identifier, str):
+            entries.append((identifier, value))
+            return
+        if isinstance(value, Iterable) and not isinstance(value, bytes):
+            for item in value:
+                visit(item)
+            return
+        raise RowProviderError("provider capability declaration has no capability_id")
+
+    if isinstance(declarations, Mapping) or (
+        isinstance(declarations, (str, CapabilityDescriptor))
+        or hasattr(declarations, "DAL_PROVIDERS")
+        or hasattr(declarations, "capabilities")
+        or hasattr(declarations, "capability_id")
+    ):
+        visit(declarations)
+    elif isinstance(declarations, Iterable) and not isinstance(declarations, bytes):
+        for item in declarations:
+            visit(item)
+    else:
+        raise RowProviderError("invalid capability declaration source")
+    return entries
+
+
+def collect_capability_declarations(source: Any) -> dict[str, Any]:
+    """Flatten provider registrations, specs, modules and declarations into a mapping."""
+    result: dict[str, Any] = {}
+    for capability_id, declaration in _declaration_entries(source):
+        result.setdefault(capability_id, declaration)
+    return result
+
+
+def _declared_descriptor(capability_id: str, declaration: Any) -> CapabilityDescriptor:
+    schema_version = getattr(declaration, "schema_version", None)
+    if not isinstance(schema_version, str) or not schema_version.strip():
+        schema_version = "1"
+    source = getattr(declaration, "source", None)
+    history_mode = getattr(declaration, "history_mode", None)
+    derived = getattr(declaration, "derived_from", None)
+    if derived is None:
+        derived = getattr(declaration, "projected_from", None)
+    return CapabilityDescriptor(
+        capability_id=capability_id,
+        schema=None,
+        interval_rule=IntervalRule(),
+        demand_shape=DemandShape(("day", "symbol")),
+        policy=CapabilityPolicy(),
+        derived_from=tuple(derived or ()),
+        declared_schema_version=schema_version,
+        declared_source=source if isinstance(source, str) and source.strip() else None,
+        declared_history_mode=(
+            history_mode if isinstance(history_mode, str) and history_mode.strip() else None
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class CapabilityDescriptorRegistry:
+    """Built-in canonical plus explicitly declared capability descriptors."""
+
+    descriptors_by_id: Mapping[str, CapabilityDescriptor]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "descriptors_by_id", MappingProxyType(dict(self.descriptors_by_id))
+        )
+
+    def validate(self, capability_id: object) -> str:
+        """Validate a new configuration, demand or admission capability ID."""
+        if not isinstance(capability_id, str) or not capability_id.strip():
+            raise ValueError(f"invalid capability ID {capability_id!r}")
+        retired = retired_capability_error(capability_id)
+        if retired is not None:
+            raise ValueError(retired)
+        if capability_id in self.descriptors_by_id:
+            return capability_id
+        raise ValueError(f"unknown capability {capability_id!r}")
+
+    def with_declarations(
+        self, declarations: Mapping[str, Any] | Iterable[Any] | None
+    ) -> CapabilityDescriptorRegistry:
+        """Return a registry extended with provider-declared capability IDs."""
+        if declarations is None:
+            return self
+        merged = dict(self.descriptors_by_id)
+        for capability_id, declaration in _declaration_entries(declarations):
+            if not isinstance(capability_id, str) or not capability_id.strip():
+                raise ValueError(f"invalid capability ID {capability_id!r}")
+            retired = retired_capability_error(capability_id)
+            if retired is not None:
+                raise ValueError(retired)
+            if capability_id in merged:
+                continue
+            if isinstance(declaration, CapabilityDescriptor):
+                if declaration.capability_id != capability_id:
+                    raise RowProviderError("declared capability descriptor identity mismatch")
+                merged[capability_id] = declaration
+            elif declaration is None:
+                merged[capability_id] = _declared_descriptor(capability_id, None)
+            else:
+                merged[capability_id] = _declared_descriptor(capability_id, declaration)
+        return CapabilityDescriptorRegistry(merged)
+
+    def resolve(self, capability_id: str) -> str:
+        """Validate and return a canonical or declared capability ID."""
+        return self.validate(capability_id)
+
+    def for_capability(self, capability_id: str) -> CapabilityDescriptor:
+        canonical = self.validate(capability_id)
+        return self.descriptors_by_id[canonical]
+
+    def for_receipt(self, capability_id: object) -> CapabilityDescriptor:
+        """Resolve a historical or canonical receipt identity without rejecting history."""
+        if not isinstance(capability_id, str) or not capability_id.strip():
+            raise ValueError(f"invalid capability ID {capability_id!r}")
+        if capability_id in RETIRED_CAPABILITY_IDS:
+            raise ValueError(f"retired capability {capability_id!r} is unsupported")
+        canonical = CANONICAL_CAPABILITY_IDS.get(capability_id, capability_id)
+        try:
+            return self.descriptors_by_id[canonical]
+        except KeyError:
+            raise ValueError(f"unknown capability {capability_id!r}") from None
+
+    def descriptors(self) -> tuple[CapabilityDescriptor, ...]:
+        return tuple(self.descriptors_by_id[key] for key in sorted(self.descriptors_by_id))
+
+    def __contains__(self, capability_id: object) -> bool:
+        return capability_id in self.descriptors_by_id
 
 
 @dataclass(frozen=True)

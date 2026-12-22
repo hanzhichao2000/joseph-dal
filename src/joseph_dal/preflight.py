@@ -22,7 +22,11 @@ from typing import Any, cast
 
 from joseph_api import RevisionRecord
 
-from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, MINUTE_CAPABILITY_IDS
+from joseph_dal.capability_ids import (
+    CANONICAL_CAPABILITY_IDS,
+    LEGACY_MINUTE_INTERVALS,
+    MINUTE_CAPABILITY_IDS,
+)
 from joseph_dal.coverage import Coverage, CoverageCell, coverage_gaps
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.journal import Cell, RequestJournal
@@ -55,6 +59,14 @@ class GapError(ValueError):
     def __init__(self, gaps: Iterable[CoverageCell]):
         self.gaps = frozenset(gaps)
         super().__init__(f"uncovered cells: {self.gaps!r}")
+
+
+class LegacyIntervalError(GapError):
+    """A legacy implied-interval capability received a non-matching minute demand."""
+
+    def __init__(self, gaps: Iterable[CoverageCell], message: str):
+        super().__init__(gaps)
+        self.args = (message,)
 
 
 def _cells(cells: Iterable[CoverageCell]) -> list[dict[str, str | int | None]]:
@@ -385,7 +397,16 @@ def _preflight(
     elif requested and next(iter(requested)).capability_id in MINUTE_CAPABILITY_IDS:
         declaration_provider = registration.provider if registration is not None else provider
         legacy_id = getattr(declaration_provider, "legacy_capability_id", None)
-        if legacy_id is None:
+        implied = LEGACY_MINUTE_INTERVALS.get(legacy_id) if legacy_id is not None else None
+        if implied is not None:
+            intervals = {cell.interval for cell in requested}
+            if intervals != {implied}:
+                raise LegacyIntervalError(
+                    requested,
+                    f"legacy capability {legacy_id!r} requires implied minute interval {implied}; "
+                    f"got {sorted(intervals, key=str)!r}",
+                )
+        elif legacy_id is None:
             supported = getattr(declaration_provider, "supported_intervals", ())
             intervals = {cell.interval for cell in requested}
             if (

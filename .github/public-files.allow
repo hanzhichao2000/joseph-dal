@@ -52,6 +52,7 @@ src/joseph_dal/_cache_index.py
 src/joseph_dal/_cache_store.py
 src/joseph_dal/_futures_market.py
 src/joseph_dal/_futures_selection.py
+src/joseph_dal/admission.py
 src/joseph_dal/batch.py
 src/joseph_dal/cache_policy.py
 src/joseph_dal/capability_ids.py
@@ -115,7 +116,10 @@ tests/test_cache_overlap_dispatch.py
 tests/test_cache_policy.py
 tests/test_cache_requested_order.py
 tests/test_cache_retirement.py
+tests/test_capability_admission.py
+tests/test_capability_context_validation.py
 tests/test_capability_ids.py
+tests/test_capability_retired_and_projection.py
 tests/test_catalog_coverage_complete.py
 tests/test_cli.py
 tests/test_cnequity_acquisition.py
