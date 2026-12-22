@@ -17,6 +17,10 @@ FUTURE_MEMBER_POSITIONS = "future-member-positions"
 CUSTOMIZED_DATA = "customized-data"
 FUTURES_OPEN = "futures_open"
 
+RETIRED_CAPABILITY_IDS = frozenset(
+    {"futures_bars", "research-decision-clock", "research-futures-day"}
+)
+
 CANONICAL_CAPABILITY_IDS = MappingProxyType(
     {
         "daily_bars": SPOT_BAR,
@@ -58,6 +62,16 @@ def retired_replacement(capability_id: str) -> str | None:
     if replacement is None or replacement == capability_id:
         return None
     return replacement
+
+
+def retired_capability_error(capability_id: str) -> str | None:
+    """Return the diagnostics for a retired capability ID, or ``None``."""
+    if capability_id in RETIRED_CAPABILITY_IDS:
+        return f"retired capability {capability_id!r} is unsupported"
+    replacement = retired_replacement(capability_id)
+    if replacement is not None:
+        return f"retired capability {capability_id!r}; use {replacement!r}"
+    return None
 
 
 def legacy_implied_interval(capability_id: str) -> int | None:

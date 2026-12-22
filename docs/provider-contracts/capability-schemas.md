@@ -25,6 +25,10 @@ exchange-qualified symbol as its instrument identity and adds no asset-type dime
 | `trading-calendar` | `1` | `is_trading` (known_at) |
 <!-- registry-directory:end -->
 
+`RETIRED_CAPABILITY_IDS` names retired vocabulary without a canonical replacement
+(`futures_bars`, `research-decision-clock`, `research-futures-day`). New configuration,
+demand or provider-declaration validation rejects them as unsupported.
+
 These capabilities represent distinct facts, including distinct instrument and time scopes;
 overlapping field names alone do not make one a view of another. Derived view-only
 needs use projections. The table describes the capability, not the evidence supplied by every provider.

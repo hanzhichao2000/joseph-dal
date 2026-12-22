@@ -19,6 +19,8 @@ from joseph_api import AuthDeclaration
 from joseph_dal.capability_ids import (
     CANONICAL_CAPABILITY_IDS,
     MINUTE_CAPABILITY_IDS,
+    RETIRED_CAPABILITY_IDS,
+    retired_capability_error,
     retired_replacement,
 )
 from joseph_dal.coverage import CoverageCell
@@ -612,11 +614,11 @@ class CapabilityDescriptorRegistry:
         """Validate a new configuration, demand or admission capability ID."""
         if not isinstance(capability_id, str) or not capability_id.strip():
             raise ValueError(f"invalid capability ID {capability_id!r}")
+        retired = retired_capability_error(capability_id)
+        if retired is not None:
+            raise ValueError(retired)
         if capability_id in self.descriptors_by_id:
             return capability_id
-        replacement = CANONICAL_CAPABILITY_IDS.get(capability_id)
-        if replacement is not None and replacement != capability_id:
-            raise ValueError(f"retired capability {capability_id!r}; use {replacement!r}")
         raise ValueError(f"unknown capability {capability_id!r}")
 
     def with_declarations(
@@ -629,9 +631,9 @@ class CapabilityDescriptorRegistry:
         for capability_id, declaration in _declaration_entries(declarations):
             if not isinstance(capability_id, str) or not capability_id.strip():
                 raise ValueError(f"invalid capability ID {capability_id!r}")
-            replacement = CANONICAL_CAPABILITY_IDS.get(capability_id)
-            if replacement is not None and replacement != capability_id:
-                raise ValueError(f"retired capability {capability_id!r}; use {replacement!r}")
+            retired = retired_capability_error(capability_id)
+            if retired is not None:
+                raise ValueError(retired)
             if capability_id in merged:
                 continue
             if isinstance(declaration, CapabilityDescriptor):
@@ -656,6 +658,8 @@ class CapabilityDescriptorRegistry:
         """Resolve a historical or canonical receipt identity without rejecting history."""
         if not isinstance(capability_id, str) or not capability_id.strip():
             raise ValueError(f"invalid capability ID {capability_id!r}")
+        if capability_id in RETIRED_CAPABILITY_IDS:
+            raise ValueError(f"retired capability {capability_id!r} is unsupported")
         canonical = CANONICAL_CAPABILITY_IDS.get(capability_id, capability_id)
         try:
             return self.descriptors_by_id[canonical]

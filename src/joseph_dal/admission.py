@@ -47,7 +47,11 @@ from joseph_dal.row_provider import (
     CapabilityDescriptorRegistry,
     ProviderPolicyFlags,
 )
-from joseph_dal.schemas import collect_capability_declarations, default_capability_registry
+from joseph_dal.schemas import (
+    collect_capability_declarations,
+    default_capability_registry,
+    validate_capability_id,
+)
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision, admit_receipt_file
 
@@ -66,6 +70,7 @@ class AdmissionContext:
     project_catalog_to_observation: bool = False
     project_catalog_to_future_bar: bool = False
     session_days: frozenset[date] | None = None
+    derived_session_days: Mapping[str, frozenset[date]] | None = None
     provider_policy_flags: Mapping[str, bool] = field(default_factory=dict)
     selector: str | None = None
     previous_session: date | None = None
@@ -81,6 +86,40 @@ class AdmissionContext:
             if any(type(day) is not date for day in self.session_days):
                 raise AdmissionError("admission context session_days must be dates")
             object.__setattr__(self, "session_days", frozenset(self.session_days))
+        if self.derived_session_days is not None:
+            if not isinstance(self.derived_session_days, Mapping):
+                raise AdmissionError("admission context derived_session_days must be a mapping")
+            derived_targets = {
+                rule.target_capability_id
+                for descriptor in default_capability_registry().descriptors()
+                for rule in descriptor.policy.derived_demands
+            }
+            normalized_days: dict[str, frozenset[date]] = {}
+            for target, days in self.derived_session_days.items():
+                if not isinstance(target, str) or not target.strip():
+                    raise AdmissionError(
+                        "admission context derived_session_days keys must be capability IDs"
+                    )
+                try:
+                    validate_capability_id(target)
+                except ValueError as exc:
+                    raise AdmissionError(f"admission context derived_session_days: {exc}") from None
+                if target not in derived_targets:
+                    raise AdmissionError(
+                        f"admission context derived_session_days target {target!r} "
+                        "is not a declared derived target capability"
+                    )
+                if isinstance(days, (str, bytes)) or not isinstance(days, Iterable):
+                    raise AdmissionError(
+                        "admission context derived_session_days must map targets to dates"
+                    )
+                normalized = frozenset(days)
+                if any(type(day) is not date for day in normalized):
+                    raise AdmissionError(
+                        "admission context derived_session_days must contain dates"
+                    )
+                normalized_days[target] = normalized
+            object.__setattr__(self, "derived_session_days", MappingProxyType(normalized_days))
         if self.previous_session is not None and type(self.previous_session) is not date:
             raise AdmissionError("admission context previous_session must be a date")
         if self.cutoff is not None and (
@@ -702,6 +741,15 @@ def _merge_context(base: AdmissionContext, override: AdmissionContext | None) ->
     flags = dict(base.provider_policy_flags)
     for name, value in override.provider_policy_flags.items():
         flags[name] = flags.get(name, False) or value
+    derived_session_days: Mapping[str, frozenset[date]] | None
+    if override.derived_session_days is None:
+        derived_session_days = base.derived_session_days
+    elif base.derived_session_days is None:
+        derived_session_days = override.derived_session_days
+    else:
+        derived_session_days = MappingProxyType(
+            {**base.derived_session_days, **override.derived_session_days}
+        )
     return AdmissionContext(
         instrument_kind=override.instrument_kind or base.instrument_kind,
         authority_binding=override.authority_binding or base.authority_binding,
@@ -713,6 +761,7 @@ def _merge_context(base: AdmissionContext, override: AdmissionContext | None) ->
         session_days=override.session_days
         if override.session_days is not None
         else base.session_days,
+        derived_session_days=derived_session_days,
         provider_policy_flags=flags,
         selector=override.selector or base.selector,
         previous_session=override.previous_session
@@ -1156,6 +1205,14 @@ def _project_catalog_demands(
     derived: dict[str, set[CoverageCell]] = {}
     for target, day_field, symbol_field, product_field in active:
         target_cells = derived.setdefault(target, set())
+        target_session_days = (
+            context.derived_session_days.get(target)
+            if context.derived_session_days is not None
+            else None
+        )
+        effective_session_days = (
+            target_session_days if target_session_days is not None else context.session_days
+        )
         for cell_day, cell_symbol, row in rows:
             symbol = row.get(symbol_field)
             product = row.get(product_field)
@@ -1175,7 +1232,7 @@ def _project_catalog_demands(
                 or (cell_day is not None and row_day is not None and row_day != cell_day)
             ):
                 raise AdmissionError(f"invalid catalog row in {capability!r} admission")
-            if context.session_days is not None and day not in context.session_days:
+            if effective_session_days is not None and day not in effective_session_days:
                 continue
             try:
                 target_cells.add(CoverageCell(target, day, symbol))
