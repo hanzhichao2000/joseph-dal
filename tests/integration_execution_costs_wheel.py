@@ -96,6 +96,7 @@ def main():
         gateway = BarGateway(
             feed,
             cost_inputs=costs,
+            fill_timing="next_open",
             synthesis=FillSynthesisConfig(
                 mode="sample", min_fills=10, max_fills=10, seed=42, price_tolerance_bps=0
             ),
@@ -110,7 +111,6 @@ def main():
                     offset="OPEN",
                     type="MARKET",
                     quantity=10,
-                    timing="next_open",
                     as_of=start,
                 )
             )

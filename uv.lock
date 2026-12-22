@@ -172,7 +172,7 @@ wheels = [
 [[package]]
 name = "joseph-api"
 version = "0.2.1"
-source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=10596353c07b4ec1813d3d3f4fb40db817553645#10596353c07b4ec1813d3d3f4fb40db817553645" }
+source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=a7bee999b73ca7a9e90afe76a0495d884b377020#a7bee999b73ca7a9e90afe76a0495d884b377020" }
 dependencies = [
     { name = "pydantic" },
 ]
@@ -199,7 +199,7 @@ parquet = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=10596353c07b4ec1813d3d3f4fb40db817553645" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=a7bee999b73ca7a9e90afe76a0495d884b377020" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },
     { name = "pyarrow", marker = "extra == 'dev'", specifier = ">=17" },
@@ -221,7 +221,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=10596353c07b4ec1813d3d3f4fb40db817553645" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=a7bee999b73ca7a9e90afe76a0495d884b377020" },
     { name = "joseph-dal", editable = "." },
     { name = "pyarrow", specifier = ">=17" },
 ]
