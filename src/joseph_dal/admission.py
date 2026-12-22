@@ -776,6 +776,42 @@ def _context_for(request: AdmissionRequest, capability: str) -> AdmissionContext
     return _merge_context(request.context, request.capability_contexts.get(capability))
 
 
+def _predicate_values(value: str | tuple[str, ...] | None) -> frozenset[str]:
+    if value is None:
+        return frozenset()
+    if isinstance(value, str):
+        return frozenset({value})
+    return frozenset(value)
+
+
+def _validate_context_vocabulary(
+    context: AdmissionContext,
+    registry: CapabilityDescriptorRegistry,
+    *,
+    capability: str | None = None,
+) -> None:
+    instrument_kinds: set[str] = set()
+    authority_bindings: set[str] = set()
+    for descriptor in registry.descriptors():
+        for rule in descriptor.policy.policy_rules:
+            instrument_kinds.update(_predicate_values(rule.predicate.instrument_kind))
+            authority_bindings.update(_predicate_values(rule.predicate.authority_binding))
+    where = f" for capability {capability!r}" if capability else ""
+    if context.instrument_kind is not None and context.instrument_kind not in instrument_kinds:
+        raise AdmissionError(
+            f"admission context instrument_kind {context.instrument_kind!r}{where} "
+            "is not declared by any capability policy"
+        )
+    if (
+        context.authority_binding is not None
+        and context.authority_binding not in authority_bindings
+    ):
+        raise AdmissionError(
+            f"admission context authority_binding {context.authority_binding!r}{where} "
+            "is not declared by any capability policy"
+        )
+
+
 def _corporate_actions_active(context: AdmissionContext, flags: ProviderPolicyFlags) -> bool:
     if not flags.enabled("corporate_action_verification"):
         return False
@@ -1335,10 +1371,16 @@ def _validate_candidate_result(
     governed_sources = any(
         registry.for_capability(other).policy.authority_governed for other in request.sources
     )
+    derived_futures_window = authority is not None and governed_sources
+    if context.authority_binding == "standalone" and derived_futures_window:
+        raise AdmissionError(
+            f"capability {capability!r}: admission context authority_binding 'standalone' "
+            "conflicts with the derived futures authority window"
+        )
     if context.authority_binding is not None:
         futures_window = context.authority_binding == "futures"
     else:
-        futures_window = authority is not None and governed_sources
+        futures_window = derived_futures_window
     authority_capability = _authority_capability_id()
     is_authority = descriptor.policy.provider_flags.authority_receipt
     lineage_required = False
@@ -1681,6 +1723,9 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         expected_raw[canonical] = value
     for capability in request.capability_contexts:
         registry.validate(capability)
+    _validate_context_vocabulary(request.context, registry)
+    for capability, context in request.capability_contexts.items():
+        _validate_context_vocabulary(context, registry, capability=capability)
 
     revision_paths: dict[str, tuple[Path, ...]] = {}
     for capability, value in revision_raw.items():

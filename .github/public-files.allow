@@ -117,6 +117,7 @@ tests/test_cache_policy.py
 tests/test_cache_requested_order.py
 tests/test_cache_retirement.py
 tests/test_capability_admission.py
+tests/test_capability_context_validation.py
 tests/test_capability_ids.py
 tests/test_capability_retired_and_projection.py
 tests/test_catalog_coverage_complete.py
