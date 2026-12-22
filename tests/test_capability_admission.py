@@ -2895,6 +2895,26 @@ def test_resolve_authority_managed_missing_receipt_and_env_wording(
             cache_dir=cache,
         )
     assert "pinned" not in str(missing.value)
+    empty_pinned = tmp_path / "empty-pinned"
+    empty_pinned.mkdir()
+    with pytest.raises(AdmissionError, match="missing or unreadable pinned authority receipt"):
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            revisions={"future-contract-authority": [empty_pinned]},
+            base_dir=tmp_path,
+        )
+    symlink_root = tmp_path / "symlink-authority"
+    target = tmp_path / "external"
+    target.mkdir()
+    symlink_root.symlink_to(target, target_is_directory=True)
+    with pytest.raises(RevisionVerificationError):
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            revisions={"future-contract-authority": [symlink_root]},
+            base_dir=tmp_path,
+        )
 
 
 def test_memory_scoped_reads_and_cutoff_share_stream_rules(tmp_path: Path) -> None:
@@ -2952,3 +2972,12 @@ def test_memory_scoped_reads_and_cutoff_share_stream_rules(tmp_path: Path) -> No
         ValueError, match="assumed replay times cannot establish cutoff availability"
     ):
         result.window(capability).open_stream(cutoff=datetime(2024, 1, 2, 8, tzinfo=UTC))
+    for opened in (
+        result.stream(capability, (cell for cell in cells)),
+        result.window(capability).open_stream(cells=iter(cells)),
+    ):
+        try:
+            assert opened.peek() is not None
+            assert opened.next()["close"] == 1.0
+        finally:
+            opened.close()

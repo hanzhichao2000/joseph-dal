@@ -7,6 +7,7 @@ minute-window and replay-manifest callers share one validation sequence.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -357,9 +358,10 @@ class AdmittedWindow:
         self,
         cells: Iterable[CoverageCell] | None,
         cutoff: datetime | None,
-    ) -> None:
+    ) -> frozenset[CoverageCell] | None:
+        requested = None if cells is None else self._check_requested(cells)
         if cells is not None:
-            requested = self._check_requested(cells)
+            assert requested is not None
             if requested != self.demand:
                 raise AdmissionError(
                     f"in-memory admission for capability {self.capability_id!r} cannot be narrowed"
@@ -372,14 +374,12 @@ class AdmittedWindow:
             availability = self.candidates[0].result.manifest.get("availability")
             if isinstance(availability, str) and availability.startswith("assumed"):
                 raise ValueError("assumed replay times cannot establish cutoff availability")
+        return requested
 
-    def _memory_events(
+    def _memory_rows(
         self,
-        cells: Iterable[CoverageCell] | None = None,
-        *,
-        cutoff: datetime | None = None,
+        cutoff: datetime | None,
     ) -> Iterator[tuple[datetime, Any]]:
-        self._validate_memory_read(cells, cutoff)
         result = cast(Any, self.candidates[0].result)
         for stamp, row in result.events():
             if not isinstance(stamp, datetime) or stamp.utcoffset() != timedelta(0):
@@ -393,6 +393,15 @@ class AdmittedWindow:
             if cutoff is not None and stamp > cutoff:
                 continue
             yield stamp, row
+
+    def _memory_events(
+        self,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Iterator[tuple[datetime, Any]]:
+        self._validate_memory_read(cells, cutoff)
+        yield from self._memory_rows(cutoff)
 
     def iter_events(
         self,
@@ -426,7 +435,7 @@ class AdmittedWindow:
     ) -> Stream[Any, Any] | _MemoryEventStream:
         if self.mode == "memory":
             self._validate_memory_read(cells, cutoff)
-            return _MemoryEventStream(self._memory_events(cells, cutoff=cutoff))
+            return _MemoryEventStream(self._memory_rows(cutoff))
         requested = self.scope if cells is None else self._check_requested(cells)
         result = self._combined_result(self._selections(requested))
         return open_stream(result.revisions, self.capability_id, cutoff=cutoff)
@@ -1039,7 +1048,11 @@ def resolve_authority(
                     declaration.schema_version,
                     authority_capability,
                 )
-        if not managed_path and isinstance(exc.__cause__, OSError):
+        if (
+            not managed_path
+            and isinstance(exc.__cause__, OSError)
+            and exc.__cause__.errno == errno.ENOENT
+        ):
             label = "pinned authority" if pinned else "authority"
             raise AdmissionError(
                 f"invalid contract authority: missing or unreadable {label} "
