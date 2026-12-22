@@ -12,7 +12,7 @@ import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -154,7 +154,7 @@ class AdmittedCandidate:
 
     @property
     def scope(self) -> frozenset[CoverageCell]:
-        return _result_scope(self.result)
+        return _result_scope(self.result) - self.gaps
 
 
 class _MemoryEventStream:
@@ -217,6 +217,8 @@ class AdmittedWindow:
         missing: set[CoverageCell] = set()
         for cell in requested:
             for index, candidate in enumerate(self.candidates):
+                if cell in candidate.gaps:
+                    continue
                 if cell in candidate.scope:
                     assignments.setdefault(index, set()).add(cell)
                     break
@@ -260,7 +262,23 @@ class AdmittedWindow:
                 raise AdmissionError(
                     f"in-memory admission for capability {self.capability_id!r} cannot be narrowed"
                 )
-            return candidate.result
+            from joseph_dal.memory_batch import MemoryPreflight
+
+            result = candidate.result
+            memory_manifest = dict(result.manifest)
+            memory_manifest["capability_id"] = memory_manifest.get(
+                "capability_id", self.capability_id
+            )
+            memory_manifest["demand"] = _cells(self.demand)
+            memory_manifest["gaps"] = []
+            memory_manifest["status"] = "success"
+            return MemoryPreflight(
+                result.revisions,
+                list(result.journal),
+                memory_manifest,
+                frozenset(),
+                getattr(result, "_rows", ()),
+            )
         result = candidate.result
         manifest_rows = result.manifest.get("revisions", ())
         revisions: list[ScopedRevision[Any]] = []
@@ -280,6 +298,8 @@ class AdmittedWindow:
         }
         manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
         manifest["demand"] = _cells(requested)
+        manifest["gaps"] = []
+        manifest["status"] = "success"
         manifest["revisions"] = rows
         return PreflightResult(tuple(revisions), [], manifest, frozenset())
 
@@ -291,6 +311,8 @@ class AdmittedWindow:
             manifest = {key: value for key, value in base.items() if key != "revisions"}
             manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
             manifest["demand"] = []
+            manifest["gaps"] = []
+            manifest["status"] = "success"
             manifest["revisions"] = []
             return PreflightResult((), [], manifest, frozenset())
         if len(selections) == 1:
@@ -317,6 +339,8 @@ class AdmittedWindow:
         manifest = {key: value for key, value in base_result.manifest.items() if key != "revisions"}
         manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
         manifest["demand"] = _cells(frozenset(requested_union))
+        manifest["gaps"] = []
+        manifest["status"] = "success"
         manifest["revisions"] = rows
         return PreflightResult(tuple(revisions), [], manifest, frozenset())
 
@@ -329,38 +353,45 @@ class AdmittedWindow:
         selections = self._selections(requested)
         return selections[0][0].provider_id, self._combined_result(selections)
 
+    def _validate_memory_read(
+        self,
+        cells: Iterable[CoverageCell] | None,
+        cutoff: datetime | None,
+    ) -> None:
+        if cells is not None:
+            requested = self._check_requested(cells)
+            if requested != self.demand:
+                raise AdmissionError(
+                    f"in-memory admission for capability {self.capability_id!r} cannot be narrowed"
+                )
+        if cutoff is not None and (not isinstance(cutoff, datetime) or cutoff.utcoffset() is None):
+            raise ValueError("cutoff must be timezone-aware")
+        if self.capability_id == "corporate-action" and cutoff is None:
+            raise ValueError("corporate-action reads require an explicit cutoff")
+        if cutoff is not None:
+            availability = self.candidates[0].result.manifest.get("availability")
+            if isinstance(availability, str) and availability.startswith("assumed"):
+                raise ValueError("assumed replay times cannot establish cutoff availability")
+
     def _memory_events(
         self,
         cells: Iterable[CoverageCell] | None = None,
         *,
         cutoff: datetime | None = None,
     ) -> Iterator[tuple[datetime, Any]]:
-        requested = None if cells is None else self._check_requested(cells)
+        self._validate_memory_read(cells, cutoff)
         result = cast(Any, self.candidates[0].result)
         for stamp, row in result.events():
+            if not isinstance(stamp, datetime) or stamp.utcoffset() != timedelta(0):
+                raise ValueError("memory event time must be timezone-aware UTC")
+            if (
+                cutoff is not None
+                and isinstance(row, Mapping)
+                and row.get("availability_basis") == "assumed"
+            ):
+                raise ValueError("assumed replay times cannot establish cutoff availability")
             if cutoff is not None and stamp > cutoff:
                 continue
-            if requested is not None and requested != self.demand:
-                if not isinstance(row, Mapping):
-                    continue
-                raw_day = row.get("day")
-                try:
-                    day = date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
-                except ValueError:
-                    continue
-                symbol = row.get("symbol")
-                raw_interval = row.get("interval")
-                if not any(
-                    cell.day == day
-                    and cell.symbol == symbol
-                    and (
-                        raw_interval is None
-                        or cell.interval is None
-                        or cell.interval == raw_interval
-                    )
-                    for cell in requested
-                ):
-                    continue
             yield stamp, row
 
     def iter_events(
@@ -394,6 +425,7 @@ class AdmittedWindow:
         self, cells: Iterable[CoverageCell] | None = None, *, cutoff: datetime | None = None
     ) -> Stream[Any, Any] | _MemoryEventStream:
         if self.mode == "memory":
+            self._validate_memory_read(cells, cutoff)
             return _MemoryEventStream(self._memory_events(cells, cutoff=cutoff))
         requested = self.scope if cells is None else self._check_requested(cells)
         result = self._combined_result(self._selections(requested))
@@ -428,6 +460,16 @@ class AdmittedWindow:
     @property
     def provider_id(self) -> str:
         return self.candidates[0].provider_id
+
+    @property
+    def providers(self) -> tuple[str, ...]:
+        if not self.candidates:
+            return ()
+        if not self.scope:
+            return (self.candidates[0].provider_id,)
+        return tuple(
+            dict.fromkeys(candidate.provider_id for candidate, _ in self._selections(self.scope))
+        )
 
     @property
     def result(self) -> PreflightResult:
@@ -483,6 +525,34 @@ class CapabilityAdmission:
     @property
     def candidates(self) -> tuple[AdmittedCandidate, ...]:
         return self.window.candidates
+
+    @property
+    def providers(self) -> tuple[str, ...]:
+        return self.window.providers
+
+    def iter_events(
+        self,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Iterator[tuple[datetime, Any]]:
+        return self.window.iter_events(cells, cutoff=cutoff)
+
+    def events(
+        self,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Iterator[Any]:
+        return self.window.events(cells, cutoff=cutoff)
+
+    def stream(
+        self,
+        cells: Iterable[CoverageCell] | None = None,
+        *,
+        cutoff: datetime | None = None,
+    ) -> Stream[Any, Any] | _MemoryEventStream:
+        return self.window.open_stream(cells, cutoff=cutoff)
 
 
 @dataclass(frozen=True)
@@ -576,26 +646,9 @@ def _result_scope(result: PreflightResult) -> frozenset[CoverageCell]:
     cells: set[CoverageCell] = set()
     for item in result.revisions:
         scope = getattr(item, "scope", None)
-        if isinstance(scope, frozenset):
-            cells.update(scope)
-    if cells:
-        return frozenset(cells)
-    raw = result.manifest.get("demand", ())
-    parsed = set()
-    for row in raw:
-        if isinstance(row, Mapping):
-            try:
-                parsed.add(
-                    CoverageCell(
-                        str(row["capability_id"]),
-                        date.fromisoformat(row["day"]) if row.get("day") else None,
-                        row.get("symbol"),
-                        row.get("interval"),
-                    )
-                )
-            except (KeyError, TypeError, ValueError):
-                continue
-    return frozenset(parsed)
+        if isinstance(scope, Iterable) and not isinstance(scope, (str, bytes)):
+            cells.update(cell for cell in scope if isinstance(cell, CoverageCell))
+    return frozenset(cells)
 
 
 def _result_records(result: PreflightResult) -> list[RevisionRecord]:
@@ -965,20 +1018,14 @@ def resolve_authority(
     try:
         before = root.stat(follow_symlinks=False)
     except OSError as exc:
+        label = "pinned authority" if pinned else "authority"
         raise AdmissionError(
-            f"invalid contract authority: missing or unreadable pinned authority at {root} ({exc})"
-        ) from None
-    try:
-        (root / receipt).stat()
-    except OSError as exc:
-        raise AdmissionError(
-            f"invalid contract authority: missing or unreadable pinned authority "
-            f"receipt {root / receipt} ({exc})"
+            f"invalid contract authority: missing or unreadable {label} at {root} ({exc})"
         ) from None
     try:
         revision = admit_receipt_file(root, receipt, expected)
-    except RevisionVerificationError:
-        if managed_path and before is not None:
+    except RevisionVerificationError as exc:
+        if managed_path:
             try:
                 same = os.path.samestat(before, root.stat(follow_symlinks=False))
             except OSError:
@@ -992,6 +1039,12 @@ def resolve_authority(
                     declaration.schema_version,
                     authority_capability,
                 )
+        if not managed_path and isinstance(exc.__cause__, OSError):
+            label = "pinned authority" if pinned else "authority"
+            raise AdmissionError(
+                f"invalid contract authority: missing or unreadable {label} "
+                f"receipt {root / receipt} ({exc})"
+            ) from None
         raise
     if (revision.record.source, revision.record.schema_version) != (
         declaration.source,
@@ -1434,11 +1487,6 @@ def validate_admission_config(
                 "pinned revision"
             )
     market_pins = (revision_map.keys() | manifest_map.keys()) - {authority_capability}
-    if market_pins and cache_dir is not None:
-        conflict = min(market_pins)
-        raise AdmissionError(
-            f"explicit pinned replay for capability {conflict!r} cannot combine with cache_dir"
-        )
     if authority_capability in manifest_map:
         raise AdmissionError(
             f"use revisions to pin capability {authority_capability!r}; "
@@ -1460,6 +1508,19 @@ def validate_admission_config(
             )
     elif authority_capability in source_map and len(source_map[authority_capability]) != 1:
         raise AdmissionError(f"{authority_capability} requires one provider")
+    if market_pins:
+        market_sources = set(source_map) - {authority_capability}
+        missing = sorted(market_sources - market_pins)
+        if missing:
+            raise AdmissionError(
+                "explicit replay requires pins for all sources and no cache_dir: "
+                f"capability {missing[0]!r} has no pinned revision or replay manifest"
+            )
+        if cache_dir is not None:
+            conflict = min(market_pins)
+            raise AdmissionError(
+                f"explicit pinned replay for capability {conflict!r} cannot combine with cache_dir"
+            )
     for capability in revision_map.keys() | manifest_map.keys():
         if capability not in source_map:
             raise AdmissionError(
@@ -1587,11 +1648,18 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             "replay manifests cannot pin authority"
         )
     market_pins = (revision_paths.keys() | manifest_raw.keys()) - {authority_capability}
-    if market_pins and request.cache_dir is not None:
-        conflict = min(market_pins)
-        raise AdmissionError(
-            f"explicit pinned replay for capability {conflict!r} cannot combine with cache_dir"
-        )
+    if market_pins:
+        missing = sorted(set(validated_sources) - {authority_capability} - market_pins)
+        if missing:
+            raise AdmissionError(
+                "explicit replay requires pins for all sources and no cache_dir: "
+                f"capability {missing[0]!r} has no pinned revision or replay manifest"
+            )
+        if request.cache_dir is not None:
+            conflict = min(market_pins)
+            raise AdmissionError(
+                f"explicit pinned replay for capability {conflict!r} cannot combine with cache_dir"
+            )
     for capability in revision_paths.keys() | manifest_raw.keys():
         if len(validated_sources[capability]) != 1:
             raise AdmissionError(
@@ -1671,10 +1739,29 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         if legacy_alias is not None:
             legacy_requested[capability] = legacy_alias
 
+    queued: set[str] = set(normalized_demands)
+    planned_derived_targets: set[str] = set()
+    pending_targets = list(queued)
+    while pending_targets:
+        capability = pending_targets.pop()
+        descriptor = registry.for_capability(capability)
+        context = _context_for(request, capability)
+        for rule in descriptor.policy.derived_demands:
+            enabled = (
+                rule.relation == "catalog_to_observation" and context.project_catalog_to_observation
+            ) or (
+                rule.relation == "catalog_to_future_bar" and context.project_catalog_to_future_bar
+            )
+            if enabled and rule.target_capability_id in validated_sources:
+                planned_derived_targets.add(rule.target_capability_id)
+                if rule.target_capability_id not in queued:
+                    queued.add(rule.target_capability_id)
+                    pending_targets.append(rule.target_capability_id)
+
     required_map: dict[str, frozenset[CoverageCell]] = {}
     for raw_capability, raw_required in (request.required_demands or {}).items():
         canonical = registry.validate(raw_capability)
-        if canonical not in normalized_demands:
+        if canonical not in normalized_demands and canonical not in queued:
             raise AdmissionError(
                 f"required demand for capability {canonical!r} has no matching demand"
             )
@@ -1700,12 +1787,13 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             required_cells.add(cell)
         if not required_cells:
             raise AdmissionError(f"required demand for capability {canonical!r} is empty")
-        outside = required_cells - normalized_demands[canonical]
-        if outside:
-            raise AdmissionError(
-                f"required demand for capability {canonical!r} is outside its demand: "
-                f"{len(outside)} cells"
-            )
+        if canonical not in planned_derived_targets:
+            outside = required_cells - normalized_demands.get(canonical, frozenset())
+            if outside:
+                raise AdmissionError(
+                    f"required demand for capability {canonical!r} is outside its demand: "
+                    f"{len(outside)} cells"
+                )
         required_map[canonical] = frozenset(required_cells)
 
     # 2. Resolve replay manifests and configured independent expected records.
@@ -1850,18 +1938,6 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             resolved_expected.setdefault(authority_capability, effective_expected)
 
     # 5. Order capabilities so declared source->derived-target projections run first.
-    queued: set[str] = set(normalized_demands)
-    for capability in list(queued):
-        descriptor = registry.for_capability(capability)
-        context = _context_for(request, capability)
-        for rule in descriptor.policy.derived_demands:
-            enabled = (
-                rule.relation == "catalog_to_observation" and context.project_catalog_to_observation
-            ) or (
-                rule.relation == "catalog_to_future_bar" and context.project_catalog_to_future_bar
-            )
-            if enabled and rule.target_capability_id in validated_sources:
-                queued.add(rule.target_capability_id)
     ordered: list[str] = []
     visiting: set[str] = set()
     visited: set[str] = set()
@@ -1972,6 +2048,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     primary_provider = selected
                     candidates.append(AdmittedCandidate(selected, result, frozenset(result.gaps)))
                 else:
+                    empty_fallback: AdmittedCandidate | None = None
                     for provider_id in provider_ids:
                         provider_flags = effective_flags[capability, provider_id]
                         selected, result = select_preflight(
@@ -2001,20 +2078,30 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                                 f"capability {capability!r}: invalid partial admission result"
                             )
                         candidate = AdmittedCandidate(selected, result, gaps)
-                        if not any(
-                            candidate.scope <= requested - previous.gaps for previous in candidates
-                        ):
-                            candidates.append(candidate)
+                        if candidate.scope:
+                            if not any(
+                                candidate.scope <= requested - previous.gaps
+                                for previous in candidates
+                            ):
+                                candidates.append(candidate)
+                            empty_fallback = None
+                        elif empty_fallback is None:
+                            # Keep an empty acquisition only as a fallback after all
+                            # providers are tried; it never establishes coverage.
+                            empty_fallback = candidate
                         if not gaps:
                             break
                     if not candidates:
-                        candidates.append(
-                            AdmittedCandidate(
-                                provider_ids[0],
-                                PreflightResult((), [], {"revisions": []}),
-                                requested,
+                        if empty_fallback is not None:
+                            candidates.append(empty_fallback)
+                        else:
+                            candidates.append(
+                                AdmittedCandidate(
+                                    provider_ids[0],
+                                    PreflightResult((), [], {"revisions": []}),
+                                    requested,
+                                )
                             )
-                        )
             else:
                 selected, result = select_preflight(
                     requested,
@@ -2056,6 +2143,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 ) from None
             raise AdmissionError(f"capability {capability!r}: {message}") from exc
 
+        primary_provider = candidates[0].provider_id
         primary_registration = request.providers[primary_provider]
         primary_result = candidates[0].result
         _validate_candidate_result(
@@ -2095,14 +2183,6 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             schema_version=schema_version,
             context=context,
         )
-        provenance = _provenance(
-            capability,
-            primary_provider,
-            primary_result,
-            source=source_name,
-            expected_record=expected_record,
-            mode=mode,
-        )
         if context.scope is not None:
             if any(cell.capability_id != capability for cell in context.scope):
                 raise AdmissionError(
@@ -2114,12 +2194,10 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     f"capability {capability!r}: declared selector scope is not admitted: "
                     f"{len(missing_scope)} missing cells"
                 )
-        selector_meta = _selector_metadata(context)
-        if selector_meta:
-            provenance["selector"] = selector_meta
+        provenance = window.provenance_for()
         capabilities[capability] = CapabilityAdmission(
             capability,
-            primary_provider,
+            window.provider_id,
             window,
             MappingProxyType(provenance),
             context,
@@ -2151,11 +2229,12 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 f"insufficient coverage for capability {canonical!r}: "
                 f"{len(requested_required)} missing cells"
             ) from GapError(requested_required)
-        missing = requested_required - admitted_window.scope
-        if missing:
+        missing_required = requested_required - admitted_window.scope
+        if missing_required:
             raise AdmissionError(
-                f"insufficient coverage for capability {canonical!r}: {len(missing)} missing cells"
-            ) from GapError(missing)
+                f"insufficient coverage for capability {canonical!r}: "
+                f"{len(missing_required)} missing cells"
+            ) from GapError(missing_required)
     return AdmissionResult(
         capabilities=capabilities,
         windows=windows,

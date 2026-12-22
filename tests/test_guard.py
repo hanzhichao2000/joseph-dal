@@ -114,7 +114,7 @@ def provider_probes(text):
 
 # Reviewed literal probes on non-provider objects, scoped to the host module.
 NON_PROVIDER_PROBES = {
-    "admission.py": {"close", "record", "revision", "scope"},
+    "admission.py": {"_rows", "close", "record", "revision", "scope"},
     "batch.py": {"DAL_PROVIDERS", "__dataclass_params__", "declaration", "field", "rows"},
     "daily.py": {
         "DAL_PROVIDERS",

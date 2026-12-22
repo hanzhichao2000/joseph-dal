@@ -1062,6 +1062,8 @@ def test_allow_partial_windows_and_pinned_scoped_reads(tmp_path: Path) -> None:
     assert selected.manifest["schema_version"] == "1"
     assert selected.manifest["status"] == result.capability(capability).result.manifest["status"]
     assert "host_counters" in selected.manifest
+    assert selected.manifest["gaps"] == []
+    assert selected.manifest["status"] == "success"
 
     partial_provider = _file_provider("partial", capability, [first])
     partial_root = tmp_path / "partial-root"
@@ -1078,7 +1080,10 @@ def test_allow_partial_windows_and_pinned_scoped_reads(tmp_path: Path) -> None:
     )
     partial_window = partial.window(capability)
     assert partial_window.gaps == frozenset({second[0]})
-    assert partial_window.select({first[0]}).revisions[0].scope == frozenset({first[0]})
+    partial_selected = partial_window.select({first[0]})
+    assert partial_selected.revisions[0].scope == frozenset({first[0]})
+    assert partial_selected.manifest["gaps"] == []
+    assert partial_selected.manifest["status"] == "success"
     with pytest.raises(AdmissionError, match="insufficient coverage for capability 'spot-bar'"):
         partial_window.select({second[0]})
     with pytest.raises(AdmissionError, match="insufficient coverage for capability 'spot-bar'"):
@@ -1122,6 +1127,16 @@ def test_partial_cached_window_selects_across_provider_candidates(tmp_path: Path
     assert window.scoped({second[0]})[0] == "two"
     combined = window.select({first[0], second[0]})
     assert len(combined.revisions) == 2
+    combined_by_scope = window.scoped({first[0], second[0]})
+    assert combined_by_scope[0] == "one"
+    assert combined_by_scope[1].manifest["demand"] == [
+        {"capability_id": capability, "day": DAY.isoformat(), "symbol": "X"},
+        {"capability_id": capability, "day": NEXT.isoformat(), "symbol": "X"},
+    ]
+    assert combined_by_scope[1].manifest["gaps"] == []
+    assert combined_by_scope[1].manifest["status"] == "success"
+    assert window.result.manifest["gaps"] == []
+    assert window.result.manifest["status"] == "success"
     assert len(window.result.revisions) == 2
     events = list(window.events())
     assert [event["day"] for event in events] == [DAY.isoformat(), NEXT.isoformat()]
@@ -1139,6 +1154,13 @@ def test_partial_cached_window_selects_across_provider_candidates(tmp_path: Path
         "one",
         "two",
     }
+    scoped_provenance = window.provenance_for({first[0], second[0]})
+    assert combined_by_scope[0] == scoped_provenance["provider"] == "one"
+    assert scoped_provenance["providers"] == ["one", "two"]
+    admitted = result.capability(capability)
+    assert admitted.provider_id == admitted.provenance["provider"] == "one"
+    assert admitted.providers == window.providers == ("one", "two")
+    assert dict(admitted.provenance) == window.provenance_for()
     required = admit_capabilities(
         _request(
             tmp_path,
@@ -1922,8 +1944,6 @@ def test_uncached_source_mixing_and_cache_dir_boundaries(tmp_path: Path) -> None
     cached_cell = _spot_event()[0]
     cached_event = _spot_event()
     cached_provider = _file_provider("cached", cached_capability, [cached_event])
-    cached_root = tmp_path / "cached"
-    _event_revision(cached_root, cached_capability, [cached_event])
     uncached_cell = CoverageCell(uncached_capability, DAY, "X")
     uncached_provider = _file_provider(
         "uncached",
@@ -1939,7 +1959,6 @@ def test_uncached_source_mixing_and_cache_dir_boundaries(tmp_path: Path) -> None
             uncached_capability: ["uncached"],
         },
         {"cached": cached_provider, "uncached": uncached_provider},
-        revisions={cached_capability: [cached_root]},
     )
     with pytest.raises(AdmissionError, match="cannot mix cached and uncached"):
         admit_capabilities(mixed)
@@ -2635,3 +2654,301 @@ def test_required_demand_validation_precedes_data_access(tmp_path: Path) -> None
                 required_demands={"mystery": {outside}},
             )
         )
+
+
+def test_empty_partial_candidates_report_gaps_not_full_coverage(tmp_path: Path) -> None:
+    capability = "spot-bar"
+    event = _spot_event()
+    cell = event[0]
+    provider = _file_provider("empty", capability, [event])
+    empty_cache = tmp_path / "empty-cache"
+    partial = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {cell}},
+            {capability: ["empty"]},
+            {"empty": provider},
+            cache_dir=empty_cache,
+            allow_partial=True,
+        )
+    )
+    window = partial.window(capability)
+    assert window.scope == frozenset()
+    assert window.gaps == frozenset({cell})
+    assert list(window.events()) == []
+    with pytest.raises(AdmissionError, match="insufficient coverage for capability 'spot-bar'"):
+        window.select({cell})
+    with pytest.raises(AdmissionError, match="insufficient coverage for capability 'spot-bar'"):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                {capability: {cell}},
+                {capability: ["empty"]},
+                {"empty": provider},
+                cache_dir=empty_cache,
+                allow_partial=True,
+                required_demands={capability: {cell}},
+            )
+        )
+
+    empty_provider = _file_provider("empty-pin", capability, [])
+    root = tmp_path / "empty-root"
+    _event_revision(root, capability, [])
+    pinned_partial = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {cell}},
+            {capability: ["empty-pin"]},
+            {"empty-pin": empty_provider},
+            revisions={capability: [root]},
+            allow_partial=True,
+        )
+    )
+    pinned_window = pinned_partial.window(capability)
+    assert pinned_window.scope == frozenset()
+    assert pinned_window.gaps == frozenset({cell})
+    assert list(pinned_window.events()) == []
+    with pytest.raises(AdmissionError, match="insufficient coverage for capability 'spot-bar'"):
+        pinned_window.select({cell})
+    with pytest.raises(AdmissionError, match="insufficient coverage for capability 'spot-bar'"):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                {capability: {cell}},
+                {capability: ["empty-pin"]},
+                {"empty-pin": empty_provider},
+                revisions={capability: [root]},
+                allow_partial=True,
+                required_demands={capability: {cell}},
+            )
+        )
+
+
+def test_empty_partial_candidate_does_not_shadow_later_provider(
+    tmp_path: Path,
+) -> None:
+    capability = "spot-bar"
+    event = _spot_event()
+    cell = event[0]
+    cache = tmp_path / "cache"
+    namespace = cache / ("provider-" + sha256(b"two").hexdigest())
+    _event_revision(namespace / "revision", capability, [event], revision_id="two")
+    empty_provider = _file_provider("empty", capability, [event])
+    provider_two = _file_provider("two", capability, [event])
+    result = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {cell}},
+            {capability: ["empty", "two"]},
+            {"empty": empty_provider, "two": provider_two},
+            cache_dir=cache,
+            allow_partial=True,
+            required_demands={capability: {cell}},
+        )
+    )
+    admitted = result.capability(capability)
+    assert admitted.provider_id == "two"
+    assert admitted.scope == frozenset({cell})
+    assert admitted.gaps == frozenset()
+    assert [row["day"] for row in admitted.events()] == [DAY.isoformat()]
+
+
+def test_config_boundary_requires_pins_for_all_sources(tmp_path: Path) -> None:
+    sources = {"spot-bar": ["spot"], "future-bar": ["fut"]}
+    with pytest.raises(
+        ValueError,
+        match="explicit replay requires pins for all sources and no cache_dir.*future-bar",
+    ):
+        validate_admission_config(
+            sources=sources,
+            revisions={"spot-bar": [tmp_path / "spot-revision"]},
+        )
+    validate_admission_config(
+        sources=sources,
+        revisions={
+            "spot-bar": [tmp_path / "spot-revision"],
+            "future-bar": [tmp_path / "future-revision"],
+        },
+    )
+    with pytest.raises(ValueError, match="explicit pinned replay for capability .*cache_dir"):
+        validate_admission_config(
+            sources=sources,
+            revisions={
+                "spot-bar": [tmp_path / "spot-revision"],
+                "future-bar": [tmp_path / "future-revision"],
+            },
+            cache_dir=tmp_path / "cache",
+        )
+    spot_provider = _file_provider("spot", "spot-bar", [_spot_event()])
+    future_cell = CoverageCell("future-bar", DAY, "IF2401")
+    future_provider = _file_provider("fut", "future-bar", [(future_cell, STAMP, {"close": 1.0})])
+    with pytest.raises(
+        AdmissionError,
+        match="explicit replay requires pins for all sources and no cache_dir.*future-bar",
+    ):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                {"spot-bar": {_spot_event()[0]}},
+                sources,
+                {"spot": spot_provider, "fut": future_provider},
+                revisions={"spot-bar": [tmp_path / "spot-revision"]},
+            )
+        )
+
+
+def test_required_demands_accept_derived_projection_targets(tmp_path: Path) -> None:
+    catalog_cap = "future-contract-catalog"
+    observation_cap = "contract-observation"
+    catalog_cell = CoverageCell(catalog_cap, DAY, "CFFEX.IF")
+    catalog_event = (
+        catalog_cell,
+        STAMP,
+        {
+            "day": DAY.isoformat(),
+            "symbol": "CFFEX.IF2502",
+            "product": "CFFEX.IF",
+            "listing_date": "2024-01-01",
+            "maturity_date": "2025-02-21",
+        },
+    )
+    catalog_provider = _file_provider("catalog", catalog_cap, [catalog_event])
+    catalog_root = tmp_path / "catalog"
+    _event_revision(catalog_root, catalog_cap, [catalog_event])
+    observation_cell = CoverageCell(observation_cap, DAY, "CFFEX.IF2502")
+    observation_event = (observation_cell, STAMP, {"close": 3.0})
+    observation_provider = _file_provider("observation", observation_cap, [observation_event])
+    observation_root = tmp_path / "observation"
+    _event_revision(observation_root, observation_cap, [observation_event])
+
+    def request(required: CoverageCell) -> AdmissionRequest:
+        return _request(
+            tmp_path,
+            {catalog_cap: {catalog_cell}},
+            {catalog_cap: ["catalog"], observation_cap: ["observation"]},
+            {"catalog": catalog_provider, "observation": observation_provider},
+            revisions={
+                catalog_cap: [catalog_root],
+                observation_cap: [observation_root],
+            },
+            context=AdmissionContext(project_catalog_to_observation=True),
+            required_demands={observation_cap: {required}},
+        )
+
+    result = admit_capabilities(request(observation_cell))
+    assert result.capability(observation_cap).scope == frozenset({observation_cell})
+    missing = CoverageCell(observation_cap, NEXT, "CFFEX.IF2599")
+    with pytest.raises(
+        AdmissionError, match="insufficient coverage for capability 'contract-observation'"
+    ):
+        admit_capabilities(request(missing))
+
+
+def test_resolve_authority_managed_missing_receipt_and_env_wording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capability = "future-bar"
+    event = (
+        CoverageCell(capability, DAY, "IF2401"),
+        STAMP,
+        {"day": DAY.isoformat(), "symbol": "IF2401", "close": 3.0},
+    )
+    source_root = tmp_path / "source"
+    source_record = _event_revision(source_root, capability, [event])
+    cache = tmp_path / "cache"
+    namespace = cache / ("provider-" + sha256(b"authority").hexdigest())
+    managed_root = namespace / "authority-managed"
+    managed_record = _authority_revision(managed_root, [source_record])
+    mark_managed(
+        managed_root,
+        "receipt.json",
+        managed_record,
+        (managed_root.stat().st_dev, managed_root.stat().st_ino),
+    )
+    (managed_root / "receipt.json").unlink()
+    authority_provider = _file_provider(
+        "authority", "future-contract-authority", [], source="authority"
+    )
+    monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", f"{namespace.name}/authority-managed")
+    with pytest.raises(RevisionVerificationError):
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            cache_dir=cache,
+        )
+    assert not managed_root.exists()
+    env_root = cache / "env-no-receipt"
+    env_root.mkdir()
+    monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", "env-no-receipt")
+    with pytest.raises(AdmissionError, match="missing or unreadable authority receipt") as exc:
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            cache_dir=cache,
+        )
+    assert "pinned" not in str(exc.value)
+    monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", "missing-env-root")
+    with pytest.raises(AdmissionError, match="missing or unreadable authority at") as missing:
+        resolve_authority(
+            sources={"future-contract-authority": ["authority"]},
+            providers={"authority": authority_provider},
+            cache_dir=cache,
+        )
+    assert "pinned" not in str(missing.value)
+
+
+def test_memory_scoped_reads_and_cutoff_share_stream_rules(tmp_path: Path) -> None:
+    capability = "spot-bar"
+    declaration = CapabilityDeclaration(
+        capability_id=capability,
+        schema_version="1",
+        source="fixture",
+        history_mode="by_date",
+    )
+    _declaration = declaration
+    first, second = _spot_event(DAY), _spot_event(NEXT)
+    cells = {first[0], second[0]}
+
+    class AssumedSource:
+        provider_id = "assumed"
+        declaration = _declaration
+        availability = "assumed_session_close"
+
+        def rows(self, demand: frozenset[CoverageCell]) -> Any:
+            for requested in demand:
+                stamp = datetime.combine(requested.day, datetime.min.time(), UTC)
+                yield requested, stamp, {"close": 1.0}
+
+    class AssumedProvider:
+        provider_id = "assumed"
+        transports = ("live",)
+        cache_default = False
+        memory_batch = True
+        capabilities = (_declaration,)
+
+        def memory_sources(self, capability: str, settings: dict[str, Any]) -> Any:
+            return AssumedSource()
+
+    module = ModuleType("assumed_memory_fixture")
+    module.DAL_PROVIDERS = {"assumed": AssumedProvider}
+    provider = discover_batch_providers([module])["assumed"]
+    result = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: cells},
+            {capability: ["assumed"]},
+            {"assumed": provider},
+        )
+    )
+    admitted = result.capability(capability)
+    assert [row["close"] for row in admitted.events()] == [1.0, 1.0]
+    with pytest.raises(AdmissionError, match="cannot be narrowed"):
+        list(result.events(capability, {first[0]}))
+    with pytest.raises(AdmissionError, match="cannot be narrowed"):
+        result.window(capability).select({first[0]})
+    with pytest.raises(ValueError, match="cutoff must be timezone-aware"):
+        result.window(capability).open_stream(cutoff=datetime(2024, 1, 2, 7))
+    with pytest.raises(
+        ValueError, match="assumed replay times cannot establish cutoff availability"
+    ):
+        result.window(capability).open_stream(cutoff=datetime(2024, 1, 2, 8, tzinfo=UTC))
