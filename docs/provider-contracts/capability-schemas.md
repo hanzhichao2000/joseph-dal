@@ -29,6 +29,24 @@ exchange-qualified symbol as its instrument identity and adds no asset-type dime
 (`futures_bars`, `research-decision-clock`, `research-futures-day`). New configuration,
 demand or provider-declaration validation rejects them as unsupported.
 
+## Historical identifiers and migration
+
+These mappings are scoped to the listed scenarios, not generic aliases. Historical
+read adaptation applies only to verified pinned revisions and preserves the original
+receipt identity. New declarations use the canonical capability and any required
+interval explicitly.
+
+| Historical identifier → canonical capability | Scope and consumer evidence | Verification entry |
+| --- | --- | --- |
+| `trading_calendar` → `trading-calendar` | Historical CNE calendar read adaptation; CNE `rows.trading_calendar` consumes admitted revisions. | `tests/test_cnequity_preflight_integration.py`; `providers/cnequity/tests/test_daily_rows.py` |
+| `contract-day` → `future-bar` | Contract daily-bar migration only; current consumer evidence unverified. | Registry: `src/joseph_dal/schemas.py`; consumer verification entry unverified. |
+| `index-bars-5m` → `spot-bar-minute`, interval 5 | Index five-minute migration; current consumer evidence unverified. | Registry interval: `src/joseph_dal/schemas.py`; consumer verification entry unverified. |
+| `contract-bars-5m` → `future-bar-minute`, interval 5 | Contract five-minute migration; current consumer evidence unverified. | Registry interval: `src/joseph_dal/schemas.py`; consumer verification entry unverified. |
+
+Retirement of `futures_bars` above applies to new declarations, not to the
+availability of historical reads. iFinD
+`publish_series` is an operation outside the capability vocabulary.
+
 These capabilities represent distinct facts, including distinct instrument and time scopes;
 overlapping field names alone do not make one a view of another. Derived view-only
 needs use projections. The table describes the capability, not the evidence supplied by every provider.
