@@ -128,7 +128,9 @@ class UniverseItem(BaseModel):
     def validate_symbol(cls, value: str) -> str:
         exchange, suffix = validate_symbol_contract(value)
         if exchange == Exchange.UNKNOWN or not suffix or any(ch.isspace() for ch in value):
-            raise ValueError("invalid symbol")
+            raise ValueError(
+                "symbol requires a known exchange, a nonblank suffix and no whitespace"
+            )
         return value
 
 
@@ -155,9 +157,15 @@ class UniverseSymbolsConfig(BaseModel):
         symbols = [item.symbol for item in self.symbols]
         if len(set(symbols)) != len(symbols):
             raise ValueError("duplicate Universe symbol")
-        products = [_product(symbol) for symbol in symbols]
-        if not self.allow_duplicate_products and len(set(products)) != len(products):
-            raise ValueError("duplicate futures product")
+        by_product: dict[str, str] = {}
+        for symbol in symbols:
+            product = _product(symbol)
+            if not self.allow_duplicate_products and product in by_product:
+                raise ValueError(
+                    f"duplicate futures product {product} in universe.symbols: "
+                    f"{by_product[product]} and {symbol}"
+                )
+            by_product[product] = symbol
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("duplicate Universe plugin activation")
         if self.filters.keys() - set(self.plugins) - {"futures", "spot"}:
@@ -174,11 +182,13 @@ class UniverseSymbolsConfig(BaseModel):
                 if key in options:
                     value = options[key]
                     if key == "min_sessions_before_expiry" and type(value) is not int:
-                        raise ValueError("min_sessions_before_expiry must be an integer")
+                        raise ValueError(
+                            "min_sessions_before_expiry must be a non-negative integer"
+                        )
                     if (
                         type(value) not in (int, float)
                         or value < 0
                         or (type(value) is float and not isfinite(value))
                     ):
-                        raise ValueError(f"{key} must be non-negative and finite")
+                        raise ValueError(f"{key} must be a non-negative number")
         return self

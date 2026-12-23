@@ -120,6 +120,66 @@ def test_declaration_metadata_and_validation():
     )
 
 
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (
+            {"symbols": [{"symbol": "UNKNOWN.x"}]},
+            "symbol requires a known exchange, a nonblank suffix and no whitespace",
+        ),
+        (
+            {"symbols": [{"symbol": "SHFE.rb@1"}, {"symbol": "SHFE.rb@2"}]},
+            "duplicate futures product SHFE.rb in universe.symbols: SHFE.rb@1 and SHFE.rb@2",
+        ),
+        (
+            {"symbols": [{"symbol": "SHFE.rb@1"}, {"symbol": "SHFE.rb@1"}]},
+            "duplicate Universe symbol",
+        ),
+        (
+            {"symbols": [{"symbol": "SHFE.rb@1"}], "plugins": ["x", "x"]},
+            "duplicate Universe plugin activation",
+        ),
+        (
+            {"symbols": [{"symbol": "SHFE.rb@1"}], "filters": {"x": {}}},
+            "filters require an activated Universe plugin",
+        ),
+        (
+            {"symbols": [{"symbol": "SHFE.rb@1"}], "filters": {"spot": {"x": 1}}},
+            "filters.spot is not implemented",
+        ),
+        (
+            {
+                "symbols": [{"symbol": "SHFE.rb@1"}],
+                "filters": {"futures": {"min_sessions_before_expiry": 1.5}},
+            },
+            "min_sessions_before_expiry must be a non-negative integer",
+        ),
+        (
+            {
+                "symbols": [{"symbol": "SHFE.rb@1"}],
+                "filters": {"futures": {"min_sessions_before_expiry": -1}},
+            },
+            "min_sessions_before_expiry must be a non-negative number",
+        ),
+        *[
+            (
+                {"symbols": [{"symbol": "SHFE.rb@1"}], "filters": {"futures": {key: -1}}},
+                f"{key} must be a non-negative number",
+            )
+            for key in ("min_volume", "min_open_interest", "min_days_before_expiry")
+        ],
+    ],
+)
+def test_declaration_validation_messages_match_consumer(data, message):
+    from pydantic import ValidationError
+
+    from joseph_dal import UniverseSymbolsConfig
+
+    with pytest.raises(ValidationError) as exc:
+        UniverseSymbolsConfig.model_validate(data)
+    assert str(exc.value.errors()[0]["ctx"]["error"]) == message
+
+
 def test_ranked_open_interest_matches_core_at_expiry_boundary_and_ties():
     from joseph_dal._selection import select
 
