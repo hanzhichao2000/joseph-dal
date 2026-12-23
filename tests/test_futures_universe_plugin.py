@@ -318,3 +318,48 @@ def test_plugin_default_turnover_equals_close_volume(resolve):
         resolve("$1", rows).contract == resolve("$1", rows, turnover="close_volume").contract == "B"
     )
     assert isinstance(resolve("$1", rows, turnover="reported"), DataError)
+
+
+def test_cross_path_previous_session_cutoff_and_missing_input(resolve):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from joseph_dal._selection import select
+    from joseph_dal.ranked_futures import (
+        Contract,
+        ContractBar,
+        MarketDay,
+        RankedFuturesError,
+        _rank,
+    )
+
+    rows = [row("A", date(2024, 2, 1), 10, 1), row("B", date(2024, 3, 1), 5, 1)]
+    future = dict(rows[1], trading_date=T, open_interest=100)
+    result = resolve("%1", [*rows, future])
+    core = select(rows, T, "%", 1, {})
+    roster = tuple(Contract(r["symbol"], r["listing_date"], r["maturity_date"]) for r in rows)
+    bars = tuple(
+        ContractBar(
+            r["symbol"],
+            PREVIOUS,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            CUTOFF - timedelta(days=1),
+            "a" * 64,
+            open_interest=r["open_interest"],
+        )
+        for r in rows
+    )
+    cutoff = CUTOFF - timedelta(days=1)
+    market = MarketDay("CFFEX.IF", PREVIOUS, cutoff, roster, cutoff, "b" * 64, bars)
+    assert result.contract == _rank(market, 1, 0).symbol == core["symbol"] == "A"
+    missing = [dict(rows[0]), {k: v for k, v in rows[1].items() if k != "open_interest"}]
+    assert isinstance(resolve("%1", missing), DataError)
+    with pytest.raises(KeyError):
+        select(missing, T, "%", 1, {})
+    with pytest.raises(RankedFuturesError, match="missing_bar"):
+        _rank(replace(market, bars=bars[:1]), 1, 0)
