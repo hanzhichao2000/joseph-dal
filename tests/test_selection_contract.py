@@ -55,6 +55,16 @@ def test_open_interest_excludes_boundary_and_breaks_tie_by_maturity():
     assert decision.ir is not None
 
 
+@pytest.mark.parametrize("basis", [None, "estimated"])
+def test_core_reported_turnover_requires_explicit_basis(basis):
+    from joseph_dal._selection import select
+
+    day = date(2024, 1, 5)
+    rows = [{"symbol": "A", "maturity_date": day, "amount": 10, "amount_basis": basis}]
+    with pytest.raises(ValueError, match="invalid_amount_basis"):
+        select(rows, day, "$", 1, {"turnover": "reported"})
+
+
 def test_reported_turnover_requires_explicit_basis():
     day = date(2024, 1, 5)
     cutoff = datetime(2024, 1, 5, 18, tzinfo=UTC)
@@ -108,3 +118,24 @@ def test_declaration_metadata_and_validation():
             "filters": {"external": {}},
         }
     )
+
+
+def test_ranked_open_interest_matches_core_at_expiry_boundary_and_ties():
+    from joseph_dal._selection import select
+
+    day = date(2024, 1, 5)
+    cutoff = datetime(2024, 1, 5, 18, tzinfo=UTC)
+    contracts = tuple(
+        Contract(s, day, day + timedelta(days=n)) for s, n in (("X", 10), ("B", 11), ("A", 11))
+    )
+    bars = tuple(
+        ContractBar(c.symbol, day, 1, 1, 1, 1, 1, 1, cutoff, "a" * 64, open_interest=10)
+        for c in contracts
+    )
+    market = MarketDay("P", day, cutoff, contracts, cutoff, "b" * 64, bars)
+    rows = [
+        {"symbol": c.symbol, "maturity_date": c.expiry, "open_interest": b.open_interest}
+        for c, b in zip(contracts, bars, strict=True)
+    ]
+    winner = select(rows, day, "%", 1, {"min_days_before_expiry": 10})
+    assert _rank(market, 1, 10).symbol == winner["symbol"] == "A"

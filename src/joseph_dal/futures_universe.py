@@ -316,8 +316,8 @@ class FuturesUniverseFilter:
                 field_data = observations.get(symbol, {}).get(field)
                 if not isinstance(field_data, dict):
                     return error("missing or invalid " + field)
-                if field == "amount" and field_data.get("basis") != "vendor_reported":
-                    return error("missing or invalid amount")
+                if field == "amount":
+                    row["amount_basis"] = field_data.get("basis")
                 known_at = field_data.get("known_at")
                 value = field_data.get("value")
                 if (
@@ -344,6 +344,10 @@ class FuturesUniverseFilter:
                 winner = select(eligible, day, marker, rank, config)
                 if winner is None:
                     return NormalNull("requested rank unavailable", receipt)
-        except (ArithmeticError, ValueError):
+        except ValueError as exc:
+            if exc.args and exc.args[0] == "invalid_amount_basis":
+                return error("missing or invalid amount")
+            return error("invalid ranking inputs")
+        except ArithmeticError:
             return error("invalid ranking inputs")
         return Resolved(_consumer_symbol(winner["symbol"]), receipt)

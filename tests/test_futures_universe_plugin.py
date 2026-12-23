@@ -28,7 +28,13 @@ def row(symbol, maturity, oi, volume, close=1):
 
 @pytest.fixture
 def resolve(tmp_path):
+    count = 0
+
     def call(rule, rows, **kwargs):
+        nonlocal count
+        count += 1
+        path = tmp_path / str(count)
+        path.mkdir()
         plugin = import_module("joseph_dal.futures_universe").FuturesUniverseFilter()
         options = kwargs.pop("inputs", {})
         current = [r for r in rows if r["trading_date"] == PREVIOUS]
@@ -40,11 +46,11 @@ def resolve(tmp_path):
             for r in current
         ]
         complete = options.get("complete", True)
-        inputs = {"catalog": admitted(tmp_path, catalog, complete), "cutoff": CUTOFF}
+        inputs = {"catalog": admitted(path, catalog, complete), "cutoff": CUTOFF}
         if "calendar" in options:
             inputs["calendar"] = options["calendar"]
         if current:
-            inputs["observations"] = observations_for_rows(tmp_path, rows)
+            inputs["observations"] = observations_for_rows(path, rows)
         if options.get("missing_catalog"):
             inputs.pop("catalog")
         return plugin.resolve(T, PREVIOUS, inputs, "CFFEX.IF" + rule, "instance", kwargs)
@@ -273,3 +279,42 @@ def test_selection_receipt_ir_preserves_rule(resolve):
     assert isinstance(result, Resolved)
     assert result.receipt.rule == "%1"
     assert result.receipt.ir is not None
+
+
+@pytest.mark.parametrize("selector", ["A@01", "A@-1", "A@1x", "@1", "A%1$2", "A\t%1"])
+def test_malformed_selector_like_inputs(selector):
+    from joseph_dal import is_selector, parse_selector
+
+    assert not is_selector(selector)
+    with pytest.raises(ValueError):
+        parse_selector(selector)
+
+
+def test_plugin_core_equivalence_for_eligibility_ties_and_far_leg(resolve):
+    from joseph_dal._selection import select
+
+    rows = [
+        row("X", date(2024, 1, 5), 100, 0),
+        row("B", date(2024, 1, 6), 10, 0),
+        row("A", date(2024, 1, 6), 10, 0),
+        row("C", date(2024, 2, 2), 1, 0),
+    ]
+    config = {"min_days_before_expiry": 2}
+    result = resolve("%1", rows, **config)
+    assert result.contract == select(rows, T, "%", 1, config)["symbol"] == "A"
+    assert result.receipt.rule == "%1" and result.receipt.ir is not None
+    far_config = dict(config, target_days=30, tolerance_days=2, min_gap_days=1)
+    near = select(rows, T, "@", 1, far_config)
+    far = select(rows, T, "@", 1, far_config, near["maturity_date"])
+    assert resolve("@2", rows, **far_config).contract == far["symbol"] == "C"
+
+
+def test_plugin_default_turnover_equals_close_volume(resolve):
+    rows = [
+        dict(row("A", date(2024, 2, 1), 1, 1, 1), amount=50),
+        dict(row("B", date(2024, 3, 1), 1, 2, 1), amount=1, amount_basis="estimated"),
+    ]
+    assert (
+        resolve("$1", rows).contract == resolve("$1", rows, turnover="close_volume").contract == "B"
+    )
+    assert isinstance(resolve("$1", rows, turnover="reported"), DataError)

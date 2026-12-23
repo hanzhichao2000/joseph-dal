@@ -209,8 +209,6 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
             raise RankedFuturesError(day, "duplicate_bar", bar.symbol)
         _check_source(market, bar.source_digest, bar.known_at, bar.symbol)
         _check_value(bar, "amount", market.cutoff)
-        if open_interest_min_days is None and bar.amount_basis != "vendor_reported":
-            raise RankedFuturesError(day, "invalid_amount_basis", bar.symbol, "amount_basis")
         bars[bar.symbol] = bar
     missing = roster.keys() - bars.keys()
     if missing:
@@ -273,9 +271,22 @@ def _by_amount(day: date, bars: Mapping[str, ContractBar], rank: int) -> Contrac
         raise RankedFuturesError(day, "missing_rank")
 
     rows = [
-        {"symbol": bar.symbol, "maturity_date": day, "amount": bar.amount} for bar in bars.values()
+        {
+            "symbol": bar.symbol,
+            "maturity_date": day,
+            "amount": bar.amount,
+            "amount_basis": bar.amount_basis,
+        }
+        for bar in bars.values()
     ]
-    winner = select(rows, day, "$", rank, {"turnover": "reported"})
+    try:
+        winner = select(rows, day, "$", rank, {"turnover": "reported"})
+    except ValueError as exc:
+        if exc.args and exc.args[0] == "invalid_amount_basis":
+            raise RankedFuturesError(
+                day, "invalid_amount_basis", exc.args[1], "amount_basis"
+            ) from exc
+        raise
     assert winner is not None
     selected = bars[winner["symbol"]]
     if sum(bar.amount == selected.amount for bar in bars.values()) > 1:

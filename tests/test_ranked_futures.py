@@ -893,3 +893,26 @@ def test_point_in_time_window_retains_validated_mapping_digest():
     )
     assert result.contract_mappings[FRI] is mapping
     assert result.contract_mappings[FRI].source_digest == "b" * 64
+
+
+def test_ranked_core_equivalence_and_reference_expiry():
+    from joseph_dal._selection import select
+
+    data = market(amounts=(200, 300, 100), closes=(100, 150, 110), roster=(NEAR, FAR, THIRD))
+    decision = rank_turnover(data, 1)
+    rows = [
+        {
+            "symbol": c.symbol,
+            "maturity_date": c.expiry,
+            "amount": b.amount,
+            "amount_basis": b.amount_basis,
+        }
+        for c, b in zip(data.roster, data.bars, strict=True)
+    ]
+    assert select(rows, data.day, "$", 1, {"turnover": "reported"})["symbol"] == decision.symbol
+    assert decision.ir is not None and decision.rule == "reported_turnover_v1"
+    config = {"target_days": 86, "tolerance_days": 5, "min_gap_days": 1}
+    core = select(rows, data.day, "@", 1, config, decision.expiry)
+    assert ranked_futures.far_leg(decision, **config).symbol == core["symbol"] == "A3"
+    with pytest.raises(RankedFuturesError, match="missing_bar"):
+        rank_turnover(replace(data, bars=data.bars[:-1]), 1)

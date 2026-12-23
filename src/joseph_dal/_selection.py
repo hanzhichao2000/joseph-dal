@@ -75,6 +75,10 @@ def select(
     if marker == "%":
         eligible = order_scores(eligible, [r["open_interest"] for r in eligible])
     elif marker in "$*":
+        if config.get("turnover") == "reported":
+            for row in eligible:
+                if row.get("amount_basis") != "vendor_reported":
+                    raise ValueError("invalid_amount_basis", row["symbol"])
         amounts = [
             r["amount"] if config.get("turnover") == "reported" else r["close"] * r["volume"]
             for r in eligible
