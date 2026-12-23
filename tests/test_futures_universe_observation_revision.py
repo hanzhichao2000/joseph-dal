@@ -56,7 +56,15 @@ def observations_for_rows(tmp_path, rows):
             "symbol": row["symbol"],
             "trading_date": row.get("trading_date", PREV).isoformat(),
             **{
-                key: {"value": row[key], "known_at": row["known_at"].isoformat()}
+                key: {
+                    "value": row[key],
+                    "known_at": row["known_at"].isoformat(),
+                    **(
+                        {"basis": row["amount_basis"]}
+                        if key == "amount" and "amount_basis" in row
+                        else {}
+                    ),
+                }
                 for key in ("open_interest", "volume", "close", "amount")
                 if key in row
             },

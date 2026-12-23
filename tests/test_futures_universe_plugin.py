@@ -28,7 +28,13 @@ def row(symbol, maturity, oi, volume, close=1):
 
 @pytest.fixture
 def resolve(tmp_path):
+    count = 0
+
     def call(rule, rows, **kwargs):
+        nonlocal count
+        count += 1
+        path = tmp_path / str(count)
+        path.mkdir()
         plugin = import_module("joseph_dal.futures_universe").FuturesUniverseFilter()
         options = kwargs.pop("inputs", {})
         current = [r for r in rows if r["trading_date"] == PREVIOUS]
@@ -40,11 +46,11 @@ def resolve(tmp_path):
             for r in current
         ]
         complete = options.get("complete", True)
-        inputs = {"catalog": admitted(tmp_path, catalog, complete), "cutoff": CUTOFF}
+        inputs = {"catalog": admitted(path, catalog, complete), "cutoff": CUTOFF}
         if "calendar" in options:
             inputs["calendar"] = options["calendar"]
         if current:
-            inputs["observations"] = observations_for_rows(tmp_path, rows)
+            inputs["observations"] = observations_for_rows(path, rows)
         if options.get("missing_catalog"):
             inputs.pop("catalog")
         return plugin.resolve(T, PREVIOUS, inputs, "CFFEX.IF" + rule, "instance", kwargs)
@@ -177,19 +183,11 @@ def test_nth_expansion_keeps_product_case_and_fixed_demand_separate():
             require_filter({"futures": plugin}, selector)
 
 
-@pytest.mark.parametrize(("turnover", "expected"), [("reported", "A"), ("close_volume", "B")])
-def test_turnover_metric_is_explicit(resolve, turnover, expected):
-    a = dict(row("A", date(2024, 2, 1), 10, 1, 2), amount=50)
-    b = dict(row("B", date(2024, 3, 1), 10, 5, 2), amount=20)
-    result = resolve("$1", [a, b], turnover=turnover)
-    assert result.contract == expected
-    assert ("turnover", turnover) in result.receipt.filters
-
-
-def test_missing_reported_amount_must_not_fall_back_to_proxy(resolve):
-    result = resolve("*1", [row("A", date(2024, 2, 1), 10, 1)], turnover="reported")
+@pytest.mark.parametrize("turnover", ["reported", "close_volume"])
+def test_turnover_option_is_retired(resolve, turnover):
+    result = resolve("$1", [row("A", date(2024, 2, 1), 10, 1)], turnover=turnover)
     assert isinstance(result, DataError)
-    assert "amount" in result.cause
+    assert "turnover" in result.cause and "removed" in result.cause
 
 
 def test_tied_rank_two_is_deterministic(resolve):
@@ -256,3 +254,93 @@ def test_distinct_aliases_cannot_fill_two_ranks(resolve, rule):
         for k, code in enumerate(("IF2401.CFE", "CFFEX.IF2401"), 1)
     ]
     assert isinstance(resolve(rule, rows), DataError)
+
+
+def test_selection_receipt_ir_preserves_rule(resolve):
+    result = resolve("%1", [row("A", date(2024, 2, 1), 10, 1)])
+    assert isinstance(result, Resolved)
+    assert result.receipt.rule == "%1"
+    assert result.receipt.ir is not None
+
+
+@pytest.mark.parametrize("selector", ["A@01", "A@-1", "A@1x", "@1", "A%1$2", "A\t%1"])
+def test_malformed_selector_like_inputs(selector):
+    from joseph_dal import is_selector, parse_selector
+
+    assert not is_selector(selector)
+    with pytest.raises(ValueError):
+        parse_selector(selector)
+
+
+def test_plugin_core_equivalence_for_eligibility_ties_and_far_leg(resolve):
+    from joseph_dal._selection import select
+
+    rows = [
+        row("X", date(2024, 1, 5), 100, 0),
+        row("B", date(2024, 1, 6), 10, 0),
+        row("A", date(2024, 1, 6), 10, 0),
+        row("C", date(2024, 2, 2), 1, 0),
+    ]
+    config = {"min_days_before_expiry": 2}
+    result = resolve("%1", rows, **config)
+    assert result.contract == select(rows, T, "%", 1, config)["symbol"] == "A"
+    assert result.receipt.rule == "%1" and result.receipt.ir is not None
+    far_config = dict(config, target_days=30, tolerance_days=2, min_gap_days=1)
+    near = select(rows, T, "@", 1, far_config)
+    far = select(rows, T, "@", 1, far_config, near["maturity_date"])
+    assert resolve("@2", rows, **far_config).contract == far["symbol"] == "C"
+
+
+def test_plugin_default_turnover_equals_close_volume(resolve):
+    rows = [
+        dict(row("A", date(2024, 2, 1), 1, 1, 1), amount=50),
+        dict(row("B", date(2024, 3, 1), 1, 2, 1), amount=1, amount_basis="estimated"),
+    ]
+    result = resolve("$1", rows)
+    assert result.contract == "B"
+    assert all(key != "turnover" for key, _ in result.receipt.filters)
+
+
+def test_cross_path_previous_session_cutoff_and_missing_input(resolve):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from joseph_dal._selection import select
+    from joseph_dal.ranked_futures import (
+        Contract,
+        ContractBar,
+        MarketDay,
+        RankedFuturesError,
+        _rank,
+    )
+
+    rows = [row("A", date(2024, 2, 1), 10, 1), row("B", date(2024, 3, 1), 5, 1)]
+    future = dict(rows[1], trading_date=T, open_interest=100)
+    result = resolve("%1", [*rows, future])
+    core = select(rows, T, "%", 1, {})
+    roster = tuple(Contract(r["symbol"], r["listing_date"], r["maturity_date"]) for r in rows)
+    bars = tuple(
+        ContractBar(
+            r["symbol"],
+            PREVIOUS,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            CUTOFF - timedelta(days=1),
+            "a" * 64,
+            open_interest=r["open_interest"],
+        )
+        for r in rows
+    )
+    cutoff = CUTOFF - timedelta(days=1)
+    market = MarketDay("CFFEX.IF", PREVIOUS, cutoff, roster, cutoff, "b" * 64, bars)
+    assert result.contract == _rank(market, 1, 0).symbol == core["symbol"] == "A"
+    missing = [dict(rows[0]), {k: v for k, v in rows[1].items() if k != "open_interest"}]
+    assert isinstance(resolve("%1", missing), DataError)
+    with pytest.raises(KeyError):
+        select(missing, T, "%", 1, {})
+    with pytest.raises(RankedFuturesError, match="missing_bar"):
+        _rank(replace(market, bars=bars[:1]), 1, 0)

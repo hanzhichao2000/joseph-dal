@@ -51,7 +51,7 @@ src/joseph_dal/__init__.py
 src/joseph_dal/_cache_index.py
 src/joseph_dal/_cache_store.py
 src/joseph_dal/_futures_market.py
-src/joseph_dal/_futures_selection.py
+src/joseph_dal/_selection.py
 src/joseph_dal/admission.py
 src/joseph_dal/batch.py
 src/joseph_dal/cache_policy.py
@@ -183,6 +183,7 @@ tests/test_row_provider.py
 tests/test_row_registration.py
 tests/test_row_store.py
 tests/test_schema_gate.py
+tests/test_selection_contract.py
 tests/test_shared_schemas.py
 tests/test_streaming.py
 tests/test_transport.py

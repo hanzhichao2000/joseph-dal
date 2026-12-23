@@ -174,7 +174,7 @@ be used as earlier signals. This operation does no provider discovery or publica
 
 ## Universe filter prototype
 
-The built-in futures filter must be explicitly activated with `activate_filters(["futures"])`. External filters remain discoverable through entry points. A retired futures distribution entry point is ignored when left installed; remove that distribution when upgrading. Existing receipts retain their recorded filter versions. Its `expand` accepts actual
+The built-in futures filter must be explicitly activated with `activate_filters(["futures"])`. External filters remain discoverable through entry points. The retired `joseph-dal-universe-futures` distribution must be uninstalled before upgrading; an installed copy now collides with the built-in filter. Existing receipts retain their recorded filter versions. Its `expand` accepts actual
 previous trading sessions and returns catalog `CoverageCell` demand; `observation_demand` derives
 candidate cells from an admitted complete catalog. `preflight_demands` groups cells by capability
 and delegates each group to `select_preflight`. Each capability's manifest and journal are stored in
@@ -210,9 +210,10 @@ provided, otherwise the declared literal suffixes. Exactly one owner must match.
 
 Ties use earlier maturity then symbol. This differs from the strict
 `rank_turnover` function, which rejects a tie at the requested rank.
-`$N` and `*N` record the effective `turnover` filter. The default
-`close_volume` uses close times volume. Set `turnover: reported` to require
-the previous session's `amount` observation with its own `known_at`.
+`$N` and `*N` use the previous session close times volume as turnover. The
+`turnover` configuration option has been removed; remove it from existing settings.
+The `UniverseItem` and `UniverseSymbolsConfig` models validate declarations;
+`parse_selector` parses ranked selectors.
 Incomplete evidence gives `DataError`. Insufficient eligible contracts
 in a verified complete roster give `NormalNull`, never a lower rank.
 

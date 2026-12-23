@@ -67,6 +67,7 @@ class Receipt:
     previous_day: date
     cutoff: datetime
     plugin_version: str
+    ir: Any = None
 
 
 @dataclass(frozen=True)
@@ -260,17 +261,6 @@ def activate_filters(names: list[str]) -> dict[str, Any]:
         if name == "futures":
             from joseph_dal.futures_universe import FuturesUniverseFilter
 
-            # Ignore only the retired distribution entry point; other collisions fail.
-            matches = [
-                entry
-                for entry in matches
-                if not (
-                    getattr(entry, "value", None)
-                    == "joseph_dal_universe_futures:FuturesUniverseFilter"
-                    and getattr(getattr(entry, "dist", None), "metadata", {}).get("Name")
-                    == "joseph-dal-universe-futures"
-                )
-            ]
             if matches:
                 raise ValueError(f"Universe plugin {name!r} missing or duplicated")
             factory = FuturesUniverseFilter

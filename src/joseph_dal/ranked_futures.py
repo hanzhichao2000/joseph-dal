@@ -11,9 +11,9 @@ from datetime import UTC, date, datetime
 from itertools import pairwise
 from math import isfinite
 from re import compile
-from typing import Literal
+from typing import Any, Literal
 
-from joseph_dal._futures_selection import active, order_scores
+from joseph_dal._selection import Selection, active, select
 
 _DIGEST = compile("[0-9a-f]{64}")
 _BarValues = tuple[float, float, float, float, float, float]
@@ -31,7 +31,7 @@ class Contract:
 
 @dataclass(frozen=True)
 class ContractBar:
-    """One physical daily observation. Amount is the reported turnover."""
+    """One physical daily observation including raw amount."""
 
     symbol: str
     day: date
@@ -45,7 +45,6 @@ class ContractBar:
     source_digest: str
     open_interest: float | None = None
     availability: Mapping[str, datetime | None] | None = None
-    amount_basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -72,7 +71,8 @@ class Decision:
     roster_known_at: datetime
     roster: tuple[Contract, ...]
     evidence: tuple[ContractBar, ...]
-    rule: str = "reported_turnover_v1"
+    rule: str = "turnover_close_volume_v1"
+    ir: Selection | None = None
 
 
 @dataclass(frozen=True)
@@ -179,7 +179,7 @@ def _roster(market: MarketDay) -> dict[str, Contract]:
 
 
 def rank_turnover(market: MarketDay, rank: int) -> Decision:
-    """Select rank 1 or 2 by descending reported amount, without a tie-break."""
+    """Select rank 1 or 2 by descending close times volume, without a tie-break."""
 
     return _rank(market, rank, None)
 
@@ -208,8 +208,6 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
             raise RankedFuturesError(day, "duplicate_bar", bar.symbol)
         _check_source(market, bar.source_digest, bar.known_at, bar.symbol)
         _check_value(bar, "amount", market.cutoff)
-        if open_interest_min_days is None and bar.amount_basis not in (None, "vendor_reported"):
-            raise RankedFuturesError(day, "invalid_amount_basis", bar.symbol, "amount_basis")
         bars[bar.symbol] = bar
     missing = roster.keys() - bars.keys()
     if missing:
@@ -217,22 +215,54 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
     if open_interest_min_days is not None:
         if type(open_interest_min_days) is not int or open_interest_min_days < 0:
             raise ValueError("expected nonnegative open_interest_min_days")
-        eligible = []
-        for symbol, bar in bars.items():
-            if (roster[symbol].expiry - day).days >= open_interest_min_days:
-                _check_value(bar, "open_interest", market.cutoff)
-                assert bar.open_interest is not None
-                eligible.append((symbol, bar.open_interest))
-        if len(eligible) < rank:
+        candidates = [
+            {
+                "symbol": symbol,
+                "maturity_date": roster[symbol].expiry,
+                "open_interest": bar.open_interest,
+            }
+            for symbol, bar in bars.items()
+        ]
+        winner = select(
+            candidates,
+            day,
+            "%",
+            rank,
+            {"min_days_before_expiry": open_interest_min_days},
+            validate=lambda row: _check_value(bars[row["symbol"]], "open_interest", market.cutoff),
+        )
+        if winner is None:
             raise RankedFuturesError(day, "missing_rank")
-        eligible.sort(key=lambda item: item[0])
-        ordered = order_scores(eligible, [item[1] for item in eligible])
-        selected = bars[ordered[rank - 1][0]]
+        selected = bars[winner["symbol"]]
         _check_close(selected, traded=True, cutoff=market.cutoff)
         rule = f"open_interest_min_days_{open_interest_min_days}_symbol_v1"
     else:
-        selected = _by_amount(day, bars, rank)
-        rule = "reported_turnover_v1"
+        rows = [
+            {
+                "symbol": symbol,
+                "maturity_date": roster[symbol].expiry,
+                "close": bar.close,
+                "volume": bar.volume,
+            }
+            for symbol, bar in bars.items()
+        ]
+
+        def validate_turnover(row: dict[str, Any]) -> None:
+            for field in ("close", "volume"):
+                _check_value(bars[row["symbol"]], field, market.cutoff)
+
+        try:
+            winner = select(rows, day, "$", rank, {}, reject_ties=True, validate=validate_turnover)
+        except ValueError as exc:
+            if str(exc) == "tied_rank":
+                raise RankedFuturesError(day, "tied_rank", field="amount") from exc
+            if str(exc) == "invalid turnover":
+                raise RankedFuturesError(day, "invalid_field", field="turnover") from exc
+            raise
+        if winner is None:
+            raise RankedFuturesError(day, "missing_rank")
+        selected = bars[winner["symbol"]]
+        rule = "turnover_close_volume_v1"
     for field in ("open", "high", "low", "close", "volume"):
         _check_value(selected, field, market.cutoff)
     return Decision(
@@ -248,18 +278,19 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
         tuple(roster[symbol] for symbol in sorted(roster)),
         tuple(bars[symbol] for symbol in sorted(bars)),
         rule,
+        Selection(
+            market.product,
+            (("min_days_before_expiry", open_interest_min_days),)
+            if open_interest_min_days is not None
+            else (),
+            (
+                "open_interest" if open_interest_min_days is not None else "turnover_close_volume",
+                "descending",
+                "maturity_symbol",
+            ),
+            f"point({rank})",
+        ),
     )
-
-
-def _by_amount(day: date, bars: Mapping[str, ContractBar], rank: int) -> ContractBar:
-    if len(bars) < rank:
-        raise RankedFuturesError(day, "missing_rank")
-
-    candidates = list(bars.values())
-    selected = order_scores(candidates, [bar.amount for bar in candidates])[rank - 1]
-    if sum(bar.amount == selected.amount for bar in bars.values()) > 1:
-        raise RankedFuturesError(day, "tied_rank", field="amount")
-    return selected
 
 
 def far_leg(
@@ -274,16 +305,25 @@ def far_leg(
         or min_gap_days == 0
     ):
         raise ValueError("expected nonnegative day limits and a positive maturity gap")
-    candidates = []
-    for contract in decision.roster:
-        gap = (contract.expiry - decision.expiry).days
-        distance = abs((contract.expiry - decision.day).days - target_days)
-        if gap >= min_gap_days and distance <= tolerance_days:
-            candidates.append((distance, contract.symbol))
-    if not candidates:
+    candidates = [
+        {"symbol": contract.symbol, "maturity_date": contract.expiry}
+        for contract in decision.roster
+    ]
+    winner = select(
+        candidates,
+        decision.day,
+        "@",
+        1,
+        {
+            "target_days": target_days,
+            "tolerance_days": tolerance_days,
+            "min_gap_days": min_gap_days,
+        },
+        decision.expiry,
+    )
+    if winner is None:
         return None
-    _, symbol = min(candidates)
-    bar = next(row for row in decision.evidence if row.symbol == symbol)
+    bar = next(row for row in decision.evidence if row.symbol == winner["symbol"])
     _check_close(bar, traded=True, cutoff=decision.cutoff)
     return bar
 
@@ -299,9 +339,9 @@ def _check_close(bar: ContractBar, *, traded: bool, cutoff: datetime | None = No
 
 
 def _main_bridge(previous: Decision, current: Decision) -> Roll:
-    # A unique second rank guarantees exactly one candidate with a higher amount.
-    prior_main = max(previous.evidence, key=lambda bar: bar.amount)
-    today_main = max(current.evidence, key=lambda bar: bar.amount)
+    # A unique second rank guarantees exactly one candidate with higher turnover.
+    prior_main = max(previous.evidence, key=lambda bar: bar.close * bar.volume)
+    today_main = max(current.evidence, key=lambda bar: bar.close * bar.volume)
     if prior_main.symbol != today_main.symbol:
         raise RankedFuturesError(current.day, "missing_overlap", current.symbol, "main_symbol")
     old, new = previous.bar, current.bar

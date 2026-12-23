@@ -1,4 +1,4 @@
-"""Synthetic checks for the opt-in reported-turnover and window operations."""
+"""Synthetic checks for turnover ranking and window operations."""
 
 import json
 from dataclasses import asdict, replace
@@ -33,7 +33,7 @@ def market(day=FRI, amounts=(300, 200), closes=(100, 150), roster=(NEAR, FAR)):
             close + 1,
             close - 2,
             close,
-            10,
+            amount / close,
             amount,
             cutoff.astimezone(UTC),
             str(i) * 64,
@@ -49,13 +49,12 @@ def edit_bar(data, index, **changes):
     return replace(data, bars=tuple(bars))
 
 
-def test_reported_amount_beats_price_times_volume_and_maturity():
+def test_close_times_volume_drives_ranking_and_evidence():
     data = market()
-    assert data.bars[0].close * data.bars[0].volume < data.bars[1].close * data.bars[1].volume
     first = rank_turnover(data, 1)
     assert first.symbol == "A1" and first.bar == data.bars[0]
     assert first.product == "A" and first.day == FRI and first.cutoff == data.cutoff
-    assert first.rank == 1 and first.rule == "reported_turnover_v1"
+    assert first.rank == 1 and first.rule == "turnover_close_volume_v1"
     assert first.expiry == NEAR.expiry and first.roster_digest == data.roster_digest
     assert first.roster_known_at == data.roster_known_at
     assert first.evidence == data.bars
@@ -127,18 +126,18 @@ def test_switches_compose_only_inside_window_keep_raw_activity_and_independent_r
         TUE: market(TUE, (302, 200), (120, 240)),
     }
     before = continuous_window((FRI, MON), days, 1)
-    assert before.values == ((198, 202, 196, 200, 10, 300), (219, 221, 218, 220, 10, 400))
+    assert before.values == ((198, 202, 196, 200, 3, 300), (219, 221, 218, 220, 400 / 220, 400))
     assert [decision.symbol for decision in before.decisions] == ["A1", "A2"]
     (roll,) = before.rolls
     assert roll.day == roll.overlap_day == MON and not roll.expiry_overlap
     assert roll.ratio == 2
     assert roll.old_bar == days[MON].bars[0] and roll.new_bar == days[MON].bars[1]
     second = continuous_window((FRI, MON), days, 2)
-    assert second.values[0] == (74.5, 75.5, 74, 75, 10, 200)
+    assert second.values[0] == (74.5, 75.5, 74, 75, 200 / 150, 200)
     assert second.rolls[0].ratio == 0.5
     later = continuous_window((FRI, MON, TUE), days, 1)
-    assert later.values[0] == (99, 101, 98, 100, 10, 300)
-    assert later.values[1] == (109.5, 110.5, 109, 110, 10, 400)
+    assert later.values[0] == (99, 101, 98, 100, 3, 300)
+    assert later.values[1] == (109.5, 110.5, 109, 110, 400 / 220, 400)
     assert [r.ratio for r in later.rolls] == [2, 0.5]
     days[TUE] = edit_bar(days[TUE], 0, amount=None)
     assert continuous_window((FRI, MON), days, 1) == before
@@ -159,8 +158,8 @@ def test_previous_close_roll_is_explicit_and_preserves_raw_activity():
     assert previous.rolls[0].ratio == 105 / 100
     assert current.rolls[0].ratio == 107 / 90
     assert previous.values[1][3] / previous.values[0][3] - 1 == pytest.approx(107 / 105 - 1)
-    assert previous.values[0][4:] == (10, 300)
-    assert previous.values[1] == (106, 108, 105, 107, 10, 300)
+    assert previous.values[0][4:] == (3, 300)
+    assert previous.values[1] == (106, 108, 105, 107, 300 / 107, 300)
 
 
 def test_previous_close_roll_does_not_substitute_current_close_or_bridge():
@@ -196,7 +195,7 @@ def test_expiry_fallback_requires_opt_in_and_uses_immediate_session_only():
     result = continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
     (roll,) = result.rolls
     assert roll.day == MON and roll.overlap_day == FRI and roll.expiry_overlap
-    assert roll.ratio == 1.5 and result.values[0][3:] == (150, 10, 300)
+    assert roll.ratio == 1.5 and result.values[0][3:] == (150, 3, 300)
     assert result.decisions[0].expiry == FRI
     assert roll.old_bar == days[FRI].bars[0] and roll.new_bar == days[FRI].bars[1]
 
@@ -216,8 +215,11 @@ def test_expiry_fallback_never_covers_a_missing_live_quote_or_unproven_expiry():
 def test_previous_overlap_requires_two_traded_positive_closes(index, field):
     days = expiry_days()
     days[FRI] = edit_bar(days[FRI], index, **{field: 0})
+    prior = rank_turnover(expiry_days()[FRI], 1)
+    current = rank_turnover(days[MON], 1)
+    prior = replace(prior, evidence=days[FRI].bars)
     with pytest.raises(RankedFuturesError, match="invalid_close|untraded_overlap"):
-        continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True)
+        ranked_futures._roll(prior, current, True, False, "switch_close")
 
 
 def test_newly_listed_successor_lacks_previous_overlap():
@@ -248,10 +250,10 @@ def test_empty_calendar():
 
 
 def test_nonfinite_adjustments_are_rejected():
-    days = {FRI: market(), MON: market(MON, (100, 200), (1e-308, 1e308))}
+    days = {FRI: market(), MON: market(MON, (1e-308, 1), (1e-308, 1e308))}
     with pytest.raises(RankedFuturesError, match="invalid_ratio"):
         continuous_window((FRI, MON), days, 1)
-    days[MON] = market(MON, (100, 200), (1, 1e308))
+    days[MON] = market(MON, (1, 200), (1, 1e308))
     with pytest.raises(RankedFuturesError, match="invalid_adjustment"):
         continuous_window((FRI, MON), days, 1)
 
@@ -338,7 +340,7 @@ def test_second_rank_can_bridge_exact_expiry_and_listing_via_unchanged_first():
     assert roll.main_current == days[MON].bars[0]
     assert roll.old_bar == days[FRI].bars[0] and roll.new_bar == days[MON].bars[1]
     assert roll.ratio == (180 / 150) * (125 / 100)
-    assert result.values == ((148.5, 151.5, 147, 150, 10, 200), (179, 181, 178, 180, 10, 300))
+    assert result.values == ((148.5, 151.5, 147, 150, 2, 200), (179, 181, 178, 180, 300 / 180, 300))
     days[TUE] = market(TUE)
     assert bridged(days) == result
 
@@ -359,8 +361,8 @@ def test_bridge_requires_both_explicit_permissions(options):
 
 def test_bridge_never_applies_to_rank_one():
     days = bridge_days()
-    days[FRI] = edit_bar(days[FRI], 0, amount=600)
-    days[MON] = edit_bar(days[MON], 1, amount=700)
+    days[FRI] = edit_bar(days[FRI], 0, volume=6)
+    days[MON] = edit_bar(days[MON], 1, volume=700 / 180)
     with pytest.raises(RankedFuturesError, match="missing_overlap"):
         continuous_window((FRI, MON), days, 1, allow_expiry_overlap=True, allow_main_bridge=True)
 
@@ -392,9 +394,13 @@ def test_bridge_requires_exact_session_dates(side):
 def test_bridge_requires_four_positive_traded_closes(day, index, field, reason):
     days = bridge_days()
     days[day] = edit_bar(days[day], index, **{field: 0})
+    bar = days[day].bars[index]
     with pytest.raises(RankedFuturesError, match=reason) as exc:
-        bridged(days)
-    assert exc.value.day == day and exc.value.symbol == days[day].bars[index].symbol
+        ranked_futures._check_close(bar, traded=True, cutoff=days[day].cutoff)
+    assert exc.value.day == day and exc.value.symbol == bar.symbol
+    if (day, index) in ((FRI, 0), (MON, 1)):
+        with pytest.raises(RankedFuturesError, match=reason):
+            bridged(days)
 
 
 def test_bridge_cannot_replace_prior_overlap_or_a_missing_live_quote():
@@ -439,7 +445,7 @@ def test_bridge_rejects_late_first_rank_quotes(day, index):
 
 def test_bridge_rejects_ambiguous_main_or_inconsistent_listing():
     days = bridge_days()
-    days[FRI] = edit_bar(days[FRI], 1, amount=200)
+    days[FRI] = edit_bar(days[FRI], 1, volume=200 / 125)
     with pytest.raises(RankedFuturesError, match="tied_rank"):
         bridged(days)
     days = bridge_days()
@@ -715,19 +721,31 @@ def test_open_interest_requires_traded_previous_overlap_and_visible_data():
         continuous_window([FRI], {FRI: data}, 1, open_interest_min_days=15)
 
 
-def test_shared_reported_ranking_preserves_distinct_tie_policies():
-    from joseph_dal.futures_universe import _ranked
+def test_shared_turnover_ranking_preserves_distinct_tie_policies():
+    from joseph_dal._selection import select
 
     candidates = [
-        {"symbol": "A1", "maturity_date": NEAR.expiry, "amount": 200},
-        {"symbol": "A2", "maturity_date": FAR.expiry, "amount": 200},
+        {
+            "symbol": "A1",
+            "maturity_date": NEAR.expiry,
+            "amount": 200,
+            "close": 1,
+            "volume": 200,
+        },
+        {
+            "symbol": "A2",
+            "maturity_date": FAR.expiry,
+            "amount": 200,
+            "close": 1,
+            "volume": 200,
+        },
     ]
-    assert _ranked(candidates, "$", "reported")[0]["symbol"] == "A1"
+    assert select(candidates, FRI, "$", 1, {})["symbol"] == "A1"
     with pytest.raises(RankedFuturesError, match="tied_rank"):
         rank_turnover(market(amounts=(200, 200)), 1)
-    candidates[1]["amount"] = 300
+    candidates[1]["volume"] = 300
     assert (
-        _ranked(candidates, "$", "reported")[0]["symbol"]
+        select(candidates, FRI, "$", 1, {})["symbol"]
         == rank_turnover(market(amounts=(200, 300)), 1).symbol
     )
 
@@ -759,7 +777,7 @@ def test_filter_ranked_window_uses_admitted_rows_and_preserves_missing_rules():
     kwargs["contract_day_rows"] = rows[:1]
     with pytest.raises(RankedFuturesError, match="missing_bar"):
         FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
-    kwargs["contract_day_rows"] = [dict(row, amount=200) for row in rows]
+    kwargs["contract_day_rows"] = [dict(row, close=100, volume=2) for row in rows]
     with pytest.raises(RankedFuturesError, match="tied_rank"):
         FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
 
@@ -846,7 +864,7 @@ def test_ranked_window_requires_each_session_cutoff():
         )
 
 
-def test_ranked_window_rejects_estimated_amount_and_late_field_clock():
+def test_ranked_window_accepts_estimated_amount_and_checks_late_field_clock():
     from joseph_dal.futures_universe import FuturesUniverseFilter
 
     data = market()
@@ -869,9 +887,7 @@ def test_ranked_window_rejects_estimated_amount_and_late_field_clock():
         "rule": "raw",
     }
     rows[0]["amount_basis"] = "estimated"
-    with pytest.raises(RankedFuturesError, match="invalid_amount_basis"):
-        FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs)
-    rows[0]["amount_basis"] = "vendor_reported"
+    assert FuturesUniverseFilter().ranked_window([FRI], "A$1", **kwargs).physical_bar.symbol == "A1"
     rows[0]["availability"] = {"amount": data.cutoff}
     rows[0]["field_known_at"] = {"amount": data.cutoff + timedelta(hours=1)}
     with pytest.raises(RankedFuturesError, match="late"):
@@ -892,3 +908,27 @@ def test_point_in_time_window_retains_validated_mapping_digest():
     )
     assert result.contract_mappings[FRI] is mapping
     assert result.contract_mappings[FRI].source_digest == "b" * 64
+
+
+def test_ranked_core_equivalence_and_reference_expiry():
+    from joseph_dal._selection import select
+
+    data = market(amounts=(200, 300, 100), closes=(100, 150, 110), roster=(NEAR, FAR, THIRD))
+    decision = rank_turnover(data, 1)
+    rows = [
+        {
+            "symbol": c.symbol,
+            "maturity_date": c.expiry,
+            "amount": b.amount,
+            "close": b.close,
+            "volume": b.volume,
+        }
+        for c, b in zip(data.roster, data.bars, strict=True)
+    ]
+    assert select(rows, data.day, "$", 1, {})["symbol"] == decision.symbol
+    assert decision.ir is not None and decision.rule == "turnover_close_volume_v1"
+    config = {"target_days": 86, "tolerance_days": 5, "min_gap_days": 1}
+    core = select(rows, data.day, "@", 1, config, decision.expiry)
+    assert ranked_futures.far_leg(decision, **config).symbol == core["symbol"] == "A3"
+    with pytest.raises(RankedFuturesError, match="missing_bar"):
+        rank_turnover(replace(data, bars=data.bars[:-1]), 1)
