@@ -174,7 +174,7 @@ be used as earlier signals. This operation does no provider discovery or publica
 
 ## Universe filter prototype
 
-The built-in futures filter must be explicitly activated with `activate_filters(["futures"])`. External filters remain discoverable through entry points. Existing receipts retain their recorded filter versions. Its `expand` accepts actual
+The built-in futures filter must be explicitly activated with `activate_filters(["futures"])`. External filters remain discoverable through entry points. The retired `joseph-dal-universe-futures` distribution must be uninstalled before upgrading; an installed copy now collides with the built-in filter. Existing receipts retain their recorded filter versions. Its `expand` accepts actual
 previous trading sessions and returns catalog `CoverageCell` demand; `observation_demand` derives
 candidate cells from an admitted complete catalog. `preflight_demands` groups cells by capability
 and delegates each group to `select_preflight`. Each capability's manifest and journal are stored in
