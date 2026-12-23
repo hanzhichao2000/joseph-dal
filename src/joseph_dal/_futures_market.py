@@ -144,7 +144,6 @@ def _build_market_inputs(
                         else _digest(row),
                         open_interest=cast(Any, row.get("open_interest")),
                         availability=_field_clocks(row),
-                        amount_basis=cast(Any, row.get("amount_basis")),
                     )
                 )
             bars.sort(key=lambda bar: bar.symbol)

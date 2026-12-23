@@ -210,11 +210,10 @@ provided, otherwise the declared literal suffixes. Exactly one owner must match.
 
 Ties use earlier maturity then symbol. This differs from the strict
 `rank_turnover` function, which rejects a tie at the requested rank.
-`$N` and `*N` record the effective `turnover` filter. The default
-`close_volume` uses close times volume. Set `turnover: reported` to require
-the previous session's `amount` observation with its own `known_at` and
-`basis` set to `vendor_reported`. The `UniverseItem` and `UniverseSymbolsConfig`
-models validate declarations; `parse_selector` parses ranked selectors.
+`$N` and `*N` use the previous session close times volume as turnover. The
+`turnover` configuration option has been removed; remove it from existing settings.
+The `UniverseItem` and `UniverseSymbolsConfig` models validate declarations;
+`parse_selector` parses ranked selectors.
 Incomplete evidence gives `DataError`. Insufficient eligible contracts
 in a verified complete roster give `NormalNull`, never a lower rank.
 

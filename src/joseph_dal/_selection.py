@@ -1,6 +1,7 @@
 """Pure futures selection primitives."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from math import isfinite
@@ -47,7 +48,12 @@ def select(
     rank: int,
     config: dict[str, Any],
     reference: date | None = None,
+    *,
+    reject_ties: bool = False,
+    validate: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any] | None:
+    if "turnover" in config:
+        raise ValueError("turnover configuration has been removed; use close times volume")
     eligible = [
         r
         for r in rows
@@ -72,17 +78,15 @@ def select(
             key=lambda r: (abs((r["maturity_date"] - day).days - target), r["symbol"]),
             default=None,
         )
+    if rank > len(eligible):
+        return None
+    if validate is not None:
+        for row in eligible:
+            validate(row)
     if marker == "%":
         eligible = order_scores(eligible, [r["open_interest"] for r in eligible])
     elif marker in "$*":
-        if config.get("turnover") == "reported":
-            for row in eligible:
-                if row.get("amount_basis") != "vendor_reported":
-                    raise ValueError("invalid_amount_basis", row["symbol"])
-        amounts = [
-            r["amount"] if config.get("turnover") == "reported" else r["close"] * r["volume"]
-            for r in eligible
-        ]
+        amounts = [r["close"] * r["volume"] for r in eligible]
         if not all(map(isfinite, amounts)):
             raise ValueError("invalid turnover")
         scores = amounts
@@ -94,7 +98,9 @@ def select(
                 for o, a in zip(oi, amounts)
             ]
         eligible = order_scores(eligible, scores)
-    return eligible[rank - 1] if rank <= len(eligible) else None
+        if reject_ties and scores.count(sorted(scores, reverse=True)[rank - 1]) > 1:
+            raise ValueError("tied_rank")
+    return eligible[rank - 1]
 
 
 _NAME = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
@@ -175,6 +181,8 @@ class UniverseSymbolsConfig(BaseModel):
         if self.filters.get("spot"):
             raise ValueError("filters.spot is not implemented")
         for options in self.filters.values():
+            if "turnover" in options:
+                raise ValueError("turnover configuration has been removed; use close times volume")
             for key in (
                 "min_volume",
                 "min_open_interest",

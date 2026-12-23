@@ -44,7 +44,6 @@ def test_open_interest_excludes_boundary_and_breaks_tie_by_maturity():
             cutoff,
             "a" * 64,
             open_interest=10,
-            amount_basis="vendor_reported",
         )
         for c in contracts
     )
@@ -55,35 +54,52 @@ def test_open_interest_excludes_boundary_and_breaks_tie_by_maturity():
     assert decision.ir is not None
 
 
-@pytest.mark.parametrize("basis", [None, "estimated"])
-def test_core_reported_turnover_requires_explicit_basis(basis):
+@pytest.mark.parametrize("turnover", ["reported", "close_volume"])
+def test_retired_turnover_option_rejected(turnover):
+    from pydantic import ValidationError
+
+    from joseph_dal import UniverseSymbolsConfig
     from joseph_dal._selection import select
+    from joseph_dal.futures_universe import FuturesUniverseFilter
 
-    day = date(2024, 1, 5)
-    rows = [{"symbol": "A", "maturity_date": day, "amount": 10, "amount_basis": basis}]
-    with pytest.raises(ValueError, match="invalid_amount_basis"):
-        select(rows, day, "$", 1, {"turnover": "reported"})
+    config = {"turnover": turnover}
+    with pytest.raises(ValueError, match="turnover.*removed"):
+        select([], date(2024, 1, 5), "$", 1, config)
+    with pytest.raises(ValueError, match="turnover.*removed"):
+        FuturesUniverseFilter().expand(["CFFEX.IF$1"], [date(2024, 1, 5)], config)
+    with pytest.raises(ValidationError, match="turnover.*removed"):
+        UniverseSymbolsConfig.model_validate(
+            {"symbols": [{"symbol": "CFFEX.IF$1"}], "filters": {"futures": config}}
+        )
 
 
-def test_reported_turnover_requires_explicit_basis():
+def test_rank_missing_precedes_invalid_turnover():
+    from joseph_dal.ranked_futures import RankedFuturesError, rank_turnover
+
     day = date(2024, 1, 5)
     cutoff = datetime(2024, 1, 5, 18, tzinfo=UTC)
     contract = Contract("A", day, day + timedelta(days=10))
-    bar = ContractBar("A", day, 1, 1, 1, 1, 1, 1, cutoff, "a" * 64)
+    bar = ContractBar("A", day, 1, 1, 1, 1e308, 1e308, 1, cutoff, "a" * 64)
     market = MarketDay("P", day, cutoff, (contract,), cutoff, "b" * 64, (bar,))
-    with pytest.raises(ValueError):
-        _rank(market, 1, None)
+    with pytest.raises(RankedFuturesError, match="missing_rank"):
+        rank_turnover(market, 2)
+    with pytest.raises(RankedFuturesError, match="invalid_field"):
+        rank_turnover(market, 1)
 
 
-@pytest.mark.parametrize("basis", [None, "estimated"])
-def test_reported_turnover_rejects_non_reported_basis(basis):
+def test_rank_turnover_uses_close_times_volume():
+    from joseph_dal.ranked_futures import rank_turnover
+
     day = date(2024, 1, 5)
     cutoff = datetime(2024, 1, 5, 18, tzinfo=UTC)
-    contract = Contract("A", day, day + timedelta(days=10))
-    bar = ContractBar("A", day, 1, 1, 1, 1, 1, 1, cutoff, "a" * 64, amount_basis=basis)
-    market = MarketDay("P", day, cutoff, (contract,), cutoff, "b" * 64, (bar,))
-    with pytest.raises(ValueError, match="invalid_amount_basis"):
-        _rank(market, 1, None)
+    contracts = tuple(Contract(s, day, day + timedelta(days=10)) for s in ("A", "B"))
+    bars = (
+        ContractBar("A", day, 1, 1, 1, 1, 1, 100, cutoff, "a" * 64),
+        ContractBar("B", day, 2, 2, 2, 2, 1, 1, cutoff, "b" * 64),
+    )
+    decision = rank_turnover(MarketDay("P", day, cutoff, contracts, cutoff, "c" * 64, bars), 1)
+    assert decision.symbol == "B"
+    assert decision.rule == "turnover_close_volume_v1"
 
 
 @pytest.mark.parametrize(

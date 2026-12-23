@@ -48,17 +48,14 @@ def _valid_config(config: dict[str, Any]) -> bool:
         "tolerance_days",
         "min_gap_days",
     }
-    if config.keys() - integer_options - {"min_volume", "min_open_interest", "turnover"}:
+    if config.keys() - integer_options - {"min_volume", "min_open_interest"}:
         return False
     if ("target_days" in config) != ("tolerance_days" in config):
         return False
     if "min_gap_days" in config and "target_days" not in config:
         return False
     for key, value in config.items():
-        if key == "turnover":
-            if value not in ("reported", "close_volume"):
-                return False
-        elif key in integer_options:
+        if key in integer_options:
             if type(value) is not int or value < 0:
                 return False
         elif type(value) not in (int, float) or not 0 <= value < math.inf:
@@ -107,6 +104,8 @@ class FuturesUniverseFilter:
     def expand(
         self, selectors: list[str], sessions: list[date], config: dict[str, Any]
     ) -> DataDemand:
+        if "turnover" in config:
+            raise ValueError("turnover configuration has been removed; use close times volume")
         if not _valid_config(config):
             raise ValueError("invalid filter configuration")
         products = {parse_selector(selector)[0] for selector in selectors if is_selector(selector)}
@@ -173,11 +172,10 @@ class FuturesUniverseFilter:
         except ValueError:
             return error("invalid selector")
         rule = f"{marker}{rank}"
+        if "turnover" in config:
+            return error("turnover configuration has been removed; use close times volume")
         if not _valid_config(config):
             return error("invalid filter configuration")
-        turnover = config.get("turnover", "close_volume")
-        if marker in "$*":
-            config = dict(config, turnover=turnover)
         cutoff = admitted_inputs.get("cutoff")
         if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None or previous_day >= day:
             return error("incomplete admitted evidence")
@@ -195,7 +193,7 @@ class FuturesUniverseFilter:
         if "min_volume" in config:
             required.add("volume")
         if marker in "$*":
-            required.update(("amount",) if turnover == "reported" else ("volume", "close"))
+            required.update(("volume", "close"))
         if any(
             not isinstance(row, dict)
             or row.get("product") != product
@@ -288,8 +286,6 @@ class FuturesUniverseFilter:
                 field_data = observations.get(symbol, {}).get(field)
                 if not isinstance(field_data, dict):
                     return error("missing or invalid " + field)
-                if field == "amount":
-                    row["amount_basis"] = field_data.get("basis")
                 known_at = field_data.get("known_at")
                 value = field_data.get("value")
                 if (
@@ -316,9 +312,7 @@ class FuturesUniverseFilter:
                 winner = select(eligible, day, marker, rank, config)
                 if winner is None:
                     return NormalNull("requested rank unavailable", receipt)
-        except ValueError as exc:
-            if exc.args and exc.args[0] == "invalid_amount_basis":
-                return error("missing or invalid amount")
+        except ValueError:
             return error("invalid ranking inputs")
         except ArithmeticError:
             return error("invalid ranking inputs")

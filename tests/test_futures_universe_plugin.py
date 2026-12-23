@@ -183,19 +183,11 @@ def test_nth_expansion_keeps_product_case_and_fixed_demand_separate():
             require_filter({"futures": plugin}, selector)
 
 
-@pytest.mark.parametrize(("turnover", "expected"), [("reported", "A"), ("close_volume", "B")])
-def test_turnover_metric_is_explicit(resolve, turnover, expected):
-    a = dict(row("A", date(2024, 2, 1), 10, 1, 2), amount=50, amount_basis="vendor_reported")
-    b = dict(row("B", date(2024, 3, 1), 10, 5, 2), amount=20, amount_basis="vendor_reported")
-    result = resolve("$1", [a, b], turnover=turnover)
-    assert result.contract == expected
-    assert ("turnover", turnover) in result.receipt.filters
-
-
-def test_missing_reported_amount_must_not_fall_back_to_proxy(resolve):
-    result = resolve("*1", [row("A", date(2024, 2, 1), 10, 1)], turnover="reported")
+@pytest.mark.parametrize("turnover", ["reported", "close_volume"])
+def test_turnover_option_is_retired(resolve, turnover):
+    result = resolve("$1", [row("A", date(2024, 2, 1), 10, 1)], turnover=turnover)
     assert isinstance(result, DataError)
-    assert "amount" in result.cause
+    assert "turnover" in result.cause and "removed" in result.cause
 
 
 def test_tied_rank_two_is_deterministic(resolve):
@@ -264,16 +256,6 @@ def test_distinct_aliases_cannot_fill_two_ranks(resolve, rule):
     assert isinstance(resolve(rule, rows), DataError)
 
 
-@pytest.mark.parametrize("basis", [None, "estimated"])
-def test_reported_amount_requires_reported_basis(resolve, basis):
-    contract = dict(row("A", date(2024, 2, 1), 10, 1), amount=50)
-    if basis is not None:
-        contract["amount_basis"] = basis
-    result = resolve("$1", [contract], turnover="reported")
-    assert isinstance(result, DataError)
-    assert "amount" in result.cause
-
-
 def test_selection_receipt_ir_preserves_rule(resolve):
     result = resolve("%1", [row("A", date(2024, 2, 1), 10, 1)])
     assert isinstance(result, Resolved)
@@ -314,10 +296,9 @@ def test_plugin_default_turnover_equals_close_volume(resolve):
         dict(row("A", date(2024, 2, 1), 1, 1, 1), amount=50),
         dict(row("B", date(2024, 3, 1), 1, 2, 1), amount=1, amount_basis="estimated"),
     ]
-    assert (
-        resolve("$1", rows).contract == resolve("$1", rows, turnover="close_volume").contract == "B"
-    )
-    assert isinstance(resolve("$1", rows, turnover="reported"), DataError)
+    result = resolve("$1", rows)
+    assert result.contract == "B"
+    assert all(key != "turnover" for key, _ in result.receipt.filters)
 
 
 def test_cross_path_previous_session_cutoff_and_missing_input(resolve):
