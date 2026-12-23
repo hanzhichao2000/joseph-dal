@@ -25,7 +25,7 @@ members = ["providers/cnequity", "providers/tiingo"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-joseph_dal = ["data/quickstart/closes.csv", "data/quickstart/quickstart.revision.json", "vectors/universe/*.json"]
+joseph_dal = ["data/quickstart/closes.csv", "data/quickstart/quickstart.revision.json"]
 
 [tool.ruff]
 line-length = 100
