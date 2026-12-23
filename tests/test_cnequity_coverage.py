@@ -36,14 +36,15 @@ def test_dataset_table_pins_modes_coverage_and_derivation(
 ) -> None:
     from joseph_dal_cnequity import _DATASETS
 
-    from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
+    from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, RETIRED_CAPABILITY_IDS
 
     provider = CnequityProvider(cne_bin=cne(default_lake()))
     caps = {c.capability_id: c for c in provider.capabilities}
     publishable = {
         row[0]
         for row in DATASET_EXPECTATIONS
-        if CANONICAL_CAPABILITY_IDS.get(row[0], row[0]) == row[0]
+        if row[0] not in RETIRED_CAPABILITY_IDS
+        and CANONICAL_CAPABILITY_IDS.get(row[0], row[0]) == row[0]
     }
     assert set(caps) == publishable
     assert set(_DATASETS) == {row[0] for row in DATASET_EXPECTATIONS}
