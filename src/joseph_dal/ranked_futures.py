@@ -13,7 +13,7 @@ from math import isfinite
 from re import compile
 from typing import Literal
 
-from joseph_dal._futures_selection import active, order_scores
+from joseph_dal._selection import Selection, active, select
 
 _DIGEST = compile("[0-9a-f]{64}")
 _BarValues = tuple[float, float, float, float, float, float]
@@ -73,6 +73,7 @@ class Decision:
     roster: tuple[Contract, ...]
     evidence: tuple[ContractBar, ...]
     rule: str = "reported_turnover_v1"
+    ir: Selection | None = None
 
 
 @dataclass(frozen=True)
@@ -208,7 +209,7 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
             raise RankedFuturesError(day, "duplicate_bar", bar.symbol)
         _check_source(market, bar.source_digest, bar.known_at, bar.symbol)
         _check_value(bar, "amount", market.cutoff)
-        if open_interest_min_days is None and bar.amount_basis not in (None, "vendor_reported"):
+        if open_interest_min_days is None and bar.amount_basis != "vendor_reported":
             raise RankedFuturesError(day, "invalid_amount_basis", bar.symbol, "amount_basis")
         bars[bar.symbol] = bar
     missing = roster.keys() - bars.keys()
@@ -217,17 +218,21 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
     if open_interest_min_days is not None:
         if type(open_interest_min_days) is not int or open_interest_min_days < 0:
             raise ValueError("expected nonnegative open_interest_min_days")
-        eligible = []
+        candidates = []
         for symbol, bar in bars.items():
-            if (roster[symbol].expiry - day).days >= open_interest_min_days:
+            if (roster[symbol].expiry - day).days > open_interest_min_days:
                 _check_value(bar, "open_interest", market.cutoff)
-                assert bar.open_interest is not None
-                eligible.append((symbol, bar.open_interest))
-        if len(eligible) < rank:
+                candidates.append(
+                    {
+                        "symbol": symbol,
+                        "maturity_date": roster[symbol].expiry,
+                        "open_interest": bar.open_interest,
+                    }
+                )
+        winner = select(candidates, day, "%", rank, {})
+        if winner is None:
             raise RankedFuturesError(day, "missing_rank")
-        eligible.sort(key=lambda item: item[0])
-        ordered = order_scores(eligible, [item[1] for item in eligible])
-        selected = bars[ordered[rank - 1][0]]
+        selected = bars[winner["symbol"]]
         _check_close(selected, traded=True, cutoff=market.cutoff)
         rule = f"open_interest_min_days_{open_interest_min_days}_symbol_v1"
     else:
@@ -248,6 +253,18 @@ def _rank(market: MarketDay, rank: int, open_interest_min_days: int | None) -> D
         tuple(roster[symbol] for symbol in sorted(roster)),
         tuple(bars[symbol] for symbol in sorted(bars)),
         rule,
+        Selection(
+            market.product,
+            (("min_days_before_expiry", open_interest_min_days),)
+            if open_interest_min_days is not None
+            else (),
+            (
+                "open_interest" if open_interest_min_days is not None else "reported_turnover",
+                "descending",
+                "maturity_symbol",
+            ),
+            f"point({rank})",
+        ),
     )
 
 
@@ -255,8 +272,12 @@ def _by_amount(day: date, bars: Mapping[str, ContractBar], rank: int) -> Contrac
     if len(bars) < rank:
         raise RankedFuturesError(day, "missing_rank")
 
-    candidates = list(bars.values())
-    selected = order_scores(candidates, [bar.amount for bar in candidates])[rank - 1]
+    rows = [
+        {"symbol": bar.symbol, "maturity_date": day, "amount": bar.amount} for bar in bars.values()
+    ]
+    winner = select(rows, day, "$", rank, {"turnover": "reported"})
+    assert winner is not None
+    selected = bars[winner["symbol"]]
     if sum(bar.amount == selected.amount for bar in bars.values()) > 1:
         raise RankedFuturesError(day, "tied_rank", field="amount")
     return selected
@@ -274,16 +295,25 @@ def far_leg(
         or min_gap_days == 0
     ):
         raise ValueError("expected nonnegative day limits and a positive maturity gap")
-    candidates = []
-    for contract in decision.roster:
-        gap = (contract.expiry - decision.expiry).days
-        distance = abs((contract.expiry - decision.day).days - target_days)
-        if gap >= min_gap_days and distance <= tolerance_days:
-            candidates.append((distance, contract.symbol))
-    if not candidates:
+    candidates = [
+        {"symbol": contract.symbol, "maturity_date": contract.expiry}
+        for contract in decision.roster
+    ]
+    winner = select(
+        candidates,
+        decision.day,
+        "@",
+        1,
+        {
+            "target_days": target_days,
+            "tolerance_days": tolerance_days,
+            "min_gap_days": min_gap_days,
+        },
+        decision.expiry,
+    )
+    if winner is None:
         return None
-    _, symbol = min(candidates)
-    bar = next(row for row in decision.evidence if row.symbol == symbol)
+    bar = next(row for row in decision.evidence if row.symbol == winner["symbol"])
     _check_close(bar, traded=True, cutoff=decision.cutoff)
     return bar
 

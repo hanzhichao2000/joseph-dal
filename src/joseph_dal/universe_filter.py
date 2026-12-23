@@ -67,6 +67,7 @@ class Receipt:
     previous_day: date
     cutoff: datetime
     plugin_version: str
+    ir: Any = None
 
 
 @dataclass(frozen=True)

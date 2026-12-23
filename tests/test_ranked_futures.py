@@ -37,6 +37,7 @@ def market(day=FRI, amounts=(300, 200), closes=(100, 150), roster=(NEAR, FAR)):
             amount,
             cutoff.astimezone(UTC),
             str(i) * 64,
+            amount_basis="vendor_reported",
         )
         for i, (contract, amount, close) in enumerate(zip(roster, amounts, closes, strict=True))
     )

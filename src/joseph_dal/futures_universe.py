@@ -11,7 +11,8 @@ from itertools import pairwise
 from statistics import fmean, pstdev
 from typing import Any, Literal
 
-from joseph_dal._futures_selection import active, order_scores
+from joseph_dal._futures_selection import order_scores
+from joseph_dal._selection import Selection, active, is_selector, parse_selector, select
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.ranked_futures import PointInTimeWindow, point_in_time_window
 from joseph_dal.universe_filter import (
@@ -110,10 +111,8 @@ class FuturesUniverseFilter:
         """Build a ranked window from rows already admitted by the caller."""
         from joseph_dal._futures_market import _build_market_inputs
 
-        match = _SELECTOR.fullmatch(selector)
-        if match is None:
-            raise ValueError("invalid selector")
-        product, selection = match.groups()
+        product, marker, rank = parse_selector(selector)
+        selection = f"{marker}{rank}"
         expected = "%" if open_interest_min_days is not None else "$"
         if selection[0] != expected or selection[1:] not in ("1", "2"):
             raise ValueError("selector is incompatible with ranked window")
@@ -131,14 +130,14 @@ class FuturesUniverseFilter:
 
     @staticmethod
     def matches_selector(selector: str) -> bool:
-        return _SELECTOR.fullmatch(selector) is not None
+        return is_selector(selector)
 
     def expand(
         self, selectors: list[str], sessions: list[date], config: dict[str, Any]
     ) -> DataDemand:
         if not _valid_config(config):
             raise ValueError("invalid filter configuration")
-        products = {m[1] for selector in selectors if (m := _SELECTOR.fullmatch(selector))}
+        products = {parse_selector(selector)[0] for selector in selectors if is_selector(selector)}
         return DataDemand(
             frozenset(
                 CoverageCell("future-contract-catalog", session, product)
@@ -150,10 +149,9 @@ class FuturesUniverseFilter:
     def observation_demand(
         self, day: date, previous_day: date, catalog: Any, cutoff: datetime, selector: str
     ) -> DataDemand:
-        match = _SELECTOR.fullmatch(selector)
-        if not match or previous_day >= day or cutoff.utcoffset() is None:
+        if not is_selector(selector) or previous_day >= day or cutoff.utcoffset() is None:
             raise ValueError("invalid observation demand")
-        product = match[1]
+        product = parse_selector(selector)[0]
         rows, _ = admitted_catalog(
             catalog, CoverageCell("future-contract-catalog", previous_day, product), cutoff
         )
@@ -198,11 +196,11 @@ class FuturesUniverseFilter:
         def error(cause: str) -> DataError:
             return DataError(day, instance, selector, cause)
 
-        match = _SELECTOR.fullmatch(selector)
-        if not match:
+        try:
+            product, marker, rank = parse_selector(selector)
+        except ValueError:
             return error("invalid selector")
-        product, rule = match.groups()
-        marker = rule[0]
+        rule = f"{marker}{rank}"
         if not _valid_config(config):
             return error("invalid filter configuration")
         turnover = config.get("turnover", "close_volume")
@@ -303,15 +301,23 @@ class FuturesUniverseFilter:
             previous_day,
             cutoff,
             version("joseph-dal"),
+            Selection(
+                product,
+                tuple(sorted(config.items())),
+                (marker, "ascending" if marker == "@" else "descending", "maturity_symbol"),
+                f"point({rank})",
+            ),
         )
         eligible = []
         for row in candidates:
-            symbol, maturity = row["symbol"], row["maturity_date"]
+            symbol = row["symbol"]
             row = dict(row)
             for field in required:
                 field_data = observations.get(symbol, {}).get(field)
                 if not isinstance(field_data, dict):
                     return error("missing or invalid " + field)
+                if field == "amount" and field_data.get("basis") != "vendor_reported":
+                    return error("missing or invalid amount")
                 known_at = field_data.get("known_at")
                 value = field_data.get("value")
                 if (
@@ -324,41 +330,20 @@ class FuturesUniverseFilter:
                 ):
                     return error("missing or invalid " + field)
                 row[field] = value
-            if (
-                "min_volume" in config
-                and row["volume"] < config["min_volume"]
-                or "min_open_interest" in config
-                and row["open_interest"] < config["min_open_interest"]
-                or "min_days_before_expiry" in config
-                and (maturity - day).days <= config["min_days_before_expiry"]
-            ):
-                continue
             eligible.append(row)
-        if not eligible:
-            return NormalNull("no eligible contracts", receipt)
-        eligible.sort(key=lambda r: (r["maturity_date"], r["symbol"]))
-        if rule == "@2" and "target_days" in config:
-            near = eligible[0]["maturity_date"]
-
-            def distance(contract: dict[str, Any]) -> int:
-                maturity: date = contract["maturity_date"]
-                target: int = config["target_days"]
-                return abs((maturity - day).days - target)
-
-            far = [
-                r
-                for r in eligible[1:]
-                if (r["maturity_date"] - near).days >= max(1, config.get("min_gap_days", 1))
-                and distance(r) <= config["tolerance_days"]
-            ]
-            if not far:
-                return NormalNull("no contract in target maturity range", receipt)
-            winner = min(far, key=distance)
-        else:
-            if len(rule[1:]) > len(str(len(eligible))) or int(rule[1:]) > len(eligible):
-                return NormalNull("requested rank unavailable", receipt)
-            try:
-                winner = _ranked(eligible, marker, turnover)[int(rule[1:]) - 1]
-            except (ArithmeticError, ValueError):
-                return error("invalid ranking inputs")
+        try:
+            near = select(eligible, day, "@", 1, config)
+            if near is None:
+                return NormalNull("no eligible contracts", receipt)
+            if rule == "@2" and "target_days" in config:
+                options = dict(config, min_gap_days=max(1, config.get("min_gap_days", 1)))
+                winner = select(eligible, day, "@", 1, options, near["maturity_date"])
+                if winner is None:
+                    return NormalNull("no contract in target maturity range", receipt)
+            else:
+                winner = select(eligible, day, marker, rank, config)
+                if winner is None:
+                    return NormalNull("requested rank unavailable", receipt)
+        except (ArithmeticError, ValueError):
+            return error("invalid ranking inputs")
         return Resolved(_consumer_symbol(winner["symbol"]), receipt)

@@ -179,8 +179,8 @@ def test_nth_expansion_keeps_product_case_and_fixed_demand_separate():
 
 @pytest.mark.parametrize(("turnover", "expected"), [("reported", "A"), ("close_volume", "B")])
 def test_turnover_metric_is_explicit(resolve, turnover, expected):
-    a = dict(row("A", date(2024, 2, 1), 10, 1, 2), amount=50)
-    b = dict(row("B", date(2024, 3, 1), 10, 5, 2), amount=20)
+    a = dict(row("A", date(2024, 2, 1), 10, 1, 2), amount=50, amount_basis="vendor_reported")
+    b = dict(row("B", date(2024, 3, 1), 10, 5, 2), amount=20, amount_basis="vendor_reported")
     result = resolve("$1", [a, b], turnover=turnover)
     assert result.contract == expected
     assert ("turnover", turnover) in result.receipt.filters
@@ -256,3 +256,20 @@ def test_distinct_aliases_cannot_fill_two_ranks(resolve, rule):
         for k, code in enumerate(("IF2401.CFE", "CFFEX.IF2401"), 1)
     ]
     assert isinstance(resolve(rule, rows), DataError)
+
+
+@pytest.mark.parametrize("basis", [None, "estimated"])
+def test_reported_amount_requires_reported_basis(resolve, basis):
+    contract = dict(row("A", date(2024, 2, 1), 10, 1), amount=50)
+    if basis is not None:
+        contract["amount_basis"] = basis
+    result = resolve("$1", [contract], turnover="reported")
+    assert isinstance(result, DataError)
+    assert "amount" in result.cause
+
+
+def test_selection_receipt_ir_preserves_rule(resolve):
+    result = resolve("%1", [row("A", date(2024, 2, 1), 10, 1)])
+    assert isinstance(result, Resolved)
+    assert result.receipt.rule == "%1"
+    assert result.receipt.ir is not None

@@ -1,5 +1,6 @@
 """joseph-dal: contract-only DAL host."""
 
+from joseph_dal._selection import UniverseItem, UniverseSymbolsConfig, is_selector, parse_selector
 from joseph_dal.admission import (
     AdmissionContext,
     AdmissionError,
@@ -182,6 +183,8 @@ __all__ = [
     "Rule",
     "Transport",
     "UniverseDeclaration",
+    "UniverseItem",
+    "UniverseSymbolsConfig",
     "UnsupportedDemand",
     "Window",
     "admit",
@@ -198,8 +201,10 @@ __all__ = [
     "discover_batch_providers",
     "discover_providers",
     "effective",
+    "is_selector",
     "local",
     "locate",
+    "parse_selector",
     "plan_daily",
     "prepare_daily",
     "publish_revision",
