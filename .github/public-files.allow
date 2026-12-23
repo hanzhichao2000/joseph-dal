@@ -88,13 +88,7 @@ src/joseph_dal/row_registration.py
 src/joseph_dal/row_store.py
 src/joseph_dal/schemas.py
 src/joseph_dal/streaming.py
-src/joseph_dal/universe.py
 src/joseph_dal/universe_filter.py
-src/joseph_dal/vectors/universe/deterministic.json
-src/joseph_dal/vectors/universe/future_effective_roll.json
-src/joseph_dal/vectors/universe/late_correction.json
-src/joseph_dal/vectors/universe/late_reference.json
-src/joseph_dal/vectors/universe/unavailable_input.json
 src/joseph_dal/verify.py
 tests/cne_legacy_fixture.py
 tests/conftest.py
@@ -187,12 +181,8 @@ tests/test_selection_contract.py
 tests/test_shared_schemas.py
 tests/test_streaming.py
 tests/test_transport.py
-tests/test_universe.py
 tests/test_universe_cost_provider_contract.py
 tests/test_universe_filter.py
-tests/test_universe_index.py
 tests/test_verified_stream.py
 tests/test_verify.py
-tests/universe_fixture.py
-tests/universe_reference.py
 uv.lock

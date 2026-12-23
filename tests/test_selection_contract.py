@@ -73,6 +73,14 @@ def test_retired_turnover_option_rejected(turnover):
         )
 
 
+def test_legacy_universe_resolver_is_not_importable():
+    from importlib.util import find_spec
+
+    import joseph_dal
+
+    assert find_spec(f"{joseph_dal.__name__}.universe") is None
+
+
 def test_rank_missing_precedes_invalid_turnover():
     from joseph_dal.ranked_futures import RankedFuturesError, rank_turnover
 
