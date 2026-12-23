@@ -91,7 +91,7 @@ def test_plugin_offline_declarations_register_with_runtime_registry():
 )
 @pytest.mark.parametrize("location", ["environment", "offline_config"])
 @pytest.mark.parametrize("mixed", [False, True])
-@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("bound", [True])
 def test_futures_rejects_legacy_configuration(
     tmp_path, monkeypatch, legacy, location, mixed, bound
 ):
@@ -126,18 +126,9 @@ def test_futures_requires_admission_and_freezes_times(tmp_path, monkeypatch):
         "JOSEPH_CNEQUITY_FUTURES_BAR_TIMES": '{"2024-01-02":["2024-01-02T01:00:00+00:00","2024-01-02T07:00:00+00:00"]}',
     }
     name = "cnequity_futures"
-    unbound = discover_batch_providers([plugin], offline_config=config)
-    assert {field.name for field in unbound[name].provider.offline_declarations} == set(config)
+    assert name not in discover_batch_providers([plugin], offline_config=config)
     with pytest.raises(TypeError, match="admitted revision"):
         futures_module(root)
-    with pytest.raises(DalHostError, match="failed offline configuration"):
-        select_preflight(
-            [CoverageCell("futures_bars", date(2024, 1, 2), "CFFEX.IC2401")],
-            [name],
-            unbound,
-            work_dir=tmp_path / "work",
-            cache_dir=tmp_path / "cache",
-        )
     bound = discover_batch_providers([_module(root)], offline_config=config)
     session = bound[name].provider.offline_session(config)
     day = date(2024, 1, 2)

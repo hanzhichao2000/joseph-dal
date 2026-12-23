@@ -28,7 +28,7 @@ import pyarrow.parquet as pq
 from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
 
 from joseph_dal import verify_revision
-from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
+from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, RETIRED_CAPABILITY_IDS
 from joseph_dal.protocols import CapabilityDeclaration, ReplayPolicy, Transport, Window
 from joseph_dal.verify import admit_receipt_file
 
@@ -38,7 +38,6 @@ from .derived_file import DerivedDailyBarsProvider as DerivedDailyBarsProvider
 from .derived_file import ExperimentalExecutionCostsProvider
 from .etf import ETF_CAPABILITY, ETF_SCHEMA, EtfBundleConfig, stage_etf_bundle
 from .etf_replay import CnequityEtfDecoder
-from .futures import CnequityFuturesBatchProvider
 from .index_constituents import (
     CnequityIndexConstituentsProvider as CnequityIndexConstituentsProvider,
 )
@@ -267,7 +266,8 @@ class CnequityProvider:
                 derived_from=spec.derived_from,
             )
             for name, spec in _DATASETS.items()
-            if CANONICAL_CAPABILITY_IDS.get(name, name) == name
+            if name not in RETIRED_CAPABILITY_IDS
+            and CANONICAL_CAPABILITY_IDS.get(name, name) == name
         )
         if self._etf_bundle is None:
             return legacy
@@ -592,6 +592,5 @@ DAL_PROVIDERS = {
     "cnequity_calendar": calendar_adapter().provider,
     "cnequity_daily": daily_adapter().provider,
     "cnequity_etf": CnequityEtfBatchProvider,
-    "cnequity_futures": CnequityFuturesBatchProvider,
     "cnequity_index_constituents": index_constituents_adapter().provider,
 }
