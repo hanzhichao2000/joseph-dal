@@ -130,7 +130,7 @@ def test_preflight_preserves_evidence_for_each_capability(
     assert {manifest["capability_id"]: manifest["status"] for manifest in manifests} == expected
 
 
-def test_builtin_futures_activation_ignores_only_retired_entry_point(monkeypatch):
+def test_builtin_futures_activation_rejects_entry_point_collisions(monkeypatch):
     seam = import_module("joseph_dal.universe_filter")
 
     retired = SimpleNamespace(metadata={"Name": "joseph-dal-universe-futures"})
@@ -142,9 +142,8 @@ def test_builtin_futures_activation_ignores_only_retired_entry_point(monkeypatch
         group=seam.ENTRY_POINT_GROUP,
     )._for(retired)
     monkeypatch.setattr(seam, "entry_points", lambda **kwargs: [legacy])
-    assert seam.activate_filters(["futures"])["futures"].__class__.__module__ == (
-        "joseph_dal.futures_universe"
-    )
+    with pytest.raises(ValueError, match="duplicated"):
+        seam.activate_filters(["futures"])
     collisions = [
         EntryPoint(name="futures", value="other:plugin", group=seam.ENTRY_POINT_GROUP),
         EntryPoint(

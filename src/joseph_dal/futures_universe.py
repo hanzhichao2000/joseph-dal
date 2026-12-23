@@ -8,10 +8,8 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from importlib.metadata import version
 from itertools import pairwise
-from statistics import fmean, pstdev
 from typing import Any, Literal
 
-from joseph_dal._futures_selection import order_scores
 from joseph_dal._selection import Selection, active, is_selector, parse_selector, select
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.ranked_futures import PointInTimeWindow, point_in_time_window
@@ -42,9 +40,6 @@ def _metadata_clocks_valid(row: dict[str, Any], cutoff: datetime) -> bool:
     return True
 
 
-_SELECTOR = re.compile(r"([^\s%@$*]+)([%@$*][1-9][0-9]*)")
-
-
 def _valid_config(config: dict[str, Any]) -> bool:
     integer_options = {
         "min_days_before_expiry",
@@ -69,29 +64,6 @@ def _valid_config(config: dict[str, Any]) -> bool:
         elif type(value) not in (int, float) or not 0 <= value < math.inf:
             return False
     return True
-
-
-def _ranked(eligible: list[dict[str, Any]], marker: str, turnover: str) -> list[dict[str, Any]]:
-    # Stable sort keeps the maturity and symbol tie break for every selector.
-    if marker == "@":
-        return eligible
-    if marker == "%":
-        return order_scores(eligible, [r["open_interest"] for r in eligible])
-
-    amounts = [
-        r["amount"] if turnover == "reported" else r["close"] * r["volume"] for r in eligible
-    ]
-    if not all(map(math.isfinite, amounts)):
-        raise ValueError("invalid turnover")
-    scores = amounts
-    if marker == "*":
-        oi = [r["open_interest"] for r in eligible]
-        om, am, os, a_s = fmean(oi), fmean(amounts), pstdev(oi), pstdev(amounts)
-        scores = [
-            (0 if os == 0 else (o - om) / os) + (0 if a_s == 0 else (a - am) / a_s)
-            for o, a in zip(oi, amounts)
-        ]
-    return order_scores(eligible, scores)
 
 
 class FuturesUniverseFilter:

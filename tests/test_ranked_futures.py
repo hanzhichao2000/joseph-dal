@@ -717,18 +717,28 @@ def test_open_interest_requires_traded_previous_overlap_and_visible_data():
 
 
 def test_shared_reported_ranking_preserves_distinct_tie_policies():
-    from joseph_dal.futures_universe import _ranked
+    from joseph_dal._selection import select
 
     candidates = [
-        {"symbol": "A1", "maturity_date": NEAR.expiry, "amount": 200},
-        {"symbol": "A2", "maturity_date": FAR.expiry, "amount": 200},
+        {
+            "symbol": "A1",
+            "maturity_date": NEAR.expiry,
+            "amount": 200,
+            "amount_basis": "vendor_reported",
+        },
+        {
+            "symbol": "A2",
+            "maturity_date": FAR.expiry,
+            "amount": 200,
+            "amount_basis": "vendor_reported",
+        },
     ]
-    assert _ranked(candidates, "$", "reported")[0]["symbol"] == "A1"
+    assert select(candidates, FRI, "$", 1, {"turnover": "reported"})["symbol"] == "A1"
     with pytest.raises(RankedFuturesError, match="tied_rank"):
         rank_turnover(market(amounts=(200, 200)), 1)
     candidates[1]["amount"] = 300
     assert (
-        _ranked(candidates, "$", "reported")[0]["symbol"]
+        select(candidates, FRI, "$", 1, {"turnover": "reported"})["symbol"]
         == rank_turnover(market(amounts=(200, 300)), 1).symbol
     )
 
