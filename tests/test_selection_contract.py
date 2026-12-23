@@ -86,6 +86,29 @@ def test_reported_turnover_rejects_non_reported_basis(basis):
         _rank(market, 1, None)
 
 
+@pytest.mark.parametrize(
+    "symbol", ["CFFEX.IF%1%1", "CFFEX.IF%", "CFFEX.IF@", "CFFEX.IF$", "CFFEX.IF*"]
+)
+def test_declaration_rejects_malformed_selectors_before_duplicates(symbol):
+    from pydantic import ValidationError
+
+    from joseph_dal import UniverseSymbolsConfig
+
+    with pytest.raises(ValidationError) as exc:
+        UniverseSymbolsConfig.model_validate({"symbols": [{"symbol": symbol}, {"symbol": symbol}]})
+    assert str(exc.value.errors()[0]["ctx"]["error"]) == f"invalid selector: {symbol}"
+
+
+@pytest.mark.parametrize(
+    "symbol", ["CFFEX.IF2401", "CFFEX.IF%1", "CFFEX.IF@1", "CFFEX.IF$2", "CFFEX.IF*3"]
+)
+def test_declaration_accepts_fixed_contracts_and_valid_selectors(symbol):
+    from joseph_dal import UniverseSymbolsConfig
+
+    config = UniverseSymbolsConfig.model_validate({"symbols": [{"symbol": symbol}]})
+    assert config.symbols[0].symbol == symbol
+
+
 def test_declaration_metadata_and_validation():
     from pydantic import ValidationError
 

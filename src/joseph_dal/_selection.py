@@ -126,6 +126,8 @@ class UniverseItem(BaseModel):
     @field_validator("symbol")
     @classmethod
     def validate_symbol(cls, value: str) -> str:
+        if any(marker in value for marker in "%@$*") and not is_selector(value):
+            raise ValueError(f"invalid selector: {value}")
         exchange, suffix = validate_symbol_contract(value)
         if exchange == Exchange.UNKNOWN or not suffix or any(ch.isspace() for ch in value):
             raise ValueError(
