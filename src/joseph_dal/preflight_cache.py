@@ -8,6 +8,7 @@ from typing import Any
 
 from joseph_api import RevisionRecord
 
+from joseph_dal.contract_binding import ContractBinding
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import PreflightResult, SourceSpec, _preflight
 
@@ -38,6 +39,8 @@ def _cached_preflight(
     persist_manifest: bool = True,
     expected_record: RevisionRecord | None = None,
     cache_provenance: Mapping[str, Any] | None = None,
+    contract_binding: ContractBinding | None = None,
+    catalog_binding_provenance: Mapping[str, Any] | None = None,
 ) -> PreflightResult:
     spec = source if isinstance(source, SourceSpec) else SourceSpec(source)
     if getattr(spec.source, "read_policy", "live") != "local_first":
@@ -54,4 +57,6 @@ def _cached_preflight(
         persist_manifest=persist_manifest,
         expected_record=expected_record,
         cache_provenance=cache_provenance,
+        contract_binding=contract_binding,
+        catalog_binding_provenance=catalog_binding_provenance,
     )
