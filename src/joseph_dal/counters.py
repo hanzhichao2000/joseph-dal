@@ -28,6 +28,18 @@ class CounterSink:
         self.batch_max = 0
         self.batch_sum = 0
         self.live_client_constructions = 0
+        self.dispatches = 0
+        self.observed_dispatches = 0
+        self._dispatch_starts: list[int] = []
+
+    def begin_dispatch(self) -> None:
+        self._dispatch_starts.append(self.attempts)
+        self.dispatches += 1
+
+    def end_dispatch(self) -> None:
+        start = self._dispatch_starts.pop()
+        if self.attempts > start:
+            self.observed_dispatches += 1
 
     def record_attempt(
         self, endpoint: str, outcome: Outcome, kind: AttemptKind, batch_size: int
@@ -53,9 +65,7 @@ class CounterSink:
     def record_construction(self) -> None:
         self.live_client_constructions += 1
 
-    def summary(self, *, measured: bool | None = None) -> dict[str, Any]:
-        if measured is None:
-            measured = self.attempts > 0 or self.live_client_constructions > 0
+    def summary(self) -> dict[str, Any]:
         return {
             "attempts": self.attempts,
             "by_outcome": {"ok": self.ok, "failed": self.failed},
@@ -69,7 +79,9 @@ class CounterSink:
                 "sum": self.batch_sum,
             },
             "live_client_constructions": self.live_client_constructions,
-            "measured": measured,
+            "dispatches": self.dispatches,
+            "observed_dispatches": self.observed_dispatches,
+            "measured": self.observed_dispatches == self.dispatches,
         }
 
 

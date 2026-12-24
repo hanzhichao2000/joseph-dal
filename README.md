@@ -601,12 +601,15 @@ as coverage. Provider errors during compatibility or coverage checks fail prefli
 
 For exact offline replay, supply `revisions=(...)` or `manifest=...` with one provider ID
 and omit `cache_dir`. This path verifies only those supplied revisions and refuses to acquire
-missing data. The preflight host counters describe direct preflight operations. Plugins
-report physical source transport attempts and live client constructions through
-`joseph_dal.report_transport_attempt` and `joseph_dal.report_live_client_construction`,
-which DAL records in `source_counters` next to `host_counters` (`measured: false` when a
-dispatching provider reports nothing); credential resolution and authentication inside
-delegated acquisition still need separate observation. Each preflight reports full receipt verification attempts and bytes hashed
+missing data. The preflight host counters describe DAL operations summed across all tried
+providers in `host_counters`. Plugins report physical source transport attempts and live
+client constructions through `joseph_dal.report_transport_attempt` and
+`joseph_dal.report_live_client_construction`, which DAL records in `source_counters` next
+to `host_counters`: `attempts` is the reported lower bound, and `measured` is true only when
+every source dispatch reported at least one transport attempt (`dispatches` and
+`observed_dispatches`) or when the request made zero dispatches. Credential resolution and
+authentication inside delegated acquisition still need separate observation. Preflight
+reports full receipt verification attempts and bytes hashed
 during admission, compatibility, and coverage separately in `host_counters`. Automatic preparation
 reuses bounded admission evidence within the lifetime of the discovered provider registrations,
 keyed by resolved root and receipt digest. Each reuse checks the identity,

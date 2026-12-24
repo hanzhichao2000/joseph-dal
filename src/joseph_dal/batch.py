@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -31,7 +32,7 @@ from joseph_dal.capability_ids import (
     LEGACY_EXPLICIT_MINUTE_IDS,
     LEGACY_MINUTE_INTERVALS,
 )
-from joseph_dal.counters import CounterSink, source_counter_scope
+from joseph_dal.counters import source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -45,7 +46,14 @@ from joseph_dal.host import (
     _refuse_storage_requirement,
 )
 from joseph_dal.memory_batch import admit_memory
-from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, _preflight
+from joseph_dal.preflight import (
+    GapError,
+    PreflightResult,
+    SourceSpec,
+    _cells,
+    _persist_work_manifest,
+    _preflight,
+)
 from joseph_dal.preflight_cache import _cached_preflight
 from joseph_dal.protocols import (
     AuthDeclaring,
@@ -873,18 +881,24 @@ def select_preflight(
         raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     last_gap = requested
     last_manifest: dict[str, Any] | None = None
-    saw_source_call = False
+    host_totals: dict[str, int] = {}
+    persisted_snapshot: dict[str, Any] | None = None
 
-    def aggregate_source_summary(
-        sink: CounterSink, host_dispatched: bool = False
-    ) -> dict[str, Any]:
-        proven_zero = (
-            sink.attempts == 0
-            and sink.live_client_constructions == 0
-            and not saw_source_call
-            and not host_dispatched
-        )
-        return sink.summary(measured=True) if proven_zero else sink.summary()
+    def accumulate_host(manifest: dict[str, Any] | None) -> None:
+        if manifest is None:
+            return
+        for key, value in manifest.get("host_counters", {}).items():
+            if type(value) is int:
+                host_totals[key] = host_totals.get(key, 0) + value
+
+    def finalize_manifest(manifest: dict[str, Any]) -> None:
+        nonlocal persisted_snapshot
+        manifest["source_counters"] = sink.summary()
+        if host_totals:
+            manifest["host_counters"] = dict(host_totals)
+        if persist_manifest and work_dir is not None and manifest != persisted_snapshot:
+            _persist_work_manifest(work_dir, manifest)
+        persisted_snapshot = copy.deepcopy(manifest)
 
     with source_counter_scope() as sink:
         for provider_id in provider_ids:
@@ -928,16 +942,21 @@ def select_preflight(
                         registration.provider.row_optional_pit_fields,
                         registration.provider.row_schema_fields,
                     )
-                saw_source_call = True
                 try:
                     with source_counter_scope() as memory_sink:
-                        admitted = admit_memory(requested, source_rows)
+                        memory_sink.begin_dispatch()
+                        try:
+                            admitted = admit_memory(requested, source_rows)
+                        finally:
+                            memory_sink.end_dispatch()
                         admitted.manifest["source_counters"] = memory_sink.summary()
                 except GapError as exc:
                     last_gap = exc.gaps
                     continue
                 admitted.manifest["cache"] = policy.provenance()
-                admitted.manifest["source_counters"] = aggregate_source_summary(sink)
+                admitted.manifest["source_counters"] = sink.summary()
+                if host_totals:
+                    admitted.manifest["host_counters"] = dict(host_totals)
                 return provider_id, admitted
             provider_cache = None
             if cache_dir is not None:
@@ -979,26 +998,43 @@ def select_preflight(
                     )
                 )
             except GapError as exc:
-                exc_manifest = exc.manifest
-                if exc_manifest is not None and (
-                    exc_manifest.get("host_counters", {}).get("dispatch_attempts", 0) > 0
-                ):
-                    saw_source_call = True
-                if isinstance(exc_manifest, dict):
-                    last_manifest = exc_manifest
-                    exc_manifest["source_counters"] = aggregate_source_summary(sink)
+                persisted_snapshot = (
+                    copy.deepcopy(exc.manifest)
+                    if persist_manifest and exc.manifest is not None
+                    else None
+                )
+                accumulate_host(exc.manifest)
+                if exc.manifest is not None:
+                    last_manifest = exc.manifest
                 if pinned:
+                    if exc.manifest is not None:
+                        finalize_manifest(exc.manifest)
                     raise
                 last_gap = exc.gaps
                 continue
-            except UnsupportedDemand:
+            except UnsupportedDemand as exc:
+                exc_manifest = exc.manifest  # type: ignore[attr-defined]
+                persisted_snapshot = (
+                    copy.deepcopy(exc_manifest)
+                    if persist_manifest and exc_manifest is not None
+                    else None
+                )
+                accumulate_host(exc_manifest)
                 if pinned:
+                    if exc_manifest is not None:
+                        finalize_manifest(exc_manifest)
                     raise
                 continue
-            result.manifest["source_counters"] = aggregate_source_summary(
-                sink,
-                result.manifest.get("host_counters", {}).get("dispatch_attempts", 0) > 0,
+            persisted_snapshot = (
+                copy.deepcopy(result.manifest) if persist_manifest and not result.gaps else None
             )
+            accumulate_host(result.manifest)
+            if result.gaps:
+                result.manifest["source_counters"] = sink.summary()
+                if host_totals:
+                    result.manifest["host_counters"] = dict(host_totals)
+            else:
+                finalize_manifest(result.manifest)
             return provider_id, result
         final_manifest: dict[str, Any] = (
             dict(last_manifest)
@@ -1007,11 +1043,17 @@ def select_preflight(
                 "status": "failure",
                 "capability_id": capability,
                 "read_policy": read_policy,
-                "host_counters": {},
+                "demand": _cells(requested),
+                "gaps": _cells(last_gap),
+                "host_counters": dict(host_totals),
             }
         )
         final_manifest["status"] = "failure"
-        final_manifest["source_counters"] = aggregate_source_summary(sink)
+        final_manifest["source_counters"] = sink.summary()
+        if host_totals:
+            final_manifest["host_counters"] = dict(host_totals)
+        if last_manifest is not None:
+            finalize_manifest(final_manifest)
         error = GapError(last_gap)
         error.manifest = final_manifest
         raise error

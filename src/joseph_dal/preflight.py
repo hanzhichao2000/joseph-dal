@@ -110,6 +110,11 @@ def _persist(path: Path, manifest: dict[str, Any]) -> None:
             os.unlink(name)
 
 
+def _persist_work_manifest(work_dir: Path, manifest: dict[str, Any]) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    _persist(work_dir / "manifest.json", manifest)
+
+
 def _strict_local_counts_valid(counters: Mapping[str, int]) -> bool:
     keys = (
         "constructor_attempts",
@@ -538,7 +543,7 @@ def _preflight(
         "read_policy": spec.read_policy,
         "demand": _cells(requested),
         "host_counters": counters,
-        "source_counters": CounterSink().summary(measured=True),
+        "source_counters": CounterSink().summary(),
         "nested_live_transport": None,
         "strict_local_zero_host_live": None,
         "strict_local_zero_live": None,
@@ -844,6 +849,7 @@ def _preflight(
             pending_request = (durable, run_id, asked)
             counters["dispatch_attempts"] = 1
             with source_counter_scope() as sink:
+                sink.begin_dispatch()
                 try:
                     acquired = spec.provider.acquire(asked)
                     for root in acquired:
@@ -882,6 +888,7 @@ def _preflight(
                             )
                     counters["dispatch_successes"] = 1
                 finally:
+                    sink.end_dispatch()
                     manifest["source_counters"] = sink.summary()
         if getattr(provider, "single_revision", False) is True and len(scoped) > 1:
             raise ValueError("single revision policy requires at most one revision")
@@ -932,8 +939,6 @@ def _preflight(
                 exc.add_note(f"Failed to record partial acquisition: {evidence_error!r}")
         manifest["status"] = "failure"
         try:
-            if counters["dispatch_attempts"] == 0:
-                manifest["source_counters"] = CounterSink().summary(measured=True)
             manifest["error"] = type(exc).__name__
             manifest["gaps"] = _cells(remaining)
             if persist_manifest and spec.work_dir is not None:

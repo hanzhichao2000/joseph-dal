@@ -70,6 +70,8 @@ def _assert_zero_live(manifest: dict, hooks: dict, policy: str, baseline: dict) 
     source = manifest["source_counters"]
     assert source["live_client_constructions"] == 0
     assert source["attempts"] == 0
+    assert source["dispatches"] == 0
+    assert source["observed_dispatches"] == 0
     assert source["measured"] is True
     assert source["by_outcome"] == {"ok": 0, "failed": 0}
     assert source["by_endpoint"] == {}
