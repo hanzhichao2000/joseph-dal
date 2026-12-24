@@ -393,52 +393,6 @@ def _contract_gap_entry(cell: CoverageCell, contract: str) -> dict[str, Any]:
     return entry
 
 
-def _compose_chronological_scopes(
-    scoped: list[Any], rows: list[dict[str, Any]]
-) -> tuple[list[Any], list[dict[str, Any]]]:
-    """Compose disjoint scopes into minimal pieces per actual-date owner blocks."""
-    from joseph_dal.streaming import ScopedRevision
-
-    if len(scoped) != len(rows) or not scoped:
-        return scoped, rows
-    all_cells = [cell for item in scoped for cell in item.scope]
-    if any(cell.day is None for cell in all_cells):
-        return scoped, rows
-    if len(set(all_cells)) != len(all_cells):
-        return scoped, rows
-    days = sorted({cell.day for cell in all_cells if cell.day is not None})
-    blocks: list[tuple[tuple[int, ...], set[Any]]] = []
-    for day in days:
-        owners = tuple(
-            index
-            for index, item in enumerate(scoped)
-            if any(cell.day == day for cell in item.scope)
-        )
-        if blocks and blocks[-1][0] == owners:
-            blocks[-1][1].add(day)
-        else:
-            blocks.append((owners, {day}))
-    pieces: list[tuple[int, set[CoverageCell]]] = []
-    for owners, block_days in blocks:
-        for index in owners:
-            cells_in = {cell for cell in scoped[index].scope if cell.day in block_days}
-            if cells_in:
-                if pieces and pieces[-1][0] == index:
-                    pieces[-1][1].update(cells_in)
-                else:
-                    pieces.append((index, set(cells_in)))
-    out_scoped: list[Any] = []
-    out_rows: list[dict[str, Any]] = []
-    for index, piece_cells in pieces:
-        source_item = scoped[index]
-        frozen = frozenset(piece_cells)
-        out_scoped.append(ScopedRevision(source_item.revision, frozen, source_item.provider))
-        row_copy = dict(rows[index])
-        row_copy["scope"] = _cells(frozen)
-        out_rows.append(row_copy)
-    return out_scoped, out_rows
-
-
 def _strict_local_counts_valid(counters: Mapping[str, int]) -> bool:
     keys = (
         "constructor_attempts",
@@ -1835,11 +1789,6 @@ def _preflight(
             if not _strict_local_counts_valid(counters):
                 raise ValueError("strict-local host counts unavailable or nonzero")
             manifest["strict_local_zero_host_live"] = True
-        composed_scoped, composed_rows = _compose_chronological_scopes(
-            scoped, list(manifest["revisions"])
-        )
-        scoped[:] = composed_scoped
-        manifest["revisions"][:] = composed_rows
         manifest["status"] = "partial" if (remaining or read_only_field_gaps) else "success"
         manifest["gaps"] = _cells(remaining)
         if persist_manifest and spec.work_dir is not None:

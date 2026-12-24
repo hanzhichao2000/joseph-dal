@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import heapq
+import itertools
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -65,6 +67,48 @@ def _decode_scoped(
     return iter(legacy(revision, capability))
 
 
+def _windows_disjoint_in_order(items: tuple[ScopedRevision[Revision], ...]) -> bool:
+    for left, right in itertools.pairwise(items):
+        if not isinstance(left.revision, AdmittedRevision) or not isinstance(
+            right.revision, AdmittedRevision
+        ):
+            return False
+        left_window = left.revision.record.window
+        right_window = right.revision.record.window
+        if left_window is None or right_window is None:
+            return False
+        if left_window.end >= right_window.start:
+            return False
+    return True
+
+
+def _plan_segments(
+    revisions: tuple[ScopedRevision[Revision], ...],
+) -> list[tuple[str, tuple[ScopedRevision[Revision], ...]]]:
+    """Group disjoint scopes with overlapping time windows for lazy timestamp merge."""
+    runs: list[list[ScopedRevision[Revision]]] = []
+    current: list[ScopedRevision[Revision]] = []
+    current_cells: set[CoverageCell] = set()
+    for item in revisions:
+        if current and item.scope & current_cells:
+            runs.append(current)
+            current = []
+            current_cells = set()
+        current.append(item)
+        current_cells.update(item.scope)
+    if current:
+        runs.append(current)
+
+    segments: list[tuple[str, tuple[ScopedRevision[Revision], ...]]] = []
+    for run in runs:
+        packed = tuple(run)
+        if len(run) > 1 and not _windows_disjoint_in_order(packed):
+            segments.append(("merge", packed))
+        else:
+            segments.append(("sequential", packed))
+    return segments
+
+
 class Stream(Generic[Revision, Event]):
     def __init__(
         self,
@@ -80,63 +124,48 @@ class Stream(Generic[Revision, Event]):
         if capability == "corporate-action" and cutoff is None:
             raise ValueError("corporate-action reads require an explicit cutoff")
         self._cutoff = cutoff
-        self._revisions = iter(revisions)
+        self._source_revisions = revisions
+        self._segments = _plan_segments(tuple(revisions))
+        self._seg_index = 0
+        self._active: Iterator[tuple[datetime, Event]] | None = None
         self._capability = capability
         self._provider = provider
-        self._events: Iterator[tuple[CoverageCell, datetime, Event]] | None = None
-        self._scope: frozenset[CoverageCell] = frozenset()
         self._pending: tuple[datetime, Event] | None = None
         self._last: datetime | None = None
         self._closed = False
         self._exhausted = False
         self._error: Exception | None = None
 
-    def peek(self) -> datetime | None:
-        if self._closed:
-            raise ValueError("stream is closed")
-        if self._error is not None:
-            raise self._error
-        if self._pending is not None:
-            return self._pending[0]
-        if self._exhausted:
-            return None
+    def _iter_one(self, scoped: ScopedRevision[Revision]) -> Iterator[tuple[datetime, Event]]:
+        if any(cell.capability_id != self._capability for cell in scoped.scope):
+            raise ValueError("scope capability mismatch")
+        if not isinstance(scoped.revision, AdmittedRevision):
+            raise TypeError("revision must be an AdmittedRevision")
+        revision: AdmittedRevision = scoped.revision
+        selected_provider = self._provider if self._provider is not None else scoped.provider
+        legacy_id = getattr(selected_provider, "legacy_capability_id", None)
+        if revision.record.capability_id not in (self._capability, legacy_id):
+            raise ValueError("revision capability mismatch")
+        scope = scoped.scope
+        revision._verify_files()
+        if not scope:
+            return
+        provider = self._provider if self._provider is not None else scoped.provider
+        events = _decode_scoped(provider, revision, self._capability, scope)
+        local_last: datetime | None = None
         try:
             while True:
-                if self._events is None:
-                    try:
-                        scoped = next(self._revisions)
-                    except StopIteration:
-                        self._exhausted = True
-                        return None
-                    if any(cell.capability_id != self._capability for cell in scoped.scope):
-                        raise ValueError("scope capability mismatch")
-                    if not isinstance(scoped.revision, AdmittedRevision):
-                        raise TypeError("revision must be an AdmittedRevision")
-                    selected_provider = (
-                        self._provider if self._provider is not None else scoped.provider
-                    )
-                    legacy_id = getattr(selected_provider, "legacy_capability_id", None)
-                    if scoped.revision.record.capability_id not in (self._capability, legacy_id):
-                        raise ValueError("revision capability mismatch")
-                    self._scope = scoped.scope
-                    scoped.revision._verify_files()
-                    if not self._scope:
-                        continue
-                    provider = self._provider if self._provider is not None else scoped.provider
-                    self._events = _decode_scoped(
-                        provider, scoped.revision, self._capability, self._scope
-                    )
                 try:
-                    cell, timestamp, event = next(self._events)
+                    cell, timestamp, event = next(events)
                 except StopIteration:
-                    self._events = None
-                    continue
-                if cell not in self._scope:
+                    return
+                if cell not in scope:
                     continue
                 if not isinstance(timestamp, datetime) or timestamp.utcoffset() != timedelta(0):
                     raise ValueError("event time must be timezone-aware UTC")
-                if self._last is not None and timestamp < self._last:
+                if local_last is not None and timestamp < local_last:
                     raise ValueError("event time decreased")
+                local_last = timestamp
                 if self._cutoff is not None and timestamp > self._cutoff:
                     continue
                 if (
@@ -150,11 +179,78 @@ class Stream(Generic[Revision, Event]):
                     and self._capability == "spot-bar"
                     and isinstance(event, Mapping)
                 ):
-                    # Cached rows can predate acquisition-time checks. Never rewrite their receipts.
                     from joseph_dal.row_provider import _clocked_fields
                     from joseph_dal.schemas import DAILY_BARS
 
                     _clocked_fields(dict(event), self._cutoff, DAILY_BARS.pit_fields)
+                yield timestamp, event
+        finally:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
+
+    def _iter_sequential(
+        self, items: tuple[ScopedRevision[Revision], ...]
+    ) -> Iterator[tuple[datetime, Event]]:
+        for scoped in items:
+            yield from self._iter_one(scoped)
+
+    def _iter_merged(
+        self, items: tuple[ScopedRevision[Revision], ...]
+    ) -> Iterator[tuple[datetime, Event]]:
+        iterators: list[Iterator[tuple[datetime, Event]]] = []
+        heap: list[tuple[datetime, int, int, Event]] = []
+        counter = 0
+        try:
+            for idx, scoped in enumerate(items):
+                it = self._iter_one(scoped)
+                iterators.append(it)
+                first = next(it, None)
+                if first is not None:
+                    heapq.heappush(heap, (first[0], counter, idx, first[1]))
+                    counter += 1
+            while heap:
+                timestamp, _order, idx, event = heapq.heappop(heap)
+                yield timestamp, event
+                nxt = next(iterators[idx], None)
+                if nxt is not None:
+                    heapq.heappush(heap, (nxt[0], counter, idx, nxt[1]))
+                    counter += 1
+        finally:
+            for it in iterators:
+                close = getattr(it, "close", None)
+                if callable(close):
+                    close()
+
+    def peek(self) -> datetime | None:
+        if self._closed:
+            raise ValueError("stream is closed")
+        if self._error is not None:
+            raise self._error
+        if self._pending is not None:
+            return self._pending[0]
+        if self._exhausted:
+            return None
+        try:
+            while True:
+                if self._active is None:
+                    if self._seg_index >= len(self._segments):
+                        self._exhausted = True
+                        return None
+                    mode, seg_items = self._segments[self._seg_index]
+                    self._seg_index += 1
+                    self._active = (
+                        self._iter_sequential(seg_items)
+                        if mode == "sequential"
+                        else self._iter_merged(seg_items)
+                    )
+                try:
+                    timestamp, event = next(self._active)
+                except StopIteration:
+                    self._active = None
+                    continue
+                if self._last is not None and timestamp < self._last:
+                    raise ValueError("event time decreased")
                 self._pending = timestamp, event
                 return timestamp
         except Exception as exc:
@@ -174,11 +270,12 @@ class Stream(Generic[Revision, Event]):
         if self._closed:
             return
         self._closed = True
-        if self._events is not None:
-            close = getattr(self._events, "close", None)
+        if self._active is not None:
+            close = getattr(self._active, "close", None)
             if close is not None:
                 close()
-        close_revisions = getattr(self._revisions, "close", None)
+            self._active = None
+        close_revisions = getattr(self._source_revisions, "close", None)
         if close_revisions is not None:
             close_revisions()
 

@@ -1174,3 +1174,128 @@ def test_journal_records_independent_pass_results_and_never_timeout_received(tmp
     assert any("close" in entry["missing_fields"] for entry in on_disk["field_gaps"])
     exc_manifest = caught.value.manifest
     assert exc_manifest is not None and exc_manifest["gaps"] == on_disk["gaps"]
+
+
+@pytest.mark.parametrize("case", ["two_day_gap", "minute_offset"])
+def test_scoped_merge_by_actual_timestamp_cold_warm_replay(tmp_path, case):
+    from datetime import timedelta
+
+    from joseph_dal.batch import _BatchSource
+    from joseph_dal.preflight import _cells
+    from joseph_dal.streaming import open_stream as stream_open
+
+    days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+    symbols = ("AAA", "BBB")
+    base_stamp = datetime(2024, 1, 2, 9, 30, tzinfo=UTC)
+    cells = [CoverageCell("spot-bar", day, symbol) for day in days for symbol in symbols]
+    if case == "two_day_gap":
+        gap_cells = {
+            CoverageCell("spot-bar", days[1], "AAA"),
+            CoverageCell("spot-bar", days[2], "AAA"),
+        }
+    else:
+        gap_cells = {CoverageCell("spot-bar", days[1], "AAA")}
+    expected_pairs = {(day, symbol) for day in days for symbol in symbols}
+
+    def stamp_for(day, symbol):
+        stamp = base_stamp + timedelta(days=(day - days[0]).days)
+        if case == "minute_offset" and symbol == "BBB":
+            stamp += timedelta(minutes=1)
+        return stamp
+
+    def row_for(day, symbol):
+        stamp = stamp_for(day, symbol)
+        return {
+            "day": day.isoformat(),
+            "symbol": symbol,
+            "timestamp": stamp,
+            "known_at": stamp,
+            "open": 10.0,
+            "high": 11.0,
+            "low": 9.0,
+            "close": 10.5,
+            "volume": 5.0,
+        }
+
+    calls = []
+
+    def fetch(requested):
+        calls.append(frozenset(requested))
+        out = []
+        for cell in sorted(requested, key=lambda c: (c.day, c.symbol or "")):
+            row = row_for(cell.day, cell.symbol)
+            if len(calls) == 1 and cell in gap_cells:
+                row["close"] = None
+                row["missing"] = ["close"]
+            out.append(row)
+        return out
+
+    reg = _spot_registration("timestamp-merge-fixture", fetch)
+    providers = {reg.provider_id: reg}
+    cache = tmp_path / "cache"
+
+    cold = select_preflight(
+        cells, [reg.provider_id], providers, work_dir=tmp_path / "cold", cache_dir=cache
+    )[1]
+    assert cold.manifest["status"] == "success"
+    assert len(calls) == 2
+    assert calls[1] == frozenset(gap_cells)
+
+    def drain_and_check(result):
+        revisions = result.revisions
+        rows_manifest = result.manifest["revisions"]
+        assert len(revisions) == len(rows_manifest)
+        for item, row in zip(revisions, rows_manifest):
+            assert _cells(item.scope) == row["scope"]
+        stream = stream_open(revisions, "spot-bar", reg.provider)
+        rows = []
+        try:
+            while True:
+                try:
+                    rows.append(stream.next())
+                except StopIteration:
+                    break
+        finally:
+            stream.close()
+        assert len(rows) == 6
+        assert {(r["day"], r["symbol"]) for r in rows} == expected_pairs
+        stamps = [
+            datetime.fromisoformat(r["timestamp"])
+            if isinstance(r["timestamp"], str)
+            else r["timestamp"]
+            for r in rows
+        ]
+        assert stamps == sorted(stamps)
+
+    drain_and_check(cold)
+
+    reg._cache_indexes.clear()
+    calls.clear()
+    warm = select_preflight(
+        cells,
+        [reg.provider_id],
+        providers,
+        work_dir=tmp_path / "warm",
+        cache_dir=cache,
+        persist_manifest=False,
+    )[1]
+    assert warm.manifest["status"] == "success"
+    assert calls == []
+    drain_and_check(warm)
+
+    strict_src = _BatchSource(
+        reg,
+        reg.capabilities["spot-bar"],
+        "strict_local",
+        tmp_path / "replay-work",
+        tmp_path / "replay-target",
+    )
+    replayed = preflight(
+        cells,
+        SourceSpec(strict_src, manifest=cold.manifest),
+        persist_manifest=False,
+    )
+    assert replayed.manifest["status"] == "success"
+    assert replayed.manifest["read_policy"] == "strict_local"
+    assert replayed.manifest["host_counters"]["dispatch_attempts"] == 0
+    drain_and_check(replayed)
