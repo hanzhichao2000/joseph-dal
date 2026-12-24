@@ -41,6 +41,12 @@ known_at) ...))`. There must be exactly one completeness evidence item for each
 cell, bound to that revision's ID and digest. A product with no contracts still
 has complete coverage and completeness evidence, but yields zero rows.
 
+A row provider supplies this evidence through `RowFetchResult.completeness`, a mapping
+from each fetched cell to the aware time its enumeration was known complete. It is accepted
+only for `future-contract-catalog`, is stored in the revision as `catalog-completeness.json`
+(covered by the content digest), and coverage is complete only when every covered cell has
+evidence; revisions without it report incomplete coverage as before.
+
 ## Contract observations
 
 Each streamed row is a Python object with `symbol` as a string and

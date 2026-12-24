@@ -701,6 +701,8 @@ class RowFetchResult:
 
     rows: Iterable[Row]
     covered_empty: frozenset[CoverageCell] = frozenset()
+    # future-contract-catalog only: aware time at which each fetched cell's enumeration was complete.
+    completeness: Mapping[CoverageCell, datetime] = field(default_factory=dict)
 
 
 FetchRows = Callable[[frozenset[CoverageCell]], Iterable[Row] | RowFetchResult]
