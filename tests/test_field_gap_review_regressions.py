@@ -1017,15 +1017,18 @@ def test_superseded_middle_day_composes_chronological_cold_warm_replay(tmp_path)
     from joseph_dal.streaming import open_stream as stream_open
 
     days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+    symbols = ("AAA", "BBB")
     base_stamp = datetime(2024, 1, 2, 9, 30, tzinfo=UTC)
-    cells = [CoverageCell("spot-bar", day, "AAA") for day in days]
+    cells = [CoverageCell("spot-bar", day, symbol) for day in days for symbol in symbols]
+    gap_cell = CoverageCell("spot-bar", days[1], "AAA")
+    expected_pairs = {(day, symbol) for day in days for symbol in symbols}
 
-    def row_for(day):
+    def row_for(day, symbol):
         offset = (day - days[0]).days
         stamp = base_stamp + timedelta(days=offset)
         return {
             "day": day.isoformat(),
-            "symbol": "AAA",
+            "symbol": symbol,
             "timestamp": stamp,
             "known_at": stamp,
             "open": 10.0,
@@ -1040,9 +1043,9 @@ def test_superseded_middle_day_composes_chronological_cold_warm_replay(tmp_path)
     def fetch(requested):
         calls.append(frozenset(requested))
         out = []
-        for cell in sorted(requested, key=lambda c: c.day):
-            row = row_for(cell.day)
-            if len(calls) == 1 and cell.day == days[1]:
+        for cell in sorted(requested, key=lambda c: (c.day, c.symbol or "")):
+            row = row_for(cell.day, cell.symbol)
+            if len(calls) == 1 and cell == gap_cell:
                 row["close"] = None
                 row["missing"] = ["close"]
             out.append(row)
@@ -1057,7 +1060,7 @@ def test_superseded_middle_day_composes_chronological_cold_warm_replay(tmp_path)
     )[1]
     assert cold.manifest["status"] == "success"
     assert len(calls) == 2
-    assert calls[1] == frozenset({cells[1]})
+    assert calls[1] == frozenset({gap_cell})
 
     def drain(revisions):
         stream = stream_open(revisions, "spot-bar", reg.provider)
@@ -1072,8 +1075,9 @@ def test_superseded_middle_day_composes_chronological_cold_warm_replay(tmp_path)
             stream.close()
         return rows
 
-    def assert_024(rows):
-        assert [r["day"] for r in rows] == days
+    def assert_six_ordered(rows):
+        assert len(rows) == 6
+        assert {(r["day"], r["symbol"]) for r in rows} == expected_pairs
         stamps = [
             datetime.fromisoformat(r["timestamp"])
             if isinstance(r["timestamp"], str)
@@ -1082,7 +1086,7 @@ def test_superseded_middle_day_composes_chronological_cold_warm_replay(tmp_path)
         ]
         assert stamps == sorted(stamps)
 
-    assert_024(drain(cold.revisions))
+    assert_six_ordered(drain(cold.revisions))
 
     reg._cache_indexes.clear()
     calls.clear()
@@ -1096,7 +1100,7 @@ def test_superseded_middle_day_composes_chronological_cold_warm_replay(tmp_path)
     )[1]
     assert warm.manifest["status"] == "success"
     assert calls == []
-    assert_024(drain(warm.revisions))
+    assert_six_ordered(drain(warm.revisions))
 
     strict_src = _BatchSource(
         reg,
@@ -1113,7 +1117,7 @@ def test_superseded_middle_day_composes_chronological_cold_warm_replay(tmp_path)
     assert replayed.manifest["status"] == "success"
     assert replayed.manifest["read_policy"] == "strict_local"
     assert replayed.manifest["host_counters"]["dispatch_attempts"] == 0
-    assert_024(drain(replayed.revisions))
+    assert_six_ordered(drain(replayed.revisions))
 
 
 @pytest.mark.parametrize("second_mode", ["timeout", "empty"])

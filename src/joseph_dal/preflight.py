@@ -396,9 +396,7 @@ def _contract_gap_entry(cell: CoverageCell, contract: str) -> dict[str, Any]:
 def _compose_chronological_scopes(
     scoped: list[Any], rows: list[dict[str, Any]]
 ) -> tuple[list[Any], list[dict[str, Any]]]:
-    """Split scopes only at uncovered day gaps and order runs chronologically."""
-    from datetime import timedelta
-
+    """Compose disjoint scopes into minimal pieces per actual-date owner blocks."""
     from joseph_dal.streaming import ScopedRevision
 
     if len(scoped) != len(rows) or not scoped:
@@ -408,35 +406,32 @@ def _compose_chronological_scopes(
         return scoped, rows
     if len(set(all_cells)) != len(all_cells):
         return scoped, rows
-    pieces: list[tuple[Any, int, int, set[CoverageCell]]] = []
-    for index, item in enumerate(scoped):
-        by_day: dict[Any, set[CoverageCell]] = {}
-        for cell in item.scope:
-            by_day.setdefault(cell.day, set()).add(cell)
-        days = sorted(by_day)
-        runs: list[tuple[Any, set[CoverageCell]]] = []
-        current_start: Any = None
-        current_last: Any = None
-        current_cells: set[CoverageCell] = set()
-        for day in days:
-            if current_last is None or day - current_last != timedelta(days=1):
-                if current_last is not None:
-                    runs.append((current_start, current_cells))
-                current_start = day
-                current_cells = set(by_day[day])
-            else:
-                current_cells.update(by_day[day])
-            current_last = day
-        if current_last is not None:
-            runs.append((current_start, current_cells))
-        for run_index, (start_day, run_cells) in enumerate(runs):
-            pieces.append((index, start_day, run_index, run_cells))
-    pieces.sort(key=lambda part: (part[1], part[0], part[2]))
+    days = sorted({cell.day for cell in all_cells if cell.day is not None})
+    blocks: list[tuple[tuple[int, ...], set[Any]]] = []
+    for day in days:
+        owners = tuple(
+            index
+            for index, item in enumerate(scoped)
+            if any(cell.day == day for cell in item.scope)
+        )
+        if blocks and blocks[-1][0] == owners:
+            blocks[-1][1].add(day)
+        else:
+            blocks.append((owners, {day}))
+    pieces: list[tuple[int, set[CoverageCell]]] = []
+    for owners, block_days in blocks:
+        for index in owners:
+            cells_in = {cell for cell in scoped[index].scope if cell.day in block_days}
+            if cells_in:
+                if pieces and pieces[-1][0] == index:
+                    pieces[-1][1].update(cells_in)
+                else:
+                    pieces.append((index, set(cells_in)))
     out_scoped: list[Any] = []
     out_rows: list[dict[str, Any]] = []
-    for index, _start_day, _run_index, run_cells in pieces:
+    for index, piece_cells in pieces:
         source_item = scoped[index]
-        frozen = frozenset(run_cells)
+        frozen = frozenset(piece_cells)
         out_scoped.append(ScopedRevision(source_item.revision, frozen, source_item.provider))
         row_copy = dict(rows[index])
         row_copy["scope"] = _cells(frozen)
