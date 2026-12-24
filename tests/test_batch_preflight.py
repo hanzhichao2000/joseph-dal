@@ -835,7 +835,9 @@ def test_partial_preflight_is_verified_and_never_dispatches(tmp_path, plugins):
     assert result.gaps == {OTHER}
     assert result.manifest["status"] == "partial"
     assert result.revisions[0].scope == {CELL}
-    assert not (tmp_path / "partial" / "manifest.json").exists()
+    partial_manifest = json.loads((tmp_path / "partial" / "manifest.json").read_text())
+    assert partial_manifest["status"] == "partial"
+    assert partial_manifest["gaps"]
     _, empty = select_preflight(
         {OTHER},
         ["preferred"],

@@ -917,6 +917,7 @@ def select_preflight(
         raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     last_gap = requested
     last_manifest: dict[str, Any] | None = None
+    last_payload: dict[str, Any] | None = None
     last_memory_manifest: dict[str, Any] | None = None
     file_manifest_persisted = False
     host_totals: dict[str, int] = {}
@@ -990,6 +991,7 @@ def select_preflight(
                         admitted.manifest["source_counters"] = memory_sink.summary()
                 except GapError as exc:
                     last_gap = exc.gaps
+                    last_payload = exc.payload
                     last_memory_manifest = {
                         "status": "failure",
                         "mode": MEMORY_MODE,
@@ -1072,6 +1074,7 @@ def select_preflight(
                         finalize_manifest(exc.manifest)
                     raise
                 last_gap = exc.gaps
+                last_payload = exc.payload
                 continue
             except UnsupportedDemand as exc:
                 exc_manifest = exc.manifest  # type: ignore[attr-defined]
@@ -1091,6 +1094,7 @@ def select_preflight(
                         finalize_manifest(exc_manifest)
                     raise
                 last_gap = requested
+                last_payload = None
                 continue
             persisted_snapshot = (
                 copy.deepcopy(result.manifest) if persist_manifest and not result.gaps else None
@@ -1127,6 +1131,6 @@ def select_preflight(
                 }
             )
         finalize_manifest(final_manifest, persist=file_manifest_persisted)
-        error = GapError(last_gap)
+        error = GapError(last_gap, payload=last_payload)
         error.manifest = final_manifest
         raise error
