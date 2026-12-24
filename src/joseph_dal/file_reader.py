@@ -38,8 +38,13 @@ def _document(manifest: Mapping[str, Any] | str | Path) -> dict[str, Any]:
         raise TypeError("export manifest lacks expected chunks")
     expected_keys = [(item["start"], item["end"]) for item in expected]
     chunk_keys = [(chunk["window"]["start"], chunk["window"]["end"]) for chunk in chunks]
+    if len(set(expected_keys)) != len(expected_keys) or len(set(chunk_keys)) != len(chunk_keys):
+        raise ValueError("duplicate export chunk window")
     if sorted(expected_keys) != sorted(chunk_keys) or len(expected_keys) != len(chunk_keys):
         raise ValueError("export manifest does not cover all expected chunks")
+    demand = [cell for chunk in chunks for cell in _demand_from_json(chunk["demand"])]
+    if len(set(demand)) != len(demand):
+        raise ValueError("duplicate export demand cell")
     return value
 
 

@@ -271,3 +271,39 @@ def test_export_stream_orders_cached_later_revision_before_newer_gap_revision(tm
 
     assert actual == expected
     assert stamps == [datetime(2024, 1, day, tzinfo=UTC) for day in range(2, 6)]
+
+
+def _single_day_export(tmp_path):
+    bars = make_row_provider("fix-bars", "spot-bar")
+    cal = calendar_provider()
+    providers = providers_map(bars, cal)
+    return export_window(
+        "fix-bars",
+        "spot-bar",
+        start=date(2024, 1, 2),
+        end=date(2024, 1, 2),
+        symbols=["AAA"],
+        providers=providers,
+        sources=CAL_SOURCE,
+        lake_dir=tmp_path / "duplicate-lake",
+    )
+
+
+def test_duplicate_chunk_window_is_refused_before_stream_construction(tmp_path):
+    manifest = _single_day_export(tmp_path)
+    manifest["chunks"].append(deepcopy(manifest["chunks"][0]))
+    manifest["expected_chunks"].append(deepcopy(manifest["expected_chunks"][0]))
+
+    with pytest.raises(ValueError, match="duplicate export chunk window"):
+        open_export(manifest)
+
+
+def test_overlapping_chunk_demand_is_refused_before_stream_construction(tmp_path):
+    manifest = _single_day_export(tmp_path)
+    duplicate = deepcopy(manifest["chunks"][0])
+    duplicate["window"] = {"start": "2024-01-03", "end": "2024-01-03"}
+    manifest["chunks"].append(duplicate)
+    manifest["expected_chunks"].append({"start": "2024-01-03", "end": "2024-01-03"})
+
+    with pytest.raises(ValueError, match="duplicate export demand cell"):
+        open_export(manifest)
