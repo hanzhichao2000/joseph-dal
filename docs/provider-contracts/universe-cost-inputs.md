@@ -54,6 +54,10 @@ Each streamed row is a Python object with `symbol` as a string and
 are objects with `known_at` as an aware `datetime` and `value` as a finite,
 nonnegative number; open interest is normally an integer. The row's symbol and
 date must equal the corresponding observation cell's symbol and day.
+Row providers may instead emit the row shape: `day` as a `datetime.date`
+equal to the cell day, flat `open_interest`, `volume`, and `close` values, and
+a `field_known_at` mapping with one aware clock per field. Admission wraps each
+flat field with its own clock; a field without a clock is not usable.
 Coverage is `Coverage(source, schema, cells, True)`.
 
 ## Visibility

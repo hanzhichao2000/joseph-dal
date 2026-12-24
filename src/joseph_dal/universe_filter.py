@@ -217,6 +217,7 @@ def admitted_observations(result: Any, cells: frozenset[Any]) -> tuple[list[Any]
         )
     if remaining:
         raise ValueError("missing observation coverage")
+    from joseph_dal.schemas import CONTRACT_OBSERVATION
     from joseph_dal.streaming import _decode_scoped
 
     class CheckedProvider:
@@ -227,14 +228,32 @@ def admitted_observations(result: Any, cells: frozenset[Any]) -> tuple[list[Any]
             for cell, timestamp, event in _decode_scoped(
                 self.provider, revision, capability, cells
             ):
-                if cell in cells and (
-                    not isinstance(event, dict)
-                    or event.get("symbol") != cell.symbol
-                    or cell.day is None
-                    or event.get("trading_date") != cell.day.isoformat()
-                ):
-                    raise ValueError("observation identity mismatch")
+                if cell in cells:
+                    event = self._normalized(cell, event)
                 yield cell, timestamp, event
+
+        @staticmethod
+        def _normalized(cell: Any, event: Any) -> Any:
+            if (
+                not isinstance(event, dict)
+                or event.get("symbol") != cell.symbol
+                or cell.day is None
+            ):
+                raise ValueError("observation identity mismatch")
+            day = event.get("day")
+            if event.get("trading_date") == cell.day.isoformat():
+                return event
+            if type(day) is not date or day != cell.day:
+                raise ValueError("observation identity mismatch")
+            # Row-provider shape: flat fields with per-field clocks. A field
+            # without its own clock stays flat so the consumer fails closed.
+            clocks = event.get("field_known_at")
+            event = dict(event, trading_date=cell.day.isoformat())
+            if isinstance(clocks, dict):
+                for field in CONTRACT_OBSERVATION.fields:
+                    if field in event and not isinstance(event[field], dict) and field in clocks:
+                        event[field] = {"value": event[field], "known_at": clocks[field]}
+            return event
 
     checked = [
         ScopedRevision(item.revision, item.scope, CheckedProvider(item.provider))

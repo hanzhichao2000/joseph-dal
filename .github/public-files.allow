@@ -202,6 +202,7 @@ tests/test_revision_publish.py
 tests/test_row_discovery.py
 tests/test_row_provider.py
 tests/test_row_catalog_completeness.py
+tests/test_row_observation_shape.py
 tests/test_row_registration.py
 tests/test_row_store.py
 tests/test_schema_gate.py
