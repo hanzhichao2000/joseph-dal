@@ -547,3 +547,41 @@ def test_different_symbols_or_window_same_lake_refused_without_mixing(tmp_path, 
     saved = json.loads((lake / EXPORT_MANIFEST_NAME).read_text())
     assert saved == first
     assert read_export(saved, providers, work_dir=tmp_path / "replay-2") == first_rows
+
+
+def test_calendar_cache_false_refused_before_any_provider_call(tmp_path):
+    bars = make_row_provider("fix-bars", "spot-bar")
+    cal = calendar_provider()
+    providers = providers_map(bars, cal)
+    with pytest.raises(DalHostError, match="cache"):
+        export_window(
+            "fix-bars",
+            "spot-bar",
+            start=date(2024, 1, 2),
+            end=date(2024, 1, 5),
+            symbols=["AAA"],
+            providers=providers,
+            provider_settings={"fixture-cal": {"cache": False}},
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=tmp_path / "lake",
+        )
+    assert bars.calls == [] and cal.calls == []
+
+
+def test_unsupported_minute_interval_refused_before_calendar_calls(tmp_path):
+    minute = make_row_provider("fix-minute", "spot-bar-minute", supported_intervals=(5,))
+    cal = calendar_provider()
+    providers = providers_map(minute, cal)
+    with pytest.raises((DalHostError, ValueError), match="interval"):
+        export_window(
+            "fix-minute",
+            "spot-bar-minute",
+            start=date(2024, 1, 2),
+            end=date(2024, 1, 5),
+            symbols=["AAA"],
+            interval=1,
+            providers=providers,
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=tmp_path / "lake",
+        )
+    assert minute.calls == [] and cal.calls == []

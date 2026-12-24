@@ -29,13 +29,17 @@ from joseph_dal.counters import CounterSink
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError, ProviderDiscoveryError
 from joseph_dal.host import _entry_points, _load_entry_point
-from joseph_dal.preflight import GapError, _cells, _persist
+from joseph_dal.preflight import _cells, _persist
 from joseph_dal.protocols import PROVIDER_ENTRY_POINT_GROUP
 from joseph_dal.row_provider import Row
 from joseph_dal.schemas import capability_descriptor, default_registry
 from joseph_dal.streaming import _decode_scoped
 
 EXPORT_MANIFEST_NAME = "export-manifest.json"
+
+
+class ExportIncompleteError(DalHostError, ValueError):
+    """Raised when replaying an export manifest that is not a complete run."""
 
 
 @contextmanager
@@ -162,6 +166,17 @@ def _validate_target(
     if shape.interval_scoped:
         if type(interval) is not int or interval <= 0:
             raise DalHostError(f"positive interval is required for capability {capability!r}")
+        row_spec = getattr(registration.provider, "row_spec", None)
+        supported = (
+            getattr(row_spec, "supported_intervals", ())
+            if row_spec is not None
+            else getattr(registration.provider, "supported_intervals", ())
+        )
+        if supported and interval not in supported:
+            raise DalHostError(
+                f"unsupported interval {interval} for capability {capability!r}; "
+                f"supported intervals: {sorted(supported)}"
+            )
     elif interval is not None:
         raise DalHostError(f"interval is not valid for capability {capability!r}")
 
@@ -183,6 +198,12 @@ def _validate_target(
             raise DalHostError(
                 f"configured trading-calendar source provider {name!r} is not registered "
                 f"serving {TRADING_CALENDAR!r}"
+            )
+        cal_policy = resolve_cache_policy(cal_reg, provider_settings)
+        if not cal_policy.effective:
+            raise DalHostError(
+                f"calendar provider {name!r} resolves cache: false from {cal_policy.source}; "
+                "export requires published revisions"
             )
     return shape, symbol_tuple, list(calendar_raw)
 
@@ -231,7 +252,6 @@ def export_window(
     doc_window = {"start": start.isoformat(), "end": end.isoformat()}
     doc_symbols = list(symbol_tuple) if shape.symbol_scoped else None
     doc_interval = interval if shape.interval_scoped else None
-    existing_chunks: list[dict[str, Any]] = []
     if manifest_path.exists():
         existing = json.loads(manifest_path.read_text())
         if (
@@ -259,13 +279,25 @@ def export_window(
                 f"{manifest_path} already belongs to a different export request; "
                 "use a separate lake root"
             )
-        existing_chunks = [
-            c
-            for c in existing.get("chunks", [])
-            if isinstance(c, dict) and isinstance(c.get("window"), dict)
-        ]
-
     target_receipt = getattr(providers[provider_id].provider, "receipt_name", "receipt.json")
+    doc: dict[str, Any] = {
+        "version": 1,
+        "status": "incomplete",
+        "provider": provider_id,
+        "capability": capability,
+        "default_location": str(default_location),
+        "lake_dir": str(default_location),
+        "effective_location": str(effective_location),
+        "window": doc_window,
+        "symbols": doc_symbols,
+        "interval": doc_interval,
+        "calendar_admission": None,
+        "expected_chunks": [],
+        "chunks": [],
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    _persist(manifest_path, doc)
+
     calendar_record: dict[str, Any] | None = None
     trading_days: set[date] = set()
     if capability != TRADING_CALENDAR:
@@ -302,21 +334,9 @@ def export_window(
             "demand": copy.deepcopy(cal_result.manifest["demand"]),
             "revisions": copy.deepcopy(cal_result.manifest["revisions"]),
         }
+    doc["calendar_admission"] = calendar_record
 
-    doc: dict[str, Any] = {
-        "version": 1,
-        "provider": provider_id,
-        "capability": capability,
-        "default_location": str(default_location),
-        "lake_dir": str(default_location),
-        "effective_location": str(effective_location),
-        "window": doc_window,
-        "symbols": doc_symbols,
-        "interval": doc_interval,
-        "calendar_admission": calendar_record,
-        "chunks": existing_chunks,
-    }
-
+    expected: list[tuple[dict[str, str], frozenset[CoverageCell]]] = []
     for cs, ce in _month_windows(start, end):
         if capability == TRADING_CALENDAR:
             days = _civil_days(cs, ce)
@@ -334,7 +354,11 @@ def export_window(
         )
         if not cells:
             continue
-        window_info = {"start": cs.isoformat(), "end": ce.isoformat()}
+        expected.append(({"start": cs.isoformat(), "end": ce.isoformat()}, cells))
+    doc["expected_chunks"] = [window_info for window_info, _ in expected]
+    _persist(manifest_path, doc)
+
+    for window_info, cells in expected:
         try:
             with _chunk_work_dir(work_dir) as chunk_work:
                 _, result = select_preflight(
@@ -348,25 +372,19 @@ def export_window(
                     maintain=False,
                 )
         except Exception as exc:
-            err_manifest = exc.manifest if isinstance(exc, GapError) else None
-            raw_counters = (
-                err_manifest.get("source_counters") if isinstance(err_manifest, Mapping) else None
-            )
-            counters = (
-                copy.deepcopy(raw_counters)
-                if isinstance(raw_counters, dict)
-                else CounterSink().summary()
-            )
             failure_entry: dict[str, Any] = {
                 "window": window_info,
                 "status": "failure",
                 "demand": _cells(cells),
                 "cells": _cells(cells),
-                "source_counters": counters,
+                "source_counters": _failure_counters(exc),
                 "error": f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__,
                 "effective_location": str(effective_location),
             }
             _merge_chunk(manifest_path, doc, failure_entry)
+            raise
+        except BaseException:
+            _persist(manifest_path, doc)
             raise
         _protect_revisions(result.manifest, target_receipt)
         chunk_entry = copy.deepcopy(result.manifest)
@@ -378,7 +396,26 @@ def export_window(
             }
         )
         _merge_chunk(manifest_path, doc, chunk_entry)
+    doc["status"] = "complete"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    _persist(manifest_path, doc)
     return doc
+
+
+def _failure_counters(exc: Exception) -> dict[str, Any]:
+    candidates: list[BaseException] = [exc]
+    if isinstance(exc, DalHostError) and exc.__cause__ is not None:
+        candidates.append(exc.__cause__)
+    for err in candidates:
+        attrs = vars(err)
+        err_manifest = attrs.get("manifest", None)
+        if isinstance(err_manifest, Mapping):
+            counters = err_manifest.get("source_counters")
+            if isinstance(counters, Mapping) and "measured" in counters:
+                return copy.deepcopy(dict(counters))
+    unmeasured = CounterSink().summary()
+    unmeasured["measured"] = False
+    return unmeasured
 
 
 def read_export(
@@ -393,12 +430,40 @@ def read_export(
         if isinstance(manifest, (str, Path))
         else dict(manifest)
     )
+    if not isinstance(doc, dict) or doc.get("status") != "complete":
+        raise ExportIncompleteError(
+            "export manifest is incomplete; rerun export to completion before reading"
+        )
+    expected = doc.get("expected_chunks")
+    chunks = doc.get("chunks")
+    if not isinstance(expected, list) or not isinstance(chunks, list):
+        raise ExportIncompleteError("export manifest lacks expected chunk records")
+    expected_keys: list[tuple[str, str]] = []
+    for item in expected:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("start"), str)
+            or not isinstance(item.get("end"), str)
+        ):
+            raise ExportIncompleteError("invalid expected chunk window in export manifest")
+        expected_keys.append((item["start"], item["end"]))
+    chunk_keys: list[tuple[str, str]] = []
+    for chunk in chunks:
+        if (
+            not isinstance(chunk, dict)
+            or chunk.get("status") != "success"
+            or not isinstance(chunk.get("window"), dict)
+            or not isinstance(chunk["window"].get("start"), str)
+            or not isinstance(chunk["window"].get("end"), str)
+        ):
+            raise ExportIncompleteError("export manifest contains an unsuccessful chunk")
+        chunk_keys.append((chunk["window"]["start"], chunk["window"]["end"]))
+    if sorted(expected_keys) != sorted(chunk_keys) or len(expected_keys) != len(chunk_keys):
+        raise ExportIncompleteError("export manifest does not cover every expected chunk")
     provider_id = doc["provider"]
     capability = doc["capability"]
     rows: list[Row] = []
     for chunk in doc.get("chunks", []):
-        if chunk.get("status") != "success":
-            raise ValueError("cannot replay an export manifest containing non-success chunks")
         demand = _demand_from_json(chunk["demand"])
         with _chunk_work_dir(work_dir) as replay_work:
             _, result = select_preflight(

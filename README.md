@@ -1027,9 +1027,11 @@ no cells. Exporting `trading-calendar` itself keeps every civil day in the windo
 `is_trading` value. Calendar admission runs in its own `select_preflight` call and its
 `source_counters` are recorded separately under `calendar_admission`, never folded into the
 target capability's counters. Event-scoped, snapshot-only, authority-receipt and non-by-date
-capabilities, providers resolving to `cache: false`, missing symbols for symbol-scoped shapes,
-invalid intervals, a missing `trading-calendar` source and providers without a calendar
-capability are all refused before any data access.
+capabilities, missing symbols for symbol-scoped shapes, invalid intervals, a missing
+`trading-calendar` source and providers without a calendar capability are all refused before any
+data access. Every participating provider — target and configured calendar sources alike — must
+resolve to `cache: true`, and the requested interval must be in the target's declared
+`supported_intervals` when non-empty; all of these are also refused before any calendar call.
 
 The window is split into calendar-month chunks and processed in order; months with no cells are
 skipped. Each chunk calls `select_preflight` with `local_first` against the lake location, an
@@ -1056,8 +1058,19 @@ metadata like `.dal-access`, not part of the payload and receipt file set.
 `export-manifest.json` is rewritten atomically after each chunk and merges chunks by `(window.start,
 window.end)`. If the file already exists, its provider, capability, full window start/end, symbols,
 interval and effective location must match the current request; any mismatch is refused before data
-access rather than mixed or overwritten. An identical re-run after a failure replaces the failed
-chunk entry with its final result. Each chunk entry stores its `window`, `cells`, `status`, `source`, `schema_version`,
+access rather than mixed or overwritten. Each run regenerates expected chunk windows from the
+current admitted calendar (months with no current cells are not expected and carry no stale
+entries), persists an initial top-level `status: "incomplete"` manifest with an `expected_chunks`
+list before admission, updates it as chunks complete, and only flips to `status: "complete"` in
+one final atomic write after every expected chunk succeeds. An all-non-trading target window
+therefore writes a `complete` manifest with `chunks: []`. An interruption or failure leaves
+`status: "incomplete"` on disk (completed chunks kept for inspection, and a failed chunk entry
+recording its failure). `read_export` refuses any manifest whose top-level status is not
+`complete` or whose chunks do not cover every expected chunk with `status: "success"`, so partial
+results or superseded chunks are never replayed as complete. Failed chunk `source_counters` keep
+the measured attempts, outcomes and client constructions attached to the failure's preflight
+manifest without double counting; if an exception carries no counter observation, the fallback
+sets `measured: false` rather than claiming a measured zero. Each successful chunk stores its `window`, `cells`, `status`, `source`, `schema_version`,
 `capability_id`, the successful preflight's `demand` and `revisions` entries (`root`, `record`,
 `scope`), and `source_counters`. Resumed closed-week chunks show `attempts: 0`, `dispatches: 0`
 and `measured: true`. DAL's own dispatch counts stay in `host_counters`

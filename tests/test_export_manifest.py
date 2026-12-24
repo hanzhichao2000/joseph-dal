@@ -79,3 +79,81 @@ def test_per_chunk_manifest_counters_scopes_and_dispatch_not_calls(tmp_path):
         assert isinstance(entry["record"], dict) and entry["record"]["revision_id"]
         assert isinstance(entry["scope"], list) and entry["scope"]
     assert all(c in jan["demand"] for r in jan["revisions"] for c in r["scope"])
+
+
+def test_target_timeout_persists_failed_attempt_and_construction_counters(tmp_path):
+    import pytest as _pytest
+
+    from joseph_dal.counters import report_live_client_construction
+    from joseph_dal.exceptions import DalHostError as DHE
+    from joseph_dal.export import EXPORT_MANIFEST_NAME
+
+    def timeout_fetch(cells):
+        report_live_client_construction()
+        report_transport_attempt("bars", "failed", "initial", 1)
+        raise TimeoutError("vendor timeout")
+
+    bars = make_row_provider("fix-bars", "spot-bar", fetch=timeout_fetch)
+    cal = calendar_provider()
+    providers = providers_map(bars, cal)
+    lake = tmp_path / "lake"
+    with _pytest.raises(DHE):
+        export_window(
+            "fix-bars",
+            "spot-bar",
+            start=date(2024, 1, 2),
+            end=date(2024, 1, 3),
+            symbols=["AAA"],
+            providers=providers,
+            sources=CAL_SOURCE,
+            lake_dir=lake,
+        )
+    import json
+
+    saved = json.loads((lake / EXPORT_MANIFEST_NAME).read_text())
+    assert saved["status"] == "incomplete"
+    chunk = saved["chunks"][0]
+    assert chunk["status"] == "failure"
+    sc = chunk["source_counters"]
+    assert sc["attempts"] == 1  # no double counting
+    assert sc["by_outcome"]["failed"] == 1
+    assert sc["by_outcome"]["ok"] == 0
+    assert sc["live_client_constructions"] == 1
+    assert sc["dispatches"] == 1
+    assert sc["measured"] == (sc["observed_dispatches"] == sc["dispatches"])
+
+
+def test_unmeasured_exception_counters_are_not_marked_measured_zero(tmp_path, monkeypatch):
+    import json
+
+    import pytest as _pytest
+
+    import joseph_dal.export as export_mod
+    from joseph_dal.exceptions import DalHostError as DHE
+
+    bars = make_row_provider("fix-bars", "spot-bar")
+    cal = calendar_provider()
+    providers = providers_map(bars, cal)
+    real_select = export_mod.select_preflight
+
+    def wrapper(cells, provider_ids, *args, **kwargs):
+        if provider_ids == ["fix-bars"]:
+            raise DHE("failure before preflight sink")
+        return real_select(cells, provider_ids, *args, **kwargs)
+
+    monkeypatch.setattr(export_mod, "select_preflight", wrapper)
+    lake = tmp_path / "lake"
+    with _pytest.raises(DHE):
+        export_mod.export_window(
+            "fix-bars",
+            "spot-bar",
+            start=date(2024, 1, 2),
+            end=date(2024, 1, 3),
+            symbols=["AAA"],
+            providers=providers,
+            sources=CAL_SOURCE,
+            lake_dir=lake,
+        )
+    saved = json.loads((lake / export_mod.EXPORT_MANIFEST_NAME).read_text())
+    assert saved["status"] == "incomplete"
+    assert saved["chunks"][0]["source_counters"]["measured"] is False
