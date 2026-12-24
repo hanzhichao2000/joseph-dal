@@ -1184,9 +1184,42 @@ for chunk in manifest["chunks"]:
 Replaying the saved `scope` bindings ensures each revision serves exactly the cells it was
 admitted for; passing bare revision roots can assign cells to the wrong revision when one chunk
 contains two versions. Offline replay constructs no live client and returns rows equal to the
-exported rows. A vendor-neutral, file-only reader plugin that registers exported `source`
-identities (configured provider order, alphabetical fallback) is deferred to a follow-up and is
-not part of this command.
+exported rows.
+
+### Reloading revisions through the vendor-neutral local reader
+
+`joseph_dal.file_reader` builds published-only, file-only registrations from a complete,
+nonempty export manifest or one same-layout revision directory. It uses the current registered
+schema and the existing partitioned row decoder; no vendor provider, credentials or network
+client is involved. Acquisition always refuses. `open_export` defaults its local provider ID to
+the manifest's provider. `open_revision` requires a caller-assigned local provider ID and keeps
+the receipt's original `source` unchanged.
+
+```python
+from contextlib import closing
+from joseph_dal.file_reader import load_local_readers, open_export, open_revision
+
+stream = open_export("/srv/lake/export-manifest.json")
+with closing(stream):
+    while (timestamp := stream.peek()) is not None:
+        event = stream.next()
+        # Consume the UTC timestamp and unchanged event payload.
+
+revision_stream = open_revision("/srv/lake/revision", provider_id="local-replay")
+readers = load_local_readers(
+    {"z-local": "/srv/lake/export-manifest.json", "a-local": "/srv/lake/revision"},
+    provider_order=["z-local", "a-local"],
+)
+```
+
+`load_local_readers` returns registrations in the explicitly configured order, or alphabetically
+by caller-assigned local provider ID when no order is supplied. Duplicate, missing and unknown
+order entries are rejected. Direct reads accept an optional timezone-aware `cutoff`; event-scoped
+capabilities such as `corporate-action` require it and pass it to `open_stream`.
+
+The local reader preserves saved revision scopes and exposes the existing `Stream.peek()` /
+`next()` interface without reshaping events. Contract and universe selection, roll choices and
+Mini observer scheduling remain with the caller and their owning modules.
 
 
 Row publication directories distinguish the source identity, capability, schema
