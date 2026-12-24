@@ -33,6 +33,7 @@ from joseph_dal.capability_ids import (
     LEGACY_EXPLICIT_MINUTE_IDS,
     LEGACY_MINUTE_INTERVALS,
 )
+from joseph_dal.contract_binding import ContractBinding, contract_binding_scope
 from joseph_dal.counters import source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
@@ -856,6 +857,8 @@ def select_preflight(
     corporate_actions: bool = False,
     contract_authority: bool = False,
     maintain: bool = True,
+    contract_binding: ContractBinding | None = None,
+    catalog_binding_provenance: Mapping[str, Any] | None = None,
 ) -> tuple[str, PreflightResult]:
     """Resolve one nonempty capability demand, trying each provider for the whole demand.
 
@@ -1012,7 +1015,10 @@ def select_preflight(
                         registration.provider.row_schema_fields,
                     )
                 try:
-                    with source_counter_scope() as memory_sink:
+                    with (
+                        source_counter_scope() as memory_sink,
+                        contract_binding_scope(contract_binding),
+                    ):
                         memory_sink.begin_dispatch()
                         try:
                             admitted = admit_memory(requested, source_rows)
@@ -1041,6 +1047,10 @@ def select_preflight(
                     }
                     continue
                 admitted.manifest["cache"] = policy.provenance()
+                if catalog_binding_provenance is not None:
+                    admitted.manifest["catalog_binding"] = json.loads(
+                        json.dumps(dict(catalog_binding_provenance))
+                    )
                 admitted.manifest["source_counters"] = sink.summary()
                 if host_totals:
                     admitted.manifest["host_counters"] = dict(host_totals)
@@ -1078,6 +1088,8 @@ def select_preflight(
                         persist_manifest=persist_manifest,
                         expected_record=expected_record,
                         cache_provenance=policy.provenance(),
+                        contract_binding=contract_binding,
+                        catalog_binding_provenance=catalog_binding_provenance,
                     )
                     if provider_cache is not None
                     else _preflight(
@@ -1086,6 +1098,8 @@ def select_preflight(
                         persist_manifest=persist_manifest,
                         expected_record=expected_record,
                         cache_provenance=policy.provenance(),
+                        contract_binding=contract_binding,
+                        catalog_binding_provenance=catalog_binding_provenance,
                     )
                 )
             except GapError as exc:

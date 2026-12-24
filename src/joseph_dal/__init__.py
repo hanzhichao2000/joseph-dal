@@ -39,6 +39,11 @@ from joseph_dal.capability_ids import (
     SPOT_BAR_MINUTE,
     TRADING_CALENDAR,
 )
+from joseph_dal.contract_binding import (
+    ContractBinding,
+    contract_binding_scope,
+    current_contract_binding,
+)
 from joseph_dal.counters import report_live_client_construction, report_transport_attempt
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.daily_inputs import DailyObservation, DailyReport, prepare_daily
@@ -130,6 +135,7 @@ __all__ = [
     "CapabilityDescriptor",
     "CapabilityDescriptorRegistry",
     "CapabilityPolicy",
+    "ContractBinding",
     "CoverageCell",
     "DailyInput",
     "DailyObservation",
@@ -172,6 +178,8 @@ __all__ = [
     "capability_descriptor_for_receipt",
     "capability_descriptors",
     "collect_capability_declarations",
+    "contract_binding_scope",
+    "current_contract_binding",
     "default_capability_registry",
     "discover_batch_providers",
     "discover_providers",

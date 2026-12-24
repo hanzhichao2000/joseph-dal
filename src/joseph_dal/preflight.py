@@ -28,6 +28,11 @@ from joseph_dal.capability_ids import (
     LEGACY_MINUTE_INTERVALS,
     MINUTE_CAPABILITY_IDS,
 )
+from joseph_dal.contract_binding import (
+    ContractBinding,
+    contract_binding_scope,
+    current_contract_binding,
+)
 from joseph_dal.counters import CounterSink, source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell, coverage_gaps
 from joseph_dal.exceptions import RevisionVerificationError
@@ -353,7 +358,17 @@ def _lookup_contract_plan(plan: Any, cell: CoverageCell) -> frozenset[str]:
     return frozenset(item for item in value if isinstance(item, str) and item)
 
 
-def _declared_contracts(provider: Any, registration: Any, cell: CoverageCell) -> frozenset[str]:
+def _declared_contracts(
+    provider: Any,
+    registration: Any,
+    cell: CoverageCell,
+    binding: ContractBinding | None = None,
+) -> frozenset[str]:
+    active = binding if binding is not None else current_contract_binding()
+    if active is not None:
+        bound = active.for_cell(cell)
+        if bound is not None:
+            return frozenset(bound)
     targets: list[Any] = [provider]
     try:
         reg_provider = registration.provider
@@ -637,9 +652,14 @@ def preflight(
     *,
     persist_manifest: bool = True,
     expected_record: RevisionRecord | None = None,
+    contract_binding: ContractBinding | None = None,
 ) -> PreflightResult:
     return _preflight(
-        demand, source, persist_manifest=persist_manifest, expected_record=expected_record
+        demand,
+        source,
+        persist_manifest=persist_manifest,
+        expected_record=expected_record,
+        contract_binding=contract_binding,
     )
 
 
@@ -654,6 +674,8 @@ def _preflight(
     persist_manifest: bool = True,
     expected_record: RevisionRecord | None = None,
     cache_provenance: Mapping[str, Any] | None = None,
+    contract_binding: ContractBinding | None = None,
+    catalog_binding_provenance: Mapping[str, Any] | None = None,
 ) -> PreflightResult:
     if type(persist_manifest) is not bool:
         raise TypeError("persist_manifest must be bool")
@@ -912,6 +934,11 @@ def _preflight(
         raise ValueError("legacy adapter provenance mismatch")
     if cache_provenance is not None:
         manifest["cache"] = dict(cache_provenance)
+    if catalog_binding_provenance is not None:
+        manifest["catalog_binding"] = json.loads(json.dumps(dict(catalog_binding_provenance)))
+    resolved_binding = (
+        contract_binding if contract_binding is not None else current_contract_binding()
+    )
     journal: list[dict[str, Any]] = []
     pending_request: (
         tuple[RequestJournal, str, frozenset[CoverageCell], set[CoverageCell]] | None
@@ -1370,7 +1397,7 @@ def _preflight(
                 )
         if remaining and replay_rows is not None:
             raise GapError(remaining, payload=make_gap_payload(remaining, []))
-        with source_counter_scope() as sink:
+        with source_counter_scope() as sink, contract_binding_scope(resolved_binding):
             try:
                 if (
                     remaining

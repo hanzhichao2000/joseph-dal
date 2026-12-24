@@ -57,6 +57,7 @@ src/joseph_dal/batch.py
 src/joseph_dal/cache_policy.py
 src/joseph_dal/capability_ids.py
 src/joseph_dal/cli.py
+src/joseph_dal/contract_binding.py
 src/joseph_dal/counters.py
 src/joseph_dal/coverage.py
 src/joseph_dal/daily.py
@@ -106,7 +107,9 @@ tests/fixtures/option-revision/option_bars/year=2023/month=11/data_0.parquet
 tests/installed_universe_scenario.py
 tests/integration_execution_costs_wheel.py
 tests/test_batch_preflight.py
+tests/test_binding_carrier.py
 tests/test_cache_daily_verify.py
+tests/test_cache_identity_window_extension.py
 tests/test_cache_lifecycle.py
 tests/test_cache_overlap_dispatch.py
 tests/test_cache_policy.py
@@ -179,6 +182,7 @@ tests/test_preflight_memo.py
 tests/test_preflight_schema_compatibility.py
 tests/test_preflight_streaming.py
 tests/test_preflight_verification_evidence.py
+tests/test_product_binding_catalog_source.py
 tests/test_product_day_rows_retained.py
 tests/test_protocols.py
 tests/test_quickstart.py
@@ -190,6 +194,7 @@ tests/test_republication.py
 tests/test_request_journal.py
 tests/test_required_fields_gap.py
 tests/test_required_fields_schema.py
+tests/test_required_set_change_keeps_cache_warm.py
 tests/test_revision.py
 tests/test_revision_publish.py
 tests/test_row_discovery.py

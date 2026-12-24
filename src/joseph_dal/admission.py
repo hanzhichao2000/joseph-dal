@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -20,8 +21,10 @@ from types import MappingProxyType
 from typing import Any, cast
 
 from joseph_api import RevisionRecord
+from joseph_api.symbol_utils import extract_variety_and_date
 
 from joseph_dal._cache_store import retire_corrupt
+from joseph_dal._selection import is_selector, parse_selector
 from joseph_dal.batch import (
     BatchProviderRegistration,
     _BatchSource,
@@ -30,6 +33,7 @@ from joseph_dal.batch import (
 )
 from joseph_dal.cache_policy import CachePolicy, check_uncached_features, resolve_cache_policy
 from joseph_dal.capability_ids import retired_replacement
+from joseph_dal.contract_binding import ContractBinding
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
 from joseph_dal.preflight import (
@@ -76,8 +80,13 @@ class AdmissionContext:
     previous_session: date | None = None
     cutoff: datetime | None = None
     scope: frozenset[CoverageCell] | None = None
+    contract_binding: ContractBinding | None = None
 
     def __post_init__(self) -> None:
+        if self.contract_binding is not None and not isinstance(
+            self.contract_binding, ContractBinding
+        ):
+            raise AdmissionError("admission context contract_binding must be a ContractBinding")
         for name in ("instrument_kind", "authority_binding", "selector"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -249,6 +258,7 @@ class AdmittedWindow:
     source: str = ""
     schema_version: str = ""
     context: AdmissionContext | None = None
+    catalog_binding: Mapping[str, Any] | None = None
 
     def _selections(
         self, requested: frozenset[CoverageCell]
@@ -503,6 +513,8 @@ class AdmittedWindow:
         selector = _selector_metadata(self.context)
         if selector:
             provenance["selector"] = selector
+        if self.catalog_binding is not None:
+            provenance["catalog_binding"] = json.loads(json.dumps(self.catalog_binding))
         return provenance
 
     @property
@@ -769,6 +781,9 @@ def _merge_context(base: AdmissionContext, override: AdmissionContext | None) ->
         else base.previous_session,
         cutoff=override.cutoff if override.cutoff is not None else base.cutoff,
         scope=override.scope if override.scope is not None else base.scope,
+        contract_binding=override.contract_binding
+        if override.contract_binding is not None
+        else base.contract_binding,
     )
 
 
@@ -1187,6 +1202,237 @@ class _PairedCatalogProvider:
                 close()
 
 
+_BINDING_CATALOG_CAPABILITY = "future-contract-catalog"
+_BINDING_BAR_CAPABILITIES = frozenset({"future-bar", "future-bar-minute"})
+_CFE_CONTRACT_RE = re.compile(r"([A-Z]{1,3})(\d{4})\.CFE")
+
+
+def _is_physical_contract_symbol(symbol: str) -> bool:
+    if _CFE_CONTRACT_RE.fullmatch(symbol) is not None:
+        return True
+    suffix = symbol.rsplit(".", 1)[-1]
+    try:
+        extract_variety_and_date(suffix)
+    except ValueError:
+        return False
+    return True
+
+
+def _product_for_symbol(symbol: str) -> str:
+    cfe = _CFE_CONTRACT_RE.fullmatch(symbol)
+    if cfe is not None:
+        return f"CFFEX.{cfe.group(1)}"
+    if "." in symbol:
+        exchange, suffix = symbol.split(".", 1)
+        try:
+            variety, _ = extract_variety_and_date(suffix)
+        except ValueError:
+            return symbol
+        return f"{exchange}.{variety}"
+    try:
+        variety, _ = extract_variety_and_date(symbol)
+    except ValueError:
+        return symbol
+    return variety
+
+
+def _canonical_contract_symbol(symbol: str, product: str) -> str:
+    cfe = _CFE_CONTRACT_RE.fullmatch(symbol)
+    if cfe is not None:
+        return f"CFFEX.{cfe.group(1)}"
+    if "." in symbol:
+        return symbol
+    if "." in product:
+        return f"{product.split('.', 1)[0]}.{symbol}"
+    return symbol
+
+
+def _binding_products(
+    context: AdmissionContext,
+    requested: frozenset[CoverageCell],
+    normalized_demands: Mapping[str, set[CoverageCell]],
+) -> set[str]:
+    products: set[str] = set()
+
+    def collect(symbol: str | None) -> None:
+        if symbol:
+            product = _product_for_symbol(symbol)
+            if product:
+                products.add(product)
+
+    for cell in requested:
+        collect(cell.symbol)
+    for cell in context.scope or ():
+        collect(cell.symbol)
+    for cell in normalized_demands.get(_BINDING_CATALOG_CAPABILITY, ()):
+        collect(cell.symbol)
+    for bar_capability in sorted(_BINDING_BAR_CAPABILITIES):
+        for cell in normalized_demands.get(bar_capability, ()):
+            collect(cell.symbol)
+    if context.selector is not None and is_selector(context.selector):
+        products.add(parse_selector(context.selector)[0])
+    return {product for product in products if product}
+
+
+def _catalog_rows_from_results(
+    results: Iterable[PreflightResult], capability: str
+) -> list[tuple[date | None, str | None, Mapping[str, Any]]]:
+    rows: list[tuple[date | None, str | None, Mapping[str, Any]]] = []
+    for result in results:
+        if _is_memory(result):
+            events = cast(Any, result).events()
+            for _stamp, row in events:
+                if not isinstance(row, Mapping):
+                    raise AdmissionError(f"invalid catalog row in {capability!r} admission")
+                rows.append((None, None, row))
+            continue
+        for scoped in result.revisions:
+            provider = _PairedCatalogProvider(scoped.provider)
+            stream: Stream[Any, Any] = open_stream((scoped,), capability, provider)
+            with closing(stream):
+                while stream.peek() is not None:
+                    cell, row = stream.next()
+                    if not isinstance(cell, CoverageCell) or not isinstance(row, Mapping):
+                        raise AdmissionError(f"invalid catalog row in {capability!r} admission")
+                    rows.append((cell.day, cell.symbol, row))
+    return rows
+
+
+def _resolve_catalog_binding(
+    *,
+    request: AdmissionRequest,
+    capability: str,
+    context: AdmissionContext,
+    products: set[str],
+    revision_paths: Mapping[str, tuple[Path, ...]],
+    manifest_maps: Mapping[str, Mapping[str, Any]],
+    resolved_expected: Mapping[str, RevisionRecord],
+    provider_ids: Sequence[str],
+    validated_sources: Mapping[str, tuple[str, ...]],
+    corporate_actions: bool = False,
+    contract_authority: bool = False,
+) -> tuple[ContractBinding, dict[str, Any]]:
+    session_days = context.session_days
+    if not session_days:
+        raise AdmissionError(
+            f"capability {capability!r}: catalog contract binding requires "
+            "context.session_days for T-dated catalog days (or an explicit contract_binding)"
+        )
+    if not products:
+        raise AdmissionError(
+            f"capability {capability!r}: cannot infer product for catalog contract binding; "
+            "standalone costs require product cells, catalog cells, physical contracts, "
+            "scope or a selector"
+        )
+    if not provider_ids or _BINDING_CATALOG_CAPABILITY not in validated_sources:
+        raise AdmissionError(
+            f"capability {capability!r}: configure a {_BINDING_CATALOG_CAPABILITY} source "
+            "to resolve contract binding"
+        )
+    catalog_cells = frozenset(
+        CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
+        for day in sorted(session_days)
+        for product in sorted(products)
+    )
+    catalog_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
+    catalog_manifest = manifest_maps.get(_BINDING_CATALOG_CAPABILITY)
+    if request.read_policy == "strict_local" and not catalog_pins and catalog_manifest is None:
+        raise GapError(
+            catalog_cells,
+            payload={
+                "type": "catalog_binding_gap",
+                "reason": "strict_local catalog binding requires catalog pins or a replay manifest",
+                "target_capability_id": capability,
+                "catalog_capability_id": _BINDING_CATALOG_CAPABILITY,
+                "catalog_cells": _cells(catalog_cells),
+            },
+        )
+    selected_cat, cat_result = select_preflight(
+        catalog_cells,
+        list(provider_ids),
+        request.providers,
+        work_dir=request.work_dir / f"{capability}-catalog-binding",
+        cache_dir=None if (catalog_pins or catalog_manifest is not None) else request.cache_dir,
+        revisions=catalog_pins,
+        manifest=catalog_manifest,
+        read_policy=request.read_policy,
+        allow_partial=False,
+        persist_manifest=request.persist_manifest,
+        expected_record=resolved_expected.get(_BINDING_CATALOG_CAPABILITY),
+        provider_settings=request.provider_settings,
+        corporate_actions=corporate_actions,
+        contract_authority=contract_authority,
+    )
+    buckets: dict[tuple[str, date], list[str]] = {
+        (product, day): [] for day in session_days for product in products
+    }
+    rows = _catalog_rows_from_results((cat_result,), _BINDING_CATALOG_CAPABILITY)
+    for cell_day, cell_symbol, row in rows:
+        product = row.get("product")
+        symbol = row.get("symbol")
+        raw_day = row.get("day")
+        try:
+            row_day = date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
+        except ValueError:
+            row_day = None
+        day = cell_day if cell_day is not None else row_day
+        if (
+            not isinstance(product, str)
+            or not product
+            or not isinstance(symbol, str)
+            or not symbol
+            or type(day) is not date
+            or (cell_symbol is not None and product != cell_symbol)
+            or (cell_day is not None and row_day is not None and row_day != cell_day)
+        ):
+            raise AdmissionError(
+                f"invalid catalog row in {_BINDING_CATALOG_CAPABILITY!r} admission"
+            )
+        key = (product, day)
+        if key not in buckets:
+            raise AdmissionError(
+                f"catalog row ({product!r}, {day}) is outside requested binding scope"
+            )
+        physical = _canonical_contract_symbol(symbol, product)
+        if physical not in buckets[key]:
+            buckets[key].append(physical)
+    binding = ContractBinding(
+        by_product_day={key: tuple(sorted(values)) for key, values in buckets.items()}
+    )
+    revision_entries: list[dict[str, Any]] = []
+    raw_revisions = cat_result.manifest.get("revisions", ())
+    if isinstance(raw_revisions, Sequence) and not isinstance(raw_revisions, (str, bytes)):
+        for item in raw_revisions:
+            if not isinstance(item, Mapping) or not isinstance(item.get("record"), Mapping):
+                continue
+            record = item["record"]
+            revision_entries.append(
+                {
+                    "revision_id": record.get("revision_id"),
+                    "source": record.get("source"),
+                    "schema_version": record.get("schema_version"),
+                    "content_digest": record.get("content_digest"),
+                    "scope": item.get("scope", []),
+                }
+            )
+    revision_entries.sort(
+        key=lambda item: (str(item["revision_id"] or ""), str(item["content_digest"] or ""))
+    )
+    info = {
+        "catalog": {
+            "capability_id": _BINDING_CATALOG_CAPABILITY,
+            "provider": selected_cat,
+            "source": cat_result.manifest.get("source"),
+            "schema_version": cat_result.manifest.get("schema_version"),
+            "read_policy": cat_result.manifest.get("read_policy"),
+            "demand": cat_result.manifest.get("demand", []),
+            "revisions": revision_entries,
+        },
+        "binding": binding.summary(),
+    }
+    return binding, json.loads(json.dumps(info))
+
+
 def _project_catalog_demands(
     capability: str,
     window: AdmittedWindow,
@@ -1219,25 +1465,9 @@ def _project_catalog_demands(
         return {}
     for rule_target, _day_field, _symbol_field, _product_field in active:
         registry.validate(rule_target)
-    rows: list[tuple[date | None, str | None, Mapping[str, Any]]] = []
-    for candidate in window.candidates:
-        result = candidate.result
-        if _is_memory(result):
-            events = cast(Any, result).events()
-            for _stamp, row in events:
-                if not isinstance(row, Mapping):
-                    raise AdmissionError(f"invalid catalog row in {capability!r} admission")
-                rows.append((None, None, row))
-            continue
-        for scoped in result.revisions:
-            provider = _PairedCatalogProvider(scoped.provider)
-            stream: Stream[Any, Any] = open_stream((scoped,), capability, provider)
-            with closing(stream):
-                while stream.peek() is not None:
-                    cell, row = stream.next()
-                    if not isinstance(cell, CoverageCell) or not isinstance(row, Mapping):
-                        raise AdmissionError(f"invalid catalog row in {capability!r} admission")
-                    rows.append((cell.day, cell.symbol, row))
+    rows = _catalog_rows_from_results(
+        (candidate.result for candidate in window.candidates), capability
+    )
     derived: dict[str, set[CoverageCell]] = {}
     for target, day_field, symbol_field, product_field in active:
         target_cells = derived.setdefault(target, set())
@@ -1486,6 +1716,8 @@ def _pinned_partial_preflight(
     corporate_actions: bool,
     contract_authority: bool,
     persist_manifest: bool,
+    contract_binding: ContractBinding | None = None,
+    catalog_binding_provenance: Mapping[str, Any] | None = None,
 ) -> tuple[str, PreflightResult]:
     if len(provider_ids) != 1:
         raise AdmissionError(f"explicit replay for capability {capability!r} requires one provider")
@@ -1520,6 +1752,8 @@ def _pinned_partial_preflight(
         persist_manifest=persist_manifest,
         expected_record=expected_record,
         cache_provenance=policy.provenance(),
+        contract_binding=contract_binding,
+        catalog_binding_provenance=catalog_binding_provenance,
     )
     return provider_id, result
 
@@ -1762,7 +1996,22 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             f"use pinned revisions for capability {authority_capability!r}; "
             "replay manifests cannot pin authority"
         )
-    market_pins = (revision_paths.keys() | manifest_raw.keys()) - {authority_capability}
+    catalog_binding_only_pins = _BINDING_CATALOG_CAPABILITY in (
+        revision_paths.keys() | manifest_raw.keys()
+    ) and not any(
+        isinstance(key, str)
+        and (
+            key == _BINDING_CATALOG_CAPABILITY
+            or retired_replacement(key) == _BINDING_CATALOG_CAPABILITY
+        )
+        for key in request.demands
+    )
+    excluded_market_pins = (
+        {authority_capability, _BINDING_CATALOG_CAPABILITY}
+        if catalog_binding_only_pins
+        else {authority_capability}
+    )
+    market_pins = (revision_paths.keys() | manifest_raw.keys()) - excluded_market_pins
     if market_pins:
         missing = sorted(set(validated_sources) - {authority_capability} - market_pins)
         if missing:
@@ -2083,6 +2332,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     windows: dict[str, AdmittedWindow] = {}
     derived_demands: dict[str, frozenset[CoverageCell]] = {}
     pending_derived: dict[str, set[CoverageCell]] = {}
+    binding_cache: dict[tuple[Any, ...], tuple[ContractBinding, dict[str, Any]]] = {}
 
     for capability in ordered:
         explicit = set(normalized_demands.get(capability, ()))
@@ -2122,6 +2372,64 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         primary_flags = effective_flags[capability, primary_provider]
         corporate = active_corporate[capability, primary_provider]
         try:
+            target_binding = context.contract_binding
+            binding_info: dict[str, Any] | None = None
+            has_product_cells = any(
+                c.symbol is not None
+                and "." in c.symbol
+                and not _is_physical_contract_symbol(c.symbol)
+                for c in requested
+            )
+            has_day_only_costs = capability == "execution-costs" and any(
+                c.symbol is None and c.day is not None for c in requested
+            )
+            needs_auto_binding = (
+                target_binding is None
+                and not pinned
+                and manifest is None
+                and (
+                    (capability in _BINDING_BAR_CAPABILITIES and has_product_cells)
+                    or has_day_only_costs
+                )
+            )
+            if needs_auto_binding:
+                if not context.session_days:
+                    raise AdmissionError(
+                        f"capability {capability!r}: product contract binding requires "
+                        "context.session_days for T-dated catalog cells (or an explicit binding)"
+                    )
+                products = _binding_products(context, requested, normalized_demands)
+                cat_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
+                cat_manifest = manifest_maps.get(_BINDING_CATALOG_CAPABILITY)
+                cache_key = (
+                    frozenset(products),
+                    context.session_days,
+                    cat_pins,
+                    cat_manifest is not None,
+                )
+                if cache_key in binding_cache:
+                    target_binding, binding_info = binding_cache[cache_key]
+                else:
+                    cat_provider_ids = validated_sources.get(_BINDING_CATALOG_CAPABILITY, ())
+                    cat_primary = cat_provider_ids[0] if cat_provider_ids else ""
+                    target_binding, binding_info = _resolve_catalog_binding(
+                        request=request,
+                        capability=capability,
+                        context=context,
+                        products=products,
+                        revision_paths=revision_paths,
+                        manifest_maps=manifest_maps,
+                        resolved_expected=resolved_expected,
+                        provider_ids=cat_provider_ids,
+                        validated_sources=validated_sources,
+                        corporate_actions=active_corporate.get(
+                            (_BINDING_CATALOG_CAPABILITY, cat_primary), False
+                        ),
+                        contract_authority=effective_flags.get(
+                            (_BINDING_CATALOG_CAPABILITY, cat_primary), ProviderPolicyFlags()
+                        ).enabled("authority_receipt"),
+                    )
+                    binding_cache[cache_key] = (target_binding, binding_info)
             if request.allow_partial:
                 if pinned:
                     provider_id, result = _pinned_partial_preflight(
@@ -2136,6 +2444,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                         corporate_actions=corporate,
                         contract_authority=primary_flags.enabled("authority_receipt"),
                         persist_manifest=request.persist_manifest,
+                        contract_binding=target_binding,
+                        catalog_binding_provenance=binding_info,
                     )
                     candidates.append(
                         AdmittedCandidate(
@@ -2159,6 +2469,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                         read_policy=request.read_policy,
                         corporate_actions=corporate,
                         contract_authority=primary_flags.enabled("authority_receipt"),
+                        contract_binding=target_binding,
+                        catalog_binding_provenance=binding_info,
                     )
                     primary_provider = selected
                     candidates.append(AdmittedCandidate(selected, result, frozenset(result.gaps)))
@@ -2179,6 +2491,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                             allow_partial=True,
                             corporate_actions=active_corporate[capability, provider_id],
                             contract_authority=provider_flags.enabled("authority_receipt"),
+                            contract_binding=target_binding,
+                            catalog_binding_provenance=binding_info,
                         )
                         gaps = frozenset(result.gaps)
                         covered = frozenset(
@@ -2232,6 +2546,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     read_policy=request.read_policy,
                     corporate_actions=corporate,
                     contract_authority=primary_flags.enabled("authority_receipt"),
+                    contract_binding=target_binding,
+                    catalog_binding_provenance=binding_info,
                 )
                 primary_provider = selected
                 candidates.append(AdmittedCandidate(selected, result, frozenset(result.gaps)))
@@ -2297,6 +2613,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             source=source_name,
             schema_version=schema_version,
             context=context,
+            catalog_binding=binding_info,
         )
         if context.scope is not None:
             if any(cell.capability_id != capability for cell in context.scope):
