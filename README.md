@@ -556,7 +556,9 @@ and conditional absences are not field gaps. Required-field preflight enforcemen
 file publish/cache admissions over supplied reader fields: non-pinned automatic candidates use
 the existing scoped decoder (always closed) for row-store and custom streaming decoders, while
 `trading-calendar` session flags stay governed by calendar planning. Custom non-`row_spec`
-decoders are never streamed on explicit pins. Uncached memory admission is unchanged: it performs
+decoders are never streamed on explicit pins, and their field gaps are driven by fields named in
+row `missing` diagnostics (plus declared-contract completeness), not by arbitrary null metadata.
+Uncached memory admission is unchanged: it performs
 no publish or re-query and returns row-level `missing` diagnostics for consumer exclusion. Missing
 required fields (including `amount` when the reader supplies it) or a missing physical contract
 from a declared per-day contract set (`demanded_contracts` or `contracts_by_day` on the provider)
