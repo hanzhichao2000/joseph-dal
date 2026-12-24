@@ -231,6 +231,30 @@ Optional filters:
   within 275–455 calendar days and at least 60 days after the near expiry.
   If none qualifies, return `NormalNull` without substituting a liquid month.
 
+### Explain futures selection over a window
+
+`FuturesUniverseFilter.explain_window` shows which contract each session selects and
+why. It runs the same evaluation as `resolve` on inputs you already admitted, so
+nothing is fetched, published or written, and each session's `result` equals
+`resolve`'s. A rejected session reports `resolve`'s cause and the others continue.
+Strategies still consume `resolve` through Mini; the explanation returns records only.
+
+```python
+sessions = [(day, previous_day, admitted_inputs), ...]  # as passed to resolve
+explained = FuturesUniverseFilter().explain_window(sessions, "CFFEX.IF%1", "run", {})
+rows = explained.as_rows()  # {"sessions": [...], "candidates": [...]}
+for c in rows["candidates"]:
+    print(c["day"], c["contract"], c["score"], c["order"], c["excluded_reason"], c["selected"])
+```
+
+Candidate rows carry the contract, listing and maturity dates, open interest, volume,
+close, score, order, `excluded_reason`, `tied` and `selected`. Reasons are
+`inactive_previous_session`, `min_volume`, `min_open_interest`,
+`min_days_before_expiry`, `min_sessions_before_expiry`, `target_range` and
+`min_gap_days`. Candidates sharing the selected score (the distance to target for the
+far leg) are marked `tied`; selection still follows the Universe tie rule. Scores are
+absent for `@N` and for a rank above the eligible count.
+
 ## Revision layout and integrity
 
 A cnequity publication places exported files under `<revision>/<capability>/`, an optional

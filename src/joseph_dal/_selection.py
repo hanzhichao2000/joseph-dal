@@ -41,7 +41,22 @@ class Selection:
     confirm: None = None
 
 
-def select(
+@dataclass(frozen=True)
+class Ranking:
+    """Eligible rows in rank order with their scores, and excluded rows with reasons.
+
+    `scores` aligns with `ordered`; it is empty when the rows were not scored
+    (`@N` and ranks beyond the eligible count). A far leg scores by distance
+    to the target, ascending.
+    """
+
+    ordered: tuple[dict[str, Any], ...]
+    scores: tuple[float, ...]
+    excluded: tuple[tuple[dict[str, Any], str], ...]
+    far_leg: bool = False
+
+
+def rank_candidates(
     rows: list[dict[str, Any]],
     day: date,
     marker: str,
@@ -49,42 +64,50 @@ def select(
     config: dict[str, Any],
     reference: date | None = None,
     *,
-    reject_ties: bool = False,
     validate: Callable[[dict[str, Any]], None] | None = None,
-) -> dict[str, Any] | None:
+) -> Ranking:
     if "turnover" in config:
         raise ValueError("turnover configuration has been removed; use close times volume")
-    eligible = [
-        r
-        for r in rows
-        if ("min_volume" not in config or r["volume"] >= config["min_volume"])
-        and ("min_open_interest" not in config or r["open_interest"] >= config["min_open_interest"])
-        and (
-            "min_days_before_expiry" not in config
-            or (r["maturity_date"] - day).days > config["min_days_before_expiry"]
-        )
-    ]
+    eligible = []
+    excluded: list[tuple[dict[str, Any], str]] = []
+    for r in rows:
+        if "min_volume" in config and not r["volume"] >= config["min_volume"]:
+            excluded.append((r, "min_volume"))
+        elif (
+            "min_open_interest" in config and not r["open_interest"] >= config["min_open_interest"]
+        ):
+            excluded.append((r, "min_open_interest"))
+        elif (
+            "min_days_before_expiry" in config
+            and not (r["maturity_date"] - day).days > config["min_days_before_expiry"]
+        ):
+            excluded.append((r, "min_days_before_expiry"))
+        else:
+            eligible.append(r)
     eligible.sort(key=lambda r: (r["maturity_date"], r["symbol"]))
     if reference is not None:
         target = config["target_days"]
-        eligible = [
-            r
-            for r in eligible
-            if (r["maturity_date"] - reference).days >= config["min_gap_days"]
-            and abs((r["maturity_date"] - day).days - target) <= config["tolerance_days"]
-        ]
-        return min(
-            eligible,
-            key=lambda r: (abs((r["maturity_date"] - day).days - target), r["symbol"]),
-            default=None,
+        in_range = []
+        for r in eligible:
+            if not (r["maturity_date"] - reference).days >= config["min_gap_days"]:
+                excluded.append((r, "min_gap_days"))
+            elif not abs((r["maturity_date"] - day).days - target) <= config["tolerance_days"]:
+                excluded.append((r, "target_range"))
+            else:
+                in_range.append(r)
+        distances = {id(r): abs((r["maturity_date"] - day).days - target) for r in in_range}
+        in_range.sort(key=lambda r: (distances[id(r)], r["symbol"]))
+        return Ranking(
+            tuple(in_range), tuple(float(distances[id(r)]) for r in in_range), tuple(excluded), True
         )
     if rank > len(eligible):
-        return None
+        return Ranking(tuple(eligible), (), tuple(excluded))
     if validate is not None:
         for row in eligible:
             validate(row)
+    scores: list[float] = []
     if marker == "%":
-        eligible = order_scores(eligible, [r["open_interest"] for r in eligible])
+        scores = [r["open_interest"] for r in eligible]
     elif marker in "$*":
         amounts = [r["close"] * r["volume"] for r in eligible]
         if not all(map(isfinite, amounts)):
@@ -97,10 +120,40 @@ def select(
                 (0 if os == 0 else (o - om) / os) + (0 if a_s == 0 else (a - am) / a_s)
                 for o, a in zip(oi, amounts)
             ]
-        eligible = order_scores(eligible, scores)
-        if reject_ties and scores.count(sorted(scores, reverse=True)[rank - 1]) > 1:
-            raise ValueError("tied_rank")
-    return eligible[rank - 1]
+    if scores:
+        order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
+        eligible = [eligible[i] for i in order]
+        scores = [scores[i] for i in order]
+    return Ranking(tuple(eligible), tuple(scores), tuple(excluded))
+
+
+def pick(ranking: Ranking, rank: int) -> dict[str, Any] | None:
+    if ranking.far_leg:
+        return ranking.ordered[0] if ranking.ordered else None
+    return ranking.ordered[rank - 1] if rank <= len(ranking.ordered) else None
+
+
+def select(
+    rows: list[dict[str, Any]],
+    day: date,
+    marker: str,
+    rank: int,
+    config: dict[str, Any],
+    reference: date | None = None,
+    *,
+    reject_ties: bool = False,
+    validate: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any] | None:
+    ranking = rank_candidates(rows, day, marker, rank, config, reference, validate=validate)
+    if (
+        reject_ties
+        and reference is None
+        and marker in "$*"
+        and ranking.scores
+        and ranking.scores.count(ranking.scores[rank - 1]) > 1
+    ):
+        raise ValueError("tied_rank")
+    return pick(ranking, rank)
 
 
 _NAME = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
