@@ -1290,3 +1290,88 @@ def test_sparse_interleaved_pairs_pin_and_replay_narrowing(tmp_path):
         assert binding.for_product(ic_product, T1) is None
         assert binding.for_product(PRODUCT, T0) is None
         assert binding.for_product(PRODUCT, T1) == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+
+
+def test_day_only_costs_multi_product_catalog_products_sparse_and_exact_roster(tmp_path):
+    ic_product = "CFFEX.IC"
+    ic_contract = "CFFEX.IC2403"
+    stack = FixtureStack()
+    stack.catalog_data[(T1, ic_product)] = [(ic_contract, date(2023, 12, 1))]
+    stack.catalog_data[(T0, ic_product)] = [("CFFEX.IC2402", date(2023, 12, 1))]
+
+    cost_cell = CoverageCell("execution-costs", T1, None)
+    shared_cache = tmp_path / "multi-cost-cache"
+
+    def admit_costs(work_name: str):
+        return admit_capabilities(
+            AdmissionRequest(
+                demands={"execution-costs": {cost_cell}},
+                sources=stack.sources_for("execution-costs"),
+                providers=stack.providers,
+                work_dir=tmp_path / work_name,
+                cache_dir=shared_cache,
+                context=AdmissionContext(
+                    session_days=frozenset({T0, T1}),
+                    selector=f"{PRODUCT}%1",
+                    catalog_products=frozenset({PRODUCT, ic_product}),
+                ),
+                capability_contexts={
+                    "execution-costs": AdmissionContext(selector=f"{ic_product}%1")
+                },
+                persist_manifest=True,
+            )
+        )
+
+    cold = admit_costs("multi-cost-cold")
+    m_cold = cold.capability("execution-costs").result.manifest
+    assert m_cold["status"] == "success"
+    assert m_cold["field_gaps"] == []
+
+    expected_if = tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+    expected_all = tuple(sorted(set(expected_if) | {ic_contract}))
+    binding, per_cell = stack.cost_bindings[-1]
+    assert binding is not None
+    assert per_cell[cost_cell] == expected_all
+    assert binding.for_product(ic_product, T1) == (ic_contract,)
+    assert binding.for_product(PRODUCT, T1) == expected_if
+    # Sparse: cost day is T1 only; session_days T0 is validation context, not acquisition scope.
+    assert binding.for_product(ic_product, T0) is None
+    assert binding.for_product(PRODUCT, T0) is None
+
+    # Catalog preflight acquired only T1 IF and T1 IC, not selector-only IF and not T0 pairs.
+    cat_binding_calls = [
+        call for call in stack.catalog_calls if any(c.symbol == ic_product for c in call)
+    ]
+    assert len(cat_binding_calls) == 1
+    assert cat_binding_calls[0] == frozenset(
+        {
+            CoverageCell("future-contract-catalog", T1, PRODUCT),
+            CoverageCell("future-contract-catalog", T1, ic_product),
+        }
+    )
+    lineage_demand = m_cold["catalog_binding"]["catalog"]["demand"]
+    assert {(d["day"], d["symbol"]) for d in lineage_demand} == {
+        (T1.isoformat(), PRODUCT),
+        (T1.isoformat(), ic_product),
+    }
+
+    # Read rows includes every bound contract from both products.
+    cost_rows = _read_rows(
+        stack.providers["binding-costs-src"],
+        cold.capability("execution-costs").result.revisions,
+        "execution-costs",
+    )
+    assert sorted(r["symbol"] for r in cost_rows) == list(expected_all)
+
+    # Warm run with exact-roster validation must not flag other product's rows as extra.
+    stack.cost_calls.clear()
+    warm = admit_costs("multi-cost-warm")
+    assert warm.capability("execution-costs").result.manifest["status"] == "success"
+    assert warm.capability("execution-costs").result.manifest["field_gaps"] == []
+    assert stack.cost_calls == []
+    warm_rows = _read_rows(
+        stack.providers["binding-costs-src"],
+        warm.capability("execution-costs").result.revisions,
+        "execution-costs",
+    )
+    assert sorted(r["symbol"] for r in warm_rows) == list(expected_all)

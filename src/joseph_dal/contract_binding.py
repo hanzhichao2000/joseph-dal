@@ -18,7 +18,19 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import Any
 
+from joseph_api.symbol_utils import validate_symbol_contract
+
 from joseph_dal.coverage import CoverageCell
+
+
+def is_canonical_product_name(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        exchange, suffix = validate_symbol_contract(value)
+    except ValueError:
+        return False
+    return exchange.value != "UNKNOWN" and suffix.isascii() and suffix.isalpha()
 
 
 def row_contract_name(cell: CoverageCell, row: Mapping[str, Any]) -> str:
