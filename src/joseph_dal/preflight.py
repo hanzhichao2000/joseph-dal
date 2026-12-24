@@ -393,6 +393,57 @@ def _contract_gap_entry(cell: CoverageCell, contract: str) -> dict[str, Any]:
     return entry
 
 
+def _compose_chronological_scopes(
+    scoped: list[Any], rows: list[dict[str, Any]]
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Split scopes only at uncovered day gaps and order runs chronologically."""
+    from datetime import timedelta
+
+    from joseph_dal.streaming import ScopedRevision
+
+    if len(scoped) != len(rows) or not scoped:
+        return scoped, rows
+    all_cells = [cell for item in scoped for cell in item.scope]
+    if any(cell.day is None for cell in all_cells):
+        return scoped, rows
+    if len(set(all_cells)) != len(all_cells):
+        return scoped, rows
+    pieces: list[tuple[Any, int, int, set[CoverageCell]]] = []
+    for index, item in enumerate(scoped):
+        by_day: dict[Any, set[CoverageCell]] = {}
+        for cell in item.scope:
+            by_day.setdefault(cell.day, set()).add(cell)
+        days = sorted(by_day)
+        runs: list[tuple[Any, set[CoverageCell]]] = []
+        current_start: Any = None
+        current_last: Any = None
+        current_cells: set[CoverageCell] = set()
+        for day in days:
+            if current_last is None or day - current_last != timedelta(days=1):
+                if current_last is not None:
+                    runs.append((current_start, current_cells))
+                current_start = day
+                current_cells = set(by_day[day])
+            else:
+                current_cells.update(by_day[day])
+            current_last = day
+        if current_last is not None:
+            runs.append((current_start, current_cells))
+        for run_index, (start_day, run_cells) in enumerate(runs):
+            pieces.append((index, start_day, run_index, run_cells))
+    pieces.sort(key=lambda part: (part[1], part[0], part[2]))
+    out_scoped: list[Any] = []
+    out_rows: list[dict[str, Any]] = []
+    for index, _start_day, _run_index, run_cells in pieces:
+        source_item = scoped[index]
+        frozen = frozenset(run_cells)
+        out_scoped.append(ScopedRevision(source_item.revision, frozen, source_item.provider))
+        row_copy = dict(rows[index])
+        row_copy["scope"] = _cells(frozen)
+        out_rows.append(row_copy)
+    return out_scoped, out_rows
+
+
 def _strict_local_counts_valid(counters: Mapping[str, int]) -> bool:
     keys = (
         "constructor_attempts",
@@ -913,7 +964,24 @@ def _preflight(
     if cache_provenance is not None:
         manifest["cache"] = dict(cache_provenance)
     journal: list[dict[str, Any]] = []
-    pending_request: tuple[RequestJournal, str, frozenset[CoverageCell]] | None = None
+    pending_request: (
+        tuple[RequestJournal, str, frozenset[CoverageCell], set[CoverageCell]] | None
+    ) = None
+
+    def close_pending(
+        verified_cells: Iterable[CoverageCell] | None = None, *, skip_empty: bool = False
+    ) -> None:
+        nonlocal journal, pending_request
+        if pending_request is None:
+            return
+        jobj, run_id, asked, own = pending_request
+        pending_request = None
+        pool = own if verified_cells is None else (own & set(verified_cells))
+        observed = pool & asked
+        if skip_empty and not observed:
+            return
+        jobj.outcome(run_id, "request", cast(Iterable[Cell], observed))
+        journal = jobj.events()
 
     def scan_field_rows(items: list[Any], target: set[CoverageCell]) -> _FieldScan:
         from joseph_dal.row_provider import missing_required_fields
@@ -1374,7 +1442,9 @@ def _preflight(
                         auth_source=getattr(spec.provider, "auth_source", None),
                     )
                     journal = durable.events()
-                    pending_request = (durable, run_id, asked)
+                    own1: set[CoverageCell] = set()
+                    pass1_readers: list[AdmittedRevision] = []
+                    pending_request = (durable, run_id, asked, own1)
                     counters["dispatch_attempts"] += 1
                     pass_counts["initial"] += 1
                     pass_counts["total"] += 1
@@ -1383,6 +1453,7 @@ def _preflight(
                         acquired = spec.provider.acquire(asked)
                         for root in acquired:
                             reader = admit(root, spec.receipt_name)
+                            pass1_readers.append(reader)
                             record = reader.record
                             check_identity(record)
                             compatible = getattr(spec.provider, "compatible", None)
@@ -1426,6 +1497,7 @@ def _preflight(
                                 scoped.append(
                                     ScopedRevision(reader, frozenset(cells), spec.provider)
                                 )
+                                own1.update(cells)
                                 remaining.difference_update(cells)
                                 manifest["revisions"].append(
                                     {
@@ -1438,6 +1510,10 @@ def _preflight(
                     finally:
                         sink.end_dispatch()
                         manifest["pass_counts"] = dict(pass_counts)
+                    for pass1_reader in pass1_readers:
+                        for entry in pass1_reader.record.files:
+                            pass1_reader.verify_file(entry.path)
+                    close_pending()
 
                 if (
                     field_schema is not None
@@ -1511,7 +1587,14 @@ def _preflight(
                             auth_source=getattr(spec.provider, "auth_source", None),
                         )
                         journal = requery_journal.events()
-                        pending_request = (requery_journal, requery_run_id, requery_cells)
+                        own2: set[CoverageCell] = set()
+                        pass2_readers: list[AdmittedRevision] = []
+                        pending_request = (
+                            requery_journal,
+                            requery_run_id,
+                            requery_cells,
+                            own2,
+                        )
                         counters["dispatch_attempts"] += 1
                         pass_counts["field_gap_requery"] += 1
                         pass_counts["total"] += 1
@@ -1528,6 +1611,7 @@ def _preflight(
                             acquired2 = spec.provider.acquire(requery_cells)
                             for root in acquired2:
                                 reader = admit(root, spec.receipt_name)
+                                pass2_readers.append(reader)
                                 record = reader.record
                                 check_identity(record)
                                 compatible = getattr(spec.provider, "compatible", None)
@@ -1568,6 +1652,7 @@ def _preflight(
                                     raise ValueError("acquired revision overlaps retained coverage")
                                 if value.supported and cells2:
                                     pass2_raw.append((reader, frozenset(cells2)))
+                                    own2.update(cells2)
                                 cells2 = frozenset(cells2 - pass2_assigned)
                                 pass2_assigned.update(cells2)
                                 if cells2:
@@ -1587,6 +1672,10 @@ def _preflight(
                             counters["dispatch_successes"] += 1
                         finally:
                             sink.end_dispatch()
+                        for pass2_reader in pass2_readers:
+                            for entry in pass2_reader.record.files:
+                                pass2_reader.verify_file(entry.path)
+                        close_pending()
 
                         covered_by_pass2 = {cell for item in pass2_items for cell in item.scope}
                         prospective: list[Any] = []
@@ -1744,17 +1833,18 @@ def _preflight(
         for item in scoped:
             for entry in item.revision.record.files:
                 item.revision.verify_file(entry.path)
-        if pending_request is not None:
-            durable, run_id, asked = pending_request
-            pending_request = None
-            durable.outcome(run_id, "request", cast(Iterable[Cell], asked - remaining))
-            journal = durable.events()
+        close_pending()
         if remaining and not allow_partial and not read_only_field_gaps:
             raise GapError(remaining, payload=make_gap_payload(remaining, manifest["field_gaps"]))
         if spec.read_policy == "strict_local":
             if not _strict_local_counts_valid(counters):
                 raise ValueError("strict-local host counts unavailable or nonzero")
             manifest["strict_local_zero_host_live"] = True
+        composed_scoped, composed_rows = _compose_chronological_scopes(
+            scoped, list(manifest["revisions"])
+        )
+        scoped[:] = composed_scoped
+        manifest["revisions"][:] = composed_rows
         manifest["status"] = "partial" if (remaining or read_only_field_gaps) else "success"
         manifest["gaps"] = _cells(remaining)
         if persist_manifest and spec.work_dir is not None:
@@ -1776,16 +1866,38 @@ def _preflight(
                 verified_rows.append(row)
             except BaseException as evidence_error:  # noqa: BLE001
                 exc.add_note(f"Failed to verify partial revision: {evidence_error!r}")
-        remaining = (set(requested) - verified) | (unresolved_field_cells & requested)
         manifest["revisions"] = verified_rows
-        if pending_request is not None:
-            durable, run_id, asked = pending_request
-            try:
-                if verified & asked:
-                    durable.outcome(run_id, "request", cast(Iterable[Cell], verified & asked))
-                    journal = durable.events()
-            except BaseException as evidence_error:  # noqa: BLE001
-                exc.add_note(f"Failed to record partial acquisition: {evidence_error!r}")
+        key_to_cell: dict[tuple[Any, Any, Any, Any], CoverageCell] = {
+            (
+                c.capability_id,
+                c.day.isoformat() if c.day else None,
+                c.symbol,
+                c.interval,
+            ): c
+            for c in requested
+        }
+        field_gap_cells_in_manifest: set[CoverageCell] = set()
+        for gap_entry in manifest.get("field_gaps", []):
+            if isinstance(gap_entry, Mapping):
+                found = key_to_cell.get(
+                    (
+                        gap_entry.get("capability_id"),
+                        gap_entry.get("day"),
+                        gap_entry.get("symbol"),
+                        gap_entry.get("interval"),
+                    )
+                )
+                if found is not None:
+                    field_gap_cells_in_manifest.add(found)
+        remaining = (
+            (set(requested) - verified)
+            | (unresolved_field_cells & requested)
+            | field_gap_cells_in_manifest
+        )
+        try:
+            close_pending(verified, skip_empty=True)
+        except BaseException as evidence_error:  # noqa: BLE001
+            exc.add_note(f"Failed to record partial acquisition: {evidence_error!r}")
         manifest["pass_counts"] = dict(pass_counts)
         exc_diag: dict[str, Any] | None = None
         if isinstance(exc, IncompatibleRevisionError):

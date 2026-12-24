@@ -592,6 +592,12 @@ def test_fallback_payload_counters_match_manifest_across_two_field_gap_providers
     assert exc.payload["host_counters"] == exc.manifest["host_counters"]
     assert exc.payload["source_counters"]["attempts"] == 4
     assert exc.manifest["host_counters"]["dispatch_attempts"] == 4
+    expected_passes = {"initial": 2, "field_gap_requery": 2, "total": 4}
+    assert exc.payload["pass_counts"] == expected_passes
+    assert exc.manifest["pass_counts"] == expected_passes
+    on_disk = json.loads((tmp_path / "work" / "manifest.json").read_text())
+    assert on_disk["pass_counts"] == expected_passes
+    assert on_disk["source_counters"] == exc.payload["source_counters"]
     cell_set = {(row["symbol"], row["day"]) for row in exc.manifest["gaps"]}
     assert {(row["symbol"], row["day"]) for row in exc.payload["missing_cells"]} == cell_set
     assert len(exc.gaps) == len(cell_set) and cell_set
@@ -1002,3 +1008,165 @@ def test_custom_streaming_non_row_spec_automatic_field_gap_modes(tmp_path):
     pinned = preflight({cell}, SourceSpec(prov, revisions=tuple(roots)), persist_manifest=False)
     assert pinned.revisions
     assert prov.opened == []
+
+
+def test_superseded_middle_day_composes_chronological_cold_warm_replay(tmp_path):
+    from datetime import timedelta
+
+    from joseph_dal.batch import _BatchSource
+    from joseph_dal.streaming import open_stream as stream_open
+
+    days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+    base_stamp = datetime(2024, 1, 2, 9, 30, tzinfo=UTC)
+    cells = [CoverageCell("spot-bar", day, "AAA") for day in days]
+
+    def row_for(day):
+        offset = (day - days[0]).days
+        stamp = base_stamp + timedelta(days=offset)
+        return {
+            "day": day.isoformat(),
+            "symbol": "AAA",
+            "timestamp": stamp,
+            "known_at": stamp,
+            "open": 10.0,
+            "high": 11.0,
+            "low": 9.0,
+            "close": 10.5,
+            "volume": 5.0,
+        }
+
+    calls = []
+
+    def fetch(requested):
+        calls.append(frozenset(requested))
+        out = []
+        for cell in sorted(requested, key=lambda c: c.day):
+            row = row_for(cell.day)
+            if len(calls) == 1 and cell.day == days[1]:
+                row["close"] = None
+                row["missing"] = ["close"]
+            out.append(row)
+        return out
+
+    reg = _spot_registration("chrono-fixture", fetch)
+    providers = {reg.provider_id: reg}
+    cache = tmp_path / "cache"
+
+    cold = select_preflight(
+        cells, [reg.provider_id], providers, work_dir=tmp_path / "cold", cache_dir=cache
+    )[1]
+    assert cold.manifest["status"] == "success"
+    assert len(calls) == 2
+    assert calls[1] == frozenset({cells[1]})
+
+    def drain(revisions):
+        stream = stream_open(revisions, "spot-bar", reg.provider)
+        rows = []
+        try:
+            while True:
+                try:
+                    rows.append(stream.next())
+                except StopIteration:
+                    break
+        finally:
+            stream.close()
+        return rows
+
+    def assert_024(rows):
+        assert [r["day"] for r in rows] == days
+        stamps = [
+            datetime.fromisoformat(r["timestamp"])
+            if isinstance(r["timestamp"], str)
+            else r["timestamp"]
+            for r in rows
+        ]
+        assert stamps == sorted(stamps)
+
+    assert_024(drain(cold.revisions))
+
+    reg._cache_indexes.clear()
+    calls.clear()
+    warm = select_preflight(
+        cells,
+        [reg.provider_id],
+        providers,
+        work_dir=tmp_path / "warm",
+        cache_dir=cache,
+        persist_manifest=False,
+    )[1]
+    assert warm.manifest["status"] == "success"
+    assert calls == []
+    assert_024(drain(warm.revisions))
+
+    strict_src = _BatchSource(
+        reg,
+        reg.capabilities["spot-bar"],
+        "strict_local",
+        tmp_path / "replay-work",
+        tmp_path / "replay-target",
+    )
+    replayed = preflight(
+        cells,
+        SourceSpec(strict_src, manifest=cold.manifest),
+        persist_manifest=False,
+    )
+    assert replayed.manifest["status"] == "success"
+    assert replayed.manifest["read_policy"] == "strict_local"
+    assert replayed.manifest["host_counters"]["dispatch_attempts"] == 0
+    assert_024(drain(replayed.revisions))
+
+
+@pytest.mark.parametrize("second_mode", ["timeout", "empty"])
+def test_journal_records_independent_pass_results_and_never_timeout_received(tmp_path, second_mode):
+    from joseph_dal.exceptions import DalHostError
+    from joseph_dal.journal import RequestJournal
+
+    cell = CoverageCell("spot-bar", DAY1, "AAA")
+    fetch_calls = []
+
+    def fetch(cells):
+        fetch_calls.append(frozenset(cells))
+        if len(fetch_calls) == 1:
+            return [_spot_row(DAY1, close=None, missing_close=True)]
+        if second_mode == "timeout":
+            raise TimeoutError("simulated second-pass timeout")
+        return []
+
+    reg = _spot_registration("journal-two-pass", fetch)
+    work = tmp_path / "journal-work"
+    with pytest.raises((GapError, DalHostError)) as caught:
+        select_preflight(
+            [cell],
+            [reg.provider_id],
+            {reg.provider_id: reg},
+            work_dir=work,
+            cache_dir=tmp_path / "cache",
+        )
+    assert len(fetch_calls) == 2
+    events = RequestJournal(work / "journal.jsonl").events()
+    asked = [e for e in events if e["type"] == "asked"]
+    outcomes = [e for e in events if e["type"] in ("received", "partial", "empty")]
+    assert len(asked) == 2
+    assert asked[0]["run_id"] != asked[1]["run_id"]
+    by_run = {o["run_id"]: o for o in outcomes}
+    first_out = by_run[asked[0]["run_id"]]
+    assert first_out["observed_cells"]  # first request independently returned AAA
+    if second_mode == "timeout":
+        # Failed request leaves only its own asked evidence, never a received outcome.
+        assert asked[1]["run_id"] not in by_run
+        assert all(o["run_id"] == asked[0]["run_id"] for o in outcomes)
+    else:
+        assert len(outcomes) == 2
+        second_out = by_run[asked[1]["run_id"]]
+        assert second_out["type"] == "empty"
+        assert second_out["observed_cells"] == []
+        assert len(second_out["missing_cells"]) == 1
+
+    on_disk = json.loads((work / "manifest.json").read_text())
+    assert on_disk["status"] == "failure"
+    assert on_disk["gaps"]
+    assert {row["symbol"] for row in on_disk["gaps"]} == {"AAA"}
+    assert on_disk["field_gaps"]
+    assert any("close" in entry["missing_fields"] for entry in on_disk["field_gaps"])
+    exc_manifest = caught.value.manifest
+    assert exc_manifest is not None and exc_manifest["gaps"] == on_disk["gaps"]

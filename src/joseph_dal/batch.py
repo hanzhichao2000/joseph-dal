@@ -1167,6 +1167,7 @@ def select_preflight(
                 }
             )
         final_manifest["field_gaps"] = copy.deepcopy(collected_field_gaps)
+        final_manifest["pass_counts"] = dict(pass_totals)
         finalize_manifest(final_manifest, persist=file_manifest_persisted)
         final_payload: dict[str, Any] = dict(last_payload) if last_payload else {}
         final_payload.update(
