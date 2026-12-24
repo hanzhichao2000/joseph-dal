@@ -27,6 +27,7 @@ from joseph_dal.capability_ids import (
     LEGACY_MINUTE_INTERVALS,
     MINUTE_CAPABILITY_IDS,
 )
+from joseph_dal.counters import CounterSink, source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell, coverage_gaps
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.journal import Cell, RequestJournal
@@ -58,6 +59,7 @@ class TrustedExtractors:
 class GapError(ValueError):
     def __init__(self, gaps: Iterable[CoverageCell]):
         self.gaps = frozenset(gaps)
+        self.manifest: dict[str, Any] | None = None
         super().__init__(f"uncovered cells: {self.gaps!r}")
 
 
@@ -106,6 +108,11 @@ def _persist(path: Path, manifest: dict[str, Any]) -> None:
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+def _persist_work_manifest(work_dir: Path, manifest: dict[str, Any]) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    _persist(work_dir / "manifest.json", manifest)
 
 
 def _strict_local_counts_valid(counters: Mapping[str, int]) -> bool:
@@ -536,6 +543,7 @@ def _preflight(
         "read_policy": spec.read_policy,
         "demand": _cells(requested),
         "host_counters": counters,
+        "source_counters": CounterSink().summary(),
         "nested_live_transport": None,
         "strict_local_zero_host_live": None,
         "strict_local_zero_live": None,
@@ -840,42 +848,48 @@ def _preflight(
             journal = durable.events()
             pending_request = (durable, run_id, asked)
             counters["dispatch_attempts"] = 1
-            acquired = spec.provider.acquire(asked)
-            for root in acquired:
-                reader = admit(root, spec.receipt_name)
-                record = reader.record
-                check_identity(record)
-                compatible = getattr(spec.provider, "compatible", None)
-                if (
-                    compatible is not None
-                    and measured("hash_bytes_compatible", compatible, reader) is not True
-                ):
-                    raise ValueError("incompatible revision")
-                value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
-                if (value.source, value.schema_version) != (
-                    spec.source,
-                    record.schema_version,
-                ) or any(cell.capability_id != spec.capability_id for cell in value.cells):
-                    raise ValueError("coverage identity mismatch")
-                register = getattr(spec.provider, "_register_cache_revision", None)
-                if spec.cache_dir is not None and register is not None and value.supported:
-                    register(root, record)
-                cells = value.cells & asked if value.supported else frozenset()
-                if spec.exclusive_scopes:
-                    if value.supported and value.cells & (requested - asked):
-                        raise ValueError("acquired revision overlaps retained coverage")
-                    cells = cells & remaining
-                if cells:
-                    scoped.append(ScopedRevision(reader, frozenset(cells), spec.provider))
-                    remaining.difference_update(cells)
-                    manifest["revisions"].append(
-                        {
-                            "root": str(root),
-                            "record": json.loads(record.to_json()),
-                            "scope": _cells(cells),
-                        }
-                    )
-            counters["dispatch_successes"] = 1
+            with source_counter_scope() as sink:
+                sink.begin_dispatch()
+                try:
+                    acquired = spec.provider.acquire(asked)
+                    for root in acquired:
+                        reader = admit(root, spec.receipt_name)
+                        record = reader.record
+                        check_identity(record)
+                        compatible = getattr(spec.provider, "compatible", None)
+                        if (
+                            compatible is not None
+                            and measured("hash_bytes_compatible", compatible, reader) is not True
+                        ):
+                            raise ValueError("incompatible revision")
+                        value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
+                        if (value.source, value.schema_version) != (
+                            spec.source,
+                            record.schema_version,
+                        ) or any(cell.capability_id != spec.capability_id for cell in value.cells):
+                            raise ValueError("coverage identity mismatch")
+                        register = getattr(spec.provider, "_register_cache_revision", None)
+                        if spec.cache_dir is not None and register is not None and value.supported:
+                            register(root, record)
+                        cells = value.cells & asked if value.supported else frozenset()
+                        if spec.exclusive_scopes:
+                            if value.supported and value.cells & (requested - asked):
+                                raise ValueError("acquired revision overlaps retained coverage")
+                            cells = cells & remaining
+                        if cells:
+                            scoped.append(ScopedRevision(reader, frozenset(cells), spec.provider))
+                            remaining.difference_update(cells)
+                            manifest["revisions"].append(
+                                {
+                                    "root": str(root),
+                                    "record": json.loads(record.to_json()),
+                                    "scope": _cells(cells),
+                                }
+                            )
+                    counters["dispatch_successes"] = 1
+                finally:
+                    sink.end_dispatch()
+                    manifest["source_counters"] = sink.summary()
         if getattr(provider, "single_revision", False) is True and len(scoped) > 1:
             raise ValueError("single revision policy requires at most one revision")
         for item in scoped:

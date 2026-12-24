@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ from joseph_dal.capability_ids import (
     LEGACY_EXPLICIT_MINUTE_IDS,
     LEGACY_MINUTE_INTERVALS,
 )
+from joseph_dal.counters import source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -43,8 +45,15 @@ from joseph_dal.host import (
     _refuse_mixed_provider,
     _refuse_storage_requirement,
 )
-from joseph_dal.memory_batch import admit_memory
-from joseph_dal.preflight import GapError, PreflightResult, SourceSpec, _preflight
+from joseph_dal.memory_batch import MEMORY_MODE, admit_memory
+from joseph_dal.preflight import (
+    GapError,
+    PreflightResult,
+    SourceSpec,
+    _cells,
+    _persist_work_manifest,
+    _preflight,
+)
 from joseph_dal.preflight_cache import _cached_preflight
 from joseph_dal.protocols import (
     AuthDeclaring,
@@ -871,101 +880,215 @@ def select_preflight(
     if replacement != capability:
         raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     last_gap = requested
-    for provider_id in provider_ids:
-        registration = providers[provider_id]
-        declaration = registration.capabilities.get(capability)
-        if declaration is None:
-            continue
-        if (
-            getattr(registration.provider, "requires_expected_record", False)
-            and expected_record is None
-        ):
-            raise ValueError("provider requires a caller expected record")
-        policy = policies[provider_id]
-        if not policy.effective:
-            row_spec = getattr(registration.provider, "row_spec", None)
-            if getattr(registration.provider, "published_only", False):
-                raise ProviderDiscoveryError(
-                    f"provider {provider_id!r} is published-only and cannot resolve cache=False "
-                    f"from {policy.source}"
-                )
-            if (row_spec is None and not registration.memory_batch) or registration.transports == (
-                "file",
-            ):
-                raise ProviderDiscoveryError(
-                    f"provider {provider_id!r} resolves cache=False from {policy.source} "
-                    "but is not a live row provider"
-                )
-            from joseph_dal.row_registration import RowMemorySource
+    last_manifest: dict[str, Any] | None = None
+    last_memory_manifest: dict[str, Any] | None = None
+    file_manifest_persisted = False
+    host_totals: dict[str, int] = {}
+    persisted_snapshot: dict[str, Any] | None = None
 
-            if registration.memory_batch:
-                settings = dict((provider_settings or {}).get(provider_id, {}))
-                settings.pop("cache", None)
-                source_rows = registration.memory_source(capability, settings)
-            else:
-                assert row_spec is not None
-                source_rows = RowMemorySource(
-                    row_spec,
-                    declaration,
-                    registration.provider.row_conditional_fields,
-                    registration.provider.row_covered_empty,
-                    registration.provider.row_optional_pit_fields,
-                    registration.provider.row_schema_fields,
+    def accumulate_host(manifest: dict[str, Any] | None) -> None:
+        if manifest is None:
+            return
+        for key, value in manifest.get("host_counters", {}).items():
+            if type(value) is int:
+                host_totals[key] = host_totals.get(key, 0) + value
+
+    def finalize_manifest(manifest: dict[str, Any], *, persist: bool = True) -> None:
+        nonlocal persisted_snapshot
+        manifest["source_counters"] = sink.summary()
+        if host_totals:
+            manifest["host_counters"] = dict(host_totals)
+        if persist and persist_manifest and work_dir is not None and manifest != persisted_snapshot:
+            _persist_work_manifest(work_dir, manifest)
+        persisted_snapshot = copy.deepcopy(manifest)
+
+    with source_counter_scope() as sink:
+        for provider_id in provider_ids:
+            registration = providers[provider_id]
+            declaration = registration.capabilities.get(capability)
+            if declaration is None:
+                continue
+            if (
+                getattr(registration.provider, "requires_expected_record", False)
+                and expected_record is None
+            ):
+                raise ValueError("provider requires a caller expected record")
+            policy = policies[provider_id]
+            if not policy.effective:
+                row_spec = getattr(registration.provider, "row_spec", None)
+                if getattr(registration.provider, "published_only", False):
+                    raise ProviderDiscoveryError(
+                        f"provider {provider_id!r} is published-only and cannot resolve cache=False "
+                        f"from {policy.source}"
+                    )
+                if (row_spec is None and not registration.memory_batch) or (
+                    registration.transports == ("file",)
+                ):
+                    raise ProviderDiscoveryError(
+                        f"provider {provider_id!r} resolves cache=False from {policy.source} "
+                        "but is not a live row provider"
+                    )
+                from joseph_dal.row_registration import RowMemorySource
+
+                if registration.memory_batch:
+                    settings = dict((provider_settings or {}).get(provider_id, {}))
+                    settings.pop("cache", None)
+                    source_rows = registration.memory_source(capability, settings)
+                else:
+                    assert row_spec is not None
+                    source_rows = RowMemorySource(
+                        row_spec,
+                        declaration,
+                        registration.provider.row_conditional_fields,
+                        registration.provider.row_covered_empty,
+                        registration.provider.row_optional_pit_fields,
+                        registration.provider.row_schema_fields,
+                    )
+                try:
+                    with source_counter_scope() as memory_sink:
+                        memory_sink.begin_dispatch()
+                        try:
+                            admitted = admit_memory(requested, source_rows)
+                        finally:
+                            memory_sink.end_dispatch()
+                        admitted.manifest["source_counters"] = memory_sink.summary()
+                except GapError as exc:
+                    last_gap = exc.gaps
+                    last_memory_manifest = {
+                        "status": "failure",
+                        "mode": MEMORY_MODE,
+                        "revisions": [],
+                        "source": source_rows.declaration.source,
+                        "schema_version": source_rows.declaration.schema_version,
+                        "capability_id": capability,
+                        "read_policy": MEMORY_MODE,
+                        "availability": source_rows.availability,
+                        "demand": _cells(requested),
+                        "gaps": _cells(last_gap),
+                        "cache": policy.provenance(),
+                        "nested_live_transport": None,
+                        "strict_local_zero_host_live": None,
+                        "strict_local_zero_live": None,
+                    }
+                    continue
+                admitted.manifest["cache"] = policy.provenance()
+                admitted.manifest["source_counters"] = sink.summary()
+                if host_totals:
+                    admitted.manifest["host_counters"] = dict(host_totals)
+                if file_manifest_persisted and persist_manifest and work_dir is not None:
+                    _persist_work_manifest(work_dir, admitted.manifest)
+                return provider_id, admitted
+            provider_cache = None
+            if cache_dir is not None:
+                provider_cache = (
+                    cache_dir / f"provider-{sha256(provider_id.encode('ascii')).hexdigest()}"
                 )
+                _check_cache_namespace(provider_cache)
+            source = _BatchSource(
+                registration,
+                declaration,
+                read_policy,
+                work_dir,
+                provider_cache or work_dir,
+                on_gap="reject"
+                if provider_cache is not None
+                and (allow_partial or getattr(registration.provider, "published_only", False))
+                else "dispatch",
+            )
+            source._check_offline_methods(cached=provider_cache is not None)
+            spec = SourceSpec(source, revisions=revisions, manifest=manifest)
             try:
-                admitted = admit_memory(requested, source_rows)
+                result = (
+                    _cached_preflight(
+                        requested,
+                        spec,
+                        provider_cache,
+                        allow_partial=allow_partial,
+                        persist_manifest=persist_manifest,
+                        expected_record=expected_record,
+                        cache_provenance=policy.provenance(),
+                    )
+                    if provider_cache is not None
+                    else _preflight(
+                        requested,
+                        spec,
+                        persist_manifest=persist_manifest,
+                        expected_record=expected_record,
+                        cache_provenance=policy.provenance(),
+                    )
+                )
             except GapError as exc:
+                persisted_snapshot = (
+                    copy.deepcopy(exc.manifest)
+                    if persist_manifest and exc.manifest is not None
+                    else None
+                )
+                if persisted_snapshot is not None:
+                    file_manifest_persisted = True
+                accumulate_host(exc.manifest)
+                last_memory_manifest = None
+                if exc.manifest is not None:
+                    last_manifest = exc.manifest
+                if pinned:
+                    if exc.manifest is not None:
+                        finalize_manifest(exc.manifest)
+                    raise
                 last_gap = exc.gaps
                 continue
-            admitted.manifest["cache"] = policy.provenance()
-            return provider_id, admitted
-        provider_cache = None
-        if cache_dir is not None:
-            provider_cache = (
-                cache_dir / f"provider-{sha256(provider_id.encode('ascii')).hexdigest()}"
-            )
-            _check_cache_namespace(provider_cache)
-        source = _BatchSource(
-            registration,
-            declaration,
-            read_policy,
-            work_dir,
-            provider_cache or work_dir,
-            on_gap="reject"
-            if provider_cache is not None
-            and (allow_partial or getattr(registration.provider, "published_only", False))
-            else "dispatch",
-        )
-        source._check_offline_methods(cached=provider_cache is not None)
-        spec = SourceSpec(source, revisions=revisions, manifest=manifest)
-        try:
-            result = (
-                _cached_preflight(
-                    requested,
-                    spec,
-                    provider_cache,
-                    allow_partial=allow_partial,
-                    persist_manifest=persist_manifest,
-                    expected_record=expected_record,
-                    cache_provenance=policy.provenance(),
+            except UnsupportedDemand as exc:
+                exc_manifest = exc.manifest  # type: ignore[attr-defined]
+                persisted_snapshot = (
+                    copy.deepcopy(exc_manifest)
+                    if persist_manifest and exc_manifest is not None
+                    else None
                 )
-                if provider_cache is not None
-                else _preflight(
-                    requested,
-                    spec,
-                    persist_manifest=persist_manifest,
-                    expected_record=expected_record,
-                    cache_provenance=policy.provenance(),
-                )
+                if persisted_snapshot is not None:
+                    file_manifest_persisted = True
+                accumulate_host(exc_manifest)
+                last_memory_manifest = None
+                if exc_manifest is not None:
+                    last_manifest = exc_manifest
+                if pinned:
+                    if exc_manifest is not None:
+                        finalize_manifest(exc_manifest)
+                    raise
+                last_gap = requested
+                continue
+            persisted_snapshot = (
+                copy.deepcopy(result.manifest) if persist_manifest and not result.gaps else None
             )
-        except GapError as exc:
-            if pinned:
-                raise
-            last_gap = exc.gaps
-            continue
-        except UnsupportedDemand:
-            if pinned:
-                raise
-            continue
-        return provider_id, result
-    raise GapError(last_gap)
+            accumulate_host(result.manifest)
+            if result.gaps:
+                result.manifest["source_counters"] = sink.summary()
+                if host_totals:
+                    result.manifest["host_counters"] = dict(host_totals)
+            else:
+                finalize_manifest(result.manifest)
+            return provider_id, result
+        if last_memory_manifest is not None:
+            final_manifest = dict(last_memory_manifest)
+            final_manifest["gaps"] = _cells(last_gap)
+            final_manifest["error"] = "GapError"
+            final_manifest["host_counters"] = dict(host_totals)
+        else:
+            final_manifest = (
+                dict(last_manifest)
+                if last_manifest is not None
+                else {
+                    "capability_id": capability,
+                    "read_policy": read_policy,
+                    "demand": _cells(requested),
+                }
+            )
+            final_manifest.update(
+                {
+                    "status": "failure",
+                    "gaps": _cells(last_gap),
+                    "error": "GapError",
+                    "host_counters": dict(host_totals),
+                }
+            )
+        finalize_manifest(final_manifest, persist=file_manifest_persisted)
+        error = GapError(last_gap)
+        error.manifest = final_manifest
+        raise error
