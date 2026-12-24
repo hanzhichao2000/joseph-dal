@@ -195,84 +195,202 @@ def _supersession_sort_key(cell: CoverageCell) -> tuple[str, str, str, int]:
     )
 
 
-def _read_supersessions(cache_dir: Path | None) -> dict[CoverageCell, dict[str, Any]]:
+@dataclass
+class _SupersessionIndex:
+    entries: dict[tuple[CoverageCell, str], dict[str, Any]] = field(default_factory=dict)
+    non_serving: dict[tuple[CoverageCell, str], set[str]] = field(default_factory=dict)
+
+
+def _supersession_cell(raw: Any) -> CoverageCell:
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("capability_id"), str)
+        or (raw.get("symbol") is not None and not isinstance(raw.get("symbol"), str))
+    ):
+        raise ValueError("invalid supersession record")
+    day_raw = raw.get("day")
+    if day_raw is not None and not isinstance(day_raw, str):
+        raise ValueError("invalid supersession record")
+    interval = raw.get("interval")
+    if interval is not None and (type(interval) is not int or interval <= 0):
+        raise ValueError("invalid supersession record")
+    return CoverageCell(
+        raw["capability_id"],
+        date.fromisoformat(day_raw) if day_raw is not None else None,
+        raw.get("symbol"),
+        interval,
+    )
+
+
+def _read_supersessions(cache_dir: Path | None) -> _SupersessionIndex:
+    result = _SupersessionIndex()
     if cache_dir is None:
-        return {}
+        return result
     path = cache_dir / _SUPERSESSION_NAME
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {}
+        return result
     try:
         document = json.loads(raw)
         if (
             not isinstance(document, dict)
-            or document.get("version") != 1
+            or not set(document) <= {"version", "entries", "non_serving"}
+            or document.get("version") != 2
             or not isinstance(document.get("entries"), list)
+            or not isinstance(document.get("non_serving", []), list)
         ):
             raise ValueError("invalid supersession record")
-        result: dict[CoverageCell, dict[str, Any]] = {}
         for item in document["entries"]:
             if not isinstance(item, dict):
                 raise ValueError("invalid supersession record")  # noqa: TRY004
-            cell_raw = item.get("cell")
-            if (
-                not isinstance(cell_raw, dict)
-                or not isinstance(cell_raw.get("capability_id"), str)
-                or not isinstance(cell_raw.get("symbol"), str)
-                and cell_raw.get("symbol") is not None
-            ):
-                raise ValueError("invalid supersession record")
-            day_raw = cell_raw.get("day")
-            if day_raw is not None and not isinstance(day_raw, str):
-                raise ValueError("invalid supersession record")
-            interval = cell_raw.get("interval")
-            if interval is not None and (type(interval) is not int or interval <= 0):
-                raise ValueError("invalid supersession record")
-            cell = CoverageCell(
-                cell_raw["capability_id"],
-                date.fromisoformat(day_raw) if day_raw is not None else None,
-                cell_raw.get("symbol"),
-                interval,
-            )
+            cell = _supersession_cell(item.get("cell"))
+            source = item.get("source")
             superseded = item.get("superseded")
             replacement_id = item.get("replacement_revision_id")
-            replacement_root = item.get("replacement_root")
             if (
-                not isinstance(superseded, list)
-                or any(not isinstance(value, str) for value in superseded)
+                not isinstance(source, str)
+                or not source
+                or not isinstance(superseded, list)
+                or any(not isinstance(value, str) or not value for value in superseded)
                 or not isinstance(replacement_id, str)
                 or not replacement_id
-                or not isinstance(replacement_root, str)
-                or not replacement_root
             ):
                 raise ValueError("invalid supersession record")
-            if cell in result:
-                merged = result[cell]
-                merged["superseded"] = set(merged["superseded"]) | set(superseded)
-            else:
-                result[cell] = {
-                    "superseded": set(superseded),
-                    "replacement_revision_id": replacement_id,
-                    "replacement_root": replacement_root,
-                }
+            key = (cell, source)
+            prior = result.entries.get(key)
+            merged_superseded = (set(prior["superseded"]) if prior is not None else set()) | set(
+                superseded
+            )
+            merged_superseded.discard(replacement_id)
+            result.entries[key] = {
+                "source": source,
+                "superseded": merged_superseded,
+                "replacement_revision_id": replacement_id,
+            }
+        for item in document.get("non_serving", []):
+            if not isinstance(item, dict):
+                raise ValueError("invalid supersession record")  # noqa: TRY004
+            cell = _supersession_cell(item.get("cell"))
+            source = item.get("source")
+            revision_id = item.get("revision_id")
+            if (
+                not isinstance(source, str)
+                or not source
+                or not isinstance(revision_id, str)
+                or not revision_id
+            ):
+                raise ValueError("invalid supersession record")
+            result.non_serving.setdefault((cell, source), set()).add(revision_id)
         return result
     except (ValueError, TypeError, KeyError) as exc:
         raise ValueError("invalid supersession record") from exc
 
 
-def _persist_supersessions(cache_dir: Path, mapping: dict[CoverageCell, dict[str, Any]]) -> None:
+def _persist_supersessions(cache_dir: Path, index: _SupersessionIndex) -> None:
+    ordered_keys = sorted(
+        index.entries,
+        key=lambda pair: (_supersession_sort_key(pair[0]), pair[1]),
+    )
     entries = [
         {
             "cell": _cells([cell])[0],
-            "superseded": sorted(set(mapping[cell]["superseded"])),
-            "replacement_revision_id": mapping[cell]["replacement_revision_id"],
-            "replacement_root": mapping[cell]["replacement_root"],
+            "source": source,
+            "superseded": sorted(
+                set(index.entries[(cell, source)]["superseded"])
+                - {index.entries[(cell, source)]["replacement_revision_id"]}
+            ),
+            "replacement_revision_id": index.entries[(cell, source)]["replacement_revision_id"],
         }
-        for cell in sorted(mapping, key=_supersession_sort_key)
+        for cell, source in ordered_keys
+        if index.entries[(cell, source)]["superseded"]
+        or index.entries[(cell, source)]["replacement_revision_id"]
+    ]
+    non_serving = [
+        {
+            "cell": _cells([cell])[0],
+            "source": source,
+            "revision_id": revision_id,
+        }
+        for (cell, source), revision_ids in sorted(
+            index.non_serving.items(),
+            key=lambda pair: (_supersession_sort_key(pair[0][0]), pair[0][1]),
+        )
+        for revision_id in sorted(revision_ids)
     ]
     cache_dir.mkdir(parents=True, exist_ok=True)
-    _persist(cache_dir / _SUPERSESSION_NAME, {"version": 1, "entries": entries})
+    _persist(
+        cache_dir / _SUPERSESSION_NAME,
+        {"version": 2, "entries": entries, "non_serving": non_serving},
+    )
+
+
+def _lookup_contract_plan(plan: Any, cell: CoverageCell) -> frozenset[str]:
+    if cell.day is None or not isinstance(plan, Mapping):
+        return frozenset()
+    value: Any = None
+    found = False
+    for key in (
+        (cell.day, cell.symbol),
+        (cell.day.isoformat(), cell.symbol),
+        cell.day,
+        cell.day.isoformat(),
+    ):
+        try:
+            present = key in plan
+        except TypeError:
+            continue
+        if present:
+            value = plan[key]
+            found = True
+            break
+    if not found:
+        return frozenset()
+    if isinstance(value, Mapping):
+        value = value.get(cell.symbol) if cell.symbol is not None else None
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(item for item in value if isinstance(item, str) and item)
+
+
+def _declared_contracts(provider: Any, registration: Any, cell: CoverageCell) -> frozenset[str]:
+    targets: list[Any] = [provider]
+    try:
+        reg_provider = registration.provider
+    except AttributeError:
+        reg_provider = None
+    if reg_provider is not None and reg_provider not in targets:
+        targets.append(reg_provider)
+    for target in targets:
+        try:
+            demanded = target.demanded_contracts
+        except AttributeError:
+            demanded = None
+        found = _lookup_contract_plan(demanded, cell)
+        if found:
+            return found
+        try:
+            by_day = target.contracts_by_day
+        except AttributeError:
+            by_day = None
+        found = _lookup_contract_plan(by_day, cell)
+        if found:
+            return found
+    return frozenset()
+
+
+def _contract_gap_entry(cell: CoverageCell, contract: str) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "capability_id": cell.capability_id,
+        "day": cell.day.isoformat() if cell.day else None,
+        "symbol": cell.symbol,
+        "contract": contract,
+        "missing_fields": [],
+        "missing_contract": True,
+    }
+    if cell.interval is not None:
+        entry["interval"] = cell.interval
+    return entry
 
 
 def _strict_local_counts_valid(counters: Mapping[str, int]) -> bool:
@@ -674,16 +792,21 @@ def _preflight(
 
     from joseph_dal.row_provider import CapabilitySchema
 
-    field_schema: CapabilitySchema | None = None
+    row_spec_fields: tuple[str, ...] | None = None
     if row_spec is not None:
+        try:
+            row_spec_fields = tuple(row_spec.fields)
+        except AttributeError:
+            row_spec_fields = None
+    field_schema: CapabilitySchema | None = None
+    if row_spec_fields is not None:
         from joseph_dal.schemas import default_registry
 
         try:
             field_schema = default_registry().for_capability(spec.capability_id)
         except ValueError:
             field_schema = None
-    # Presence is read from decoded rows and their persisted missing diagnostics;
-    # older-schema readers and partial row specs simply omit columns they never wrote.
+    read_only_field_gaps = False
     explicit_pin = (
         expected_record is not None or bool(supplied.revisions) or supplied.manifest is not None
     )
@@ -801,10 +924,12 @@ def _preflight(
             return scan
         missing_by_key: dict[tuple[CoverageCell, str], set[str]] = {}
         empty_method = getattr(provider, "covered_empty", None)
+        schema_field_names = set(field_schema.fields)
         for item in items:
             item_scope = frozenset(cell for cell in item.scope if cell in target)
             if not item_scope:
                 continue
+            is_current_schema = item.revision.record.schema_version == field_schema.schema_version
             if callable(empty_method):
                 try:
                     value = empty_method(item.revision)
@@ -824,14 +949,24 @@ def _preflight(
                         else (cell.symbol or "")
                     )
                     scan.contracts.setdefault(cell, set()).add(contract)
-                    # Absent amount is a documented consumer-exclusion diagnostic under the
-                    # amount-basis contract; price and volume fields drive field-gap re-queries.
-                    row_gaps = [
-                        name
-                        for name in missing_required_fields(field_schema, dict(row))
-                        if name != "amount"
-                    ]
-                    for field_name in row_gaps:
+                    row_dict = dict(row)
+                    raw_missing = row.get("missing") or ()
+                    missing_names = (
+                        [item for item in raw_missing if isinstance(item, str)]
+                        if isinstance(raw_missing, (list, tuple))
+                        else []
+                    )
+                    if is_current_schema and row_spec_fields is not None:
+                        domain = {
+                            name
+                            for name in (*row_spec_fields, *row_dict)
+                            if name in schema_field_names
+                        }
+                    else:
+                        domain = {key for key in row_dict if isinstance(key, str)} | set(
+                            missing_names
+                        )
+                    for field_name in missing_required_fields(field_schema, row_dict, domain):
                         missing_by_key.setdefault((cell, contract), set()).add(field_name)
             finally:
                 close = getattr(events, "close", None)
@@ -846,7 +981,6 @@ def _preflight(
                 continue
             entry: dict[str, Any] = {
                 "capability_id": cell.capability_id,
-                "capability": cell.capability_id,
                 "day": cell.day.isoformat() if cell.day else None,
                 "symbol": cell.symbol,
                 "contract": contract,
@@ -992,8 +1126,10 @@ def _preflight(
             if start_cache is not None:
                 start_cache()
             candidates: list[tuple[Path, AdmittedRevision, frozenset[CoverageCell]]] = []
-            supersession_map = (
-                _read_supersessions(spec.cache_dir) if expected_record is None else {}
+            supersession_index = (
+                _read_supersessions(spec.cache_dir)
+                if expected_record is None
+                else _SupersessionIndex()
             )
             if spec.cache_dir.exists():
                 loaded: dict[Path, tuple[AdmittedRevision, frozenset[CoverageCell]]] = {}
@@ -1037,12 +1173,22 @@ def _preflight(
                             for c in candidate_coverage.cells
                             if c.capability_id == spec.capability_id
                         )
-                        if supersession_map:
+                        if supersession_index.entries or supersession_index.non_serving:
                             effective_cells = set()
                             for cell in cells:
-                                entry = supersession_map.get(cell)
-                                if entry is not None and (
-                                    candidate.record.revision_id != entry["replacement_revision_id"]
+                                source_key = candidate.record.source
+                                sup_entry = supersession_index.entries.get((cell, source_key))
+                                if (
+                                    sup_entry is not None
+                                    and candidate.record.revision_id in sup_entry["superseded"]
+                                ):
+                                    continue
+                                non_serving_ids = supersession_index.non_serving.get(
+                                    (cell, source_key)
+                                )
+                                if (
+                                    non_serving_ids
+                                    and candidate.record.revision_id in non_serving_ids
                                 ):
                                     continue
                                 effective_cells.add(cell)
@@ -1291,30 +1437,65 @@ def _preflight(
                         sink.end_dispatch()
                         manifest["pass_counts"] = dict(pass_counts)
 
-                if (
-                    field_schema is not None
-                    and not explicit_pin
-                    and not allow_partial
-                    and not dispatch_partial
-                    and getattr(provider, "single_revision", False) is not True
-                    and (not remaining or allow_partial)
-                ):
+                if field_schema is not None and not dispatch_partial:
                     covered_before = {cell for item in scoped for cell in item.scope} & requested
                     initial_scan = scan_field_rows(scoped, covered_before)
-                    manifest["field_gaps"] = initial_scan.entries
-                    if initial_scan.gap_cells and (
-                        spec.read_policy == "strict_local" or spec.on_gap != "dispatch"
+                    initial_entries = list(initial_scan.entries)
+                    initial_gap_cells = set(initial_scan.gap_cells)
+                    declared_by_cell: dict[CoverageCell, frozenset[str]] = {}
+                    for cell in sorted(
+                        covered_before - initial_scan.empty_cells, key=_supersession_sort_key
                     ):
-                        unresolved_field_cells.update(initial_scan.gap_cells)
-                        raise GapError(
-                            initial_scan.gap_cells,
-                            payload=make_gap_payload(initial_scan.gap_cells, initial_scan.entries),
-                        )
-                    if initial_scan.gap_cells:
+                        declared = _declared_contracts(provider, registration, cell)
+                        declared_by_cell[cell] = declared
+                        for missing_contract in sorted(
+                            declared - initial_scan.contracts.get(cell, set())
+                        ):
+                            initial_entries.append(_contract_gap_entry(cell, missing_contract))
+                            initial_gap_cells.add(cell)
+                    manifest["field_gaps"] = initial_entries
+                    read_only_pin = (
+                        explicit_pin
+                        and spec.read_policy != "strict_local"
+                        and spec.on_gap == "dispatch"
+                        and not allow_partial
+                    )
+                    if allow_partial:
+                        if initial_gap_cells:
+                            scoped_after: list[Any] = []
+                            rows_after: list[dict[str, Any]] = []
+                            for item, row in zip(scoped, manifest["revisions"], strict=True):
+                                kept = item.scope - initial_gap_cells
+                                if kept:
+                                    scoped_after.append(
+                                        ScopedRevision(
+                                            item.revision, frozenset(kept), item.provider
+                                        )
+                                    )
+                                    row_copy = dict(row)
+                                    row_copy["scope"] = _cells(kept)
+                                    rows_after.append(row_copy)
+                            scoped[:] = scoped_after
+                            manifest["revisions"][:] = rows_after
+                            remaining = set(
+                                requested - {cell for item in scoped for cell in item.scope}
+                            )
+                    elif not read_only_pin and (
+                        spec.read_policy == "strict_local"
+                        or spec.on_gap != "dispatch"
+                        or getattr(provider, "single_revision", False) is True
+                    ):
+                        if initial_gap_cells:
+                            unresolved_field_cells.update(initial_gap_cells)
+                            raise GapError(
+                                initial_gap_cells,
+                                payload=make_gap_payload(initial_gap_cells, initial_entries),
+                            )
+                    elif not read_only_pin and initial_gap_cells:
                         if spec.work_dir is None:
                             raise ValueError("work_dir required for acquisition")
                         spec.work_dir.mkdir(parents=True, exist_ok=True)
-                        requery_cells = frozenset(initial_scan.gap_cells)
+                        requery_cells = frozenset(initial_gap_cells)
                         requery_journal = RequestJournal(spec.work_dir / "journal.jsonl")
                         requery_run_id = uuid.uuid4().hex
                         requery_journal.asked(
@@ -1332,7 +1513,8 @@ def _preflight(
 
                         pass2_items: list[Any] = []
                         pass2_rows: list[dict[str, Any]] = []
-                        replacement_by_cell: dict[CoverageCell, tuple[Any, str]] = {}
+                        pass2_supported: list[bool] = []
+                        replacement_by_cell: dict[CoverageCell, Any] = {}
                         pass2_assigned: set[CoverageCell] = set()
                         sink.begin_dispatch()
                         try:
@@ -1368,13 +1550,6 @@ def _preflight(
                                     cell.capability_id != spec.capability_id for cell in value.cells
                                 ):
                                     raise ValueError("coverage identity mismatch")
-                                register = getattr(spec.provider, "_register_cache_revision", None)
-                                if (
-                                    spec.cache_dir is not None
-                                    and register is not None
-                                    and value.supported
-                                ):
-                                    register(root, record)
                                 cells2 = (
                                     value.cells & requery_cells if value.supported else frozenset()
                                 )
@@ -1397,8 +1572,9 @@ def _preflight(
                                             "scope": _cells(cells2),
                                         }
                                     )
+                                    pass2_supported.append(value.supported)
                                     for cell in cells2:
-                                        replacement_by_cell.setdefault(cell, (reader, str(root)))
+                                        replacement_by_cell.setdefault(cell, reader)
                             counters["dispatch_successes"] += 1
                         finally:
                             sink.end_dispatch()
@@ -1418,32 +1594,36 @@ def _preflight(
                         ):
                             if cell in after_scan.empty_cells:
                                 continue
-                            expected_c = initial_scan.contracts.get(cell, set())
+                            expected_c = set(initial_scan.contracts.get(cell, set())) | set(
+                                declared_by_cell.get(cell, frozenset())
+                            )
                             now_c = after_scan.contracts.get(cell, set())
                             for missing_contract in sorted(expected_c - now_c):
-                                gap_entry: dict[str, Any] = {
-                                    "capability_id": cell.capability_id,
-                                    "capability": cell.capability_id,
-                                    "day": cell.day.isoformat() if cell.day else None,
-                                    "symbol": cell.symbol,
-                                    "contract": missing_contract,
-                                    "missing_fields": [],
-                                    "missing_contract": True,
-                                }
-                                if cell.interval is not None:
-                                    gap_entry["interval"] = cell.interval
-                                after_scan.entries.append(gap_entry)
+                                after_scan.entries.append(
+                                    _contract_gap_entry(cell, missing_contract)
+                                )
                                 after_scan.gap_cells.add(cell)
                         unresolved_after = set(after_scan.gap_cells) & requested
                         resolved_cells = (covered_by_pass2 & requested) - unresolved_after
+
+                        register_hook = getattr(spec.provider, "_register_cache_revision", None)
+                        for pass_item, pass_row, supported_flag in zip(
+                            pass2_items, pass2_rows, pass2_supported, strict=True
+                        ):
+                            if (
+                                spec.cache_dir is not None
+                                and register_hook is not None
+                                and supported_flag
+                                and pass_item.scope & resolved_cells
+                            ):
+                                register_hook(Path(pass_row["root"]), pass_item.revision.record)
 
                         prior_ids_by_cell: dict[CoverageCell, set[str]] = {}
                         reduced_scoped: list[Any] = []
                         reduced_rows: list[dict[str, Any]] = []
                         for item, row in zip(scoped, manifest["revisions"], strict=True):
                             kept = item.scope - resolved_cells
-                            lost = item.scope & resolved_cells
-                            for cell in lost:
+                            for cell in item.scope & requery_cells:
                                 prior_ids_by_cell.setdefault(cell, set()).add(
                                     item.revision.record.revision_id
                                 )
@@ -1456,32 +1636,46 @@ def _preflight(
                                 reduced_rows.append(updated)
 
                         superseded_ids: set[str] = set()
+                        replacement_ids = {
+                            replacement_reader.record.revision_id
+                            for replacement_reader in replacement_by_cell.values()
+                        }
+                        non_serving_added = False
                         sidecar = (
                             _read_supersessions(spec.cache_dir)
                             if spec.cache_dir is not None
-                            else {}
+                            else _SupersessionIndex()
                         )
-                        replacement_ids = {
-                            item_reader.record.revision_id
-                            for item_reader, _ in replacement_by_cell.values()
-                        }
+                        source_key = str(spec.source)
                         for cell in sorted(resolved_cells, key=_supersession_sort_key):
                             if cell not in replacement_by_cell:
                                 continue
-                            replacement_reader, root_str = replacement_by_cell[cell]
-                            prior_sidecar = sidecar.get(cell)
+                            replacement_reader = replacement_by_cell[cell]
+                            replacement_id = replacement_reader.record.revision_id
+                            entry_key = (cell, source_key)
+                            prior_sidecar = sidecar.entries.get(entry_key)
                             superseded_set = set(prior_ids_by_cell.get(cell, set())) - {
-                                replacement_reader.record.revision_id
+                                replacement_id
                             }
                             if prior_sidecar is not None:
                                 superseded_set |= set(prior_sidecar["superseded"])
-                                superseded_set -= {replacement_reader.record.revision_id}
+                                superseded_set -= {replacement_id}
                             superseded_ids.update(superseded_set)
-                            sidecar[cell] = {
+                            sidecar.entries[entry_key] = {
+                                "source": source_key,
                                 "superseded": superseded_set,
-                                "replacement_revision_id": replacement_reader.record.revision_id,
-                                "replacement_root": root_str,
+                                "replacement_revision_id": replacement_id,
                             }
+                        for item in pass2_items:
+                            failed_scope = item.scope - resolved_cells
+                            failed_id = item.revision.record.revision_id
+                            for cell in failed_scope:
+                                if failed_id in prior_ids_by_cell.get(cell, set()):
+                                    continue
+                                sidecar.non_serving.setdefault((cell, source_key), set()).add(
+                                    failed_id
+                                )
+                                non_serving_added = True
 
                         index_by_rev: dict[str, int] = {
                             item.revision.record.revision_id: index
@@ -1512,7 +1706,7 @@ def _preflight(
                                 new_row["scope"] = _cells(scope)
                                 reduced_rows.append(new_row)
 
-                        if spec.cache_dir is not None and resolved_cells:
+                        if spec.cache_dir is not None and (resolved_cells or non_serving_added):
                             _persist_supersessions(spec.cache_dir, sidecar)
                         scoped[:] = reduced_scoped
                         manifest["revisions"][:] = reduced_rows
@@ -1520,14 +1714,19 @@ def _preflight(
                             superseded_ids - replacement_ids
                         )
                         manifest["superseded_revisions"] = sorted(superseded_total)
-                        manifest["field_gaps"] = after_scan.entries if unresolved_after else []
+
+                        final_entries = [dict(entry) for entry in after_scan.entries]
+                        manifest["field_gaps"] = final_entries
                         if unresolved_after:
                             unresolved_field_cells.update(unresolved_after)
                             raise GapError(
-                                unresolved_after,
-                                payload=make_gap_payload(unresolved_after, after_scan.entries),
+                                remaining | unresolved_after,
+                                payload=make_gap_payload(
+                                    remaining | unresolved_after, final_entries
+                                ),
                             )
-                        manifest["field_gaps"] = []
+                    elif read_only_pin and initial_gap_cells:
+                        read_only_field_gaps = True
             finally:
                 manifest["source_counters"] = sink.summary()
                 manifest["pass_counts"] = dict(pass_counts)
@@ -1547,7 +1746,7 @@ def _preflight(
             if not _strict_local_counts_valid(counters):
                 raise ValueError("strict-local host counts unavailable or nonzero")
             manifest["strict_local_zero_host_live"] = True
-        manifest["status"] = "partial" if remaining else "success"
+        manifest["status"] = "partial" if (remaining or read_only_field_gaps) else "success"
         manifest["gaps"] = _cells(remaining)
         if persist_manifest and spec.work_dir is not None:
             spec.work_dir.mkdir(parents=True, exist_ok=True)
@@ -1602,6 +1801,7 @@ def _preflight(
             manifest["error"] = type(exc).__name__
             manifest["gaps"] = _cells(remaining)
             if isinstance(exc, GapError):
+                exc.gaps = frozenset(remaining)
                 exc.payload["missing_cells"] = _cells(remaining)
                 exc.payload["field_gaps"] = manifest["field_gaps"]
                 exc.payload["passes"] = pass_counts["total"]

@@ -517,6 +517,7 @@ def test_configured_previous_reader_preflight(tmp_path: Path, compatible):
         ("coverage", "old-config"),
         ("decode", "old-config"),
         ("decode", "old-config"),
+        ("decode", "old-config"),
     ]
 
 

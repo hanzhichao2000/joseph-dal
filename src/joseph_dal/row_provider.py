@@ -1251,10 +1251,13 @@ def missing_required_fields(
     row: Row,
     supplied_fields: Iterable[str] | None = None,
 ) -> tuple[str, ...]:
-    """Required schema fields absent or named missing on one row, in schema order."""
+    """Required schema fields absent or named missing on one row, in schema order.
+
+    ``supplied_fields`` bounds the fields this reader supplies; ``None`` checks all
+    schema-required fields. Absent keys and ``None`` or NaN values count as absent.
+    """
     required = set(schema.required_fields)
-    explicit_columns = supplied_fields is not None
-    if explicit_columns and supplied_fields is not None:
+    if supplied_fields is not None:
         required &= set(supplied_fields)
     raw_named = row.get(MISSING_KEY, ()) or ()
     named = set(raw_named) if isinstance(raw_named, (list, tuple)) else set()
@@ -1264,7 +1267,7 @@ def missing_required_fields(
             continue
         value = row.get(name)
         absent = value is None or (isinstance(value, float) and isnan(value))
-        if name in named or (absent and (explicit_columns or name in row)):
+        if name in named or absent:
             gaps.append(name)
     return tuple(gaps)
 

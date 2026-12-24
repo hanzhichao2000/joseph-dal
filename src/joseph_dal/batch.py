@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -921,6 +922,9 @@ def select_preflight(
     last_memory_manifest: dict[str, Any] | None = None
     file_manifest_persisted = False
     host_totals: dict[str, int] = {}
+    collected_field_gaps: list[dict[str, Any]] = []
+    seen_field_gap_keys: set[str] = set()
+    pass_totals = {"initial": 0, "field_gap_requery": 0, "total": 0}
     persisted_snapshot: dict[str, Any] | None = None
 
     def accumulate_host(manifest: dict[str, Any] | None) -> None:
@@ -929,6 +933,32 @@ def select_preflight(
         for key, value in manifest.get("host_counters", {}).items():
             if type(value) is int:
                 host_totals[key] = host_totals.get(key, 0) + value
+
+    def collect_gap_evidence(
+        manifest: dict[str, Any] | None, payload: dict[str, Any] | None
+    ) -> None:
+        entries = []
+        if payload and isinstance(payload.get("field_gaps"), list):
+            entries = [e for e in payload["field_gaps"] if isinstance(e, dict)]
+        elif manifest and isinstance(manifest.get("field_gaps"), list):
+            entries = [e for e in manifest["field_gaps"] if isinstance(e, dict)]
+        for entry in entries:
+            key = json.dumps(entry, sort_keys=True)
+            if key not in seen_field_gap_keys:
+                seen_field_gap_keys.add(key)
+                collected_field_gaps.append(copy.deepcopy(entry))
+        raw_passes = (
+            payload.get("pass_counts")
+            if payload and isinstance(payload.get("pass_counts"), dict)
+            else manifest.get("pass_counts")
+            if manifest
+            else None
+        )
+        if isinstance(raw_passes, dict):
+            for key in pass_totals:
+                value = raw_passes.get(key)
+                if type(value) is int:
+                    pass_totals[key] += value
 
     def finalize_manifest(manifest: dict[str, Any], *, persist: bool = True) -> None:
         nonlocal persisted_snapshot
@@ -990,6 +1020,7 @@ def select_preflight(
                             memory_sink.end_dispatch()
                         admitted.manifest["source_counters"] = memory_sink.summary()
                 except GapError as exc:
+                    collect_gap_evidence(None, exc.payload)
                     last_gap = exc.gaps
                     last_payload = exc.payload
                     last_memory_manifest = {
@@ -1066,18 +1097,23 @@ def select_preflight(
                 if persisted_snapshot is not None:
                     file_manifest_persisted = True
                 accumulate_host(exc.manifest)
+                collect_gap_evidence(exc.manifest, exc.payload)
                 last_memory_manifest = None
                 if exc.manifest is not None:
                     last_manifest = exc.manifest
                 if pinned:
                     if exc.manifest is not None:
                         finalize_manifest(exc.manifest)
+                        exc.payload["source_counters"] = copy.deepcopy(
+                            exc.manifest["source_counters"]
+                        )
+                        exc.payload["host_counters"] = copy.deepcopy(exc.manifest["host_counters"])
                     raise
                 last_gap = exc.gaps
                 last_payload = exc.payload
                 continue
             except UnsupportedDemand as exc:
-                exc_manifest = exc.manifest  # type: ignore[attr-defined]
+                exc_manifest = exc.__dict__.get("manifest")
                 persisted_snapshot = (
                     copy.deepcopy(exc_manifest)
                     if persist_manifest and exc_manifest is not None
@@ -1086,6 +1122,7 @@ def select_preflight(
                 if persisted_snapshot is not None:
                     file_manifest_persisted = True
                 accumulate_host(exc_manifest)
+                collect_gap_evidence(exc_manifest, None)
                 last_memory_manifest = None
                 if exc_manifest is not None:
                     last_manifest = exc_manifest
@@ -1094,7 +1131,6 @@ def select_preflight(
                         finalize_manifest(exc_manifest)
                     raise
                 last_gap = requested
-                last_payload = None
                 continue
             persisted_snapshot = (
                 copy.deepcopy(result.manifest) if persist_manifest and not result.gaps else None
@@ -1130,7 +1166,27 @@ def select_preflight(
                     "host_counters": dict(host_totals),
                 }
             )
+        final_manifest["field_gaps"] = copy.deepcopy(collected_field_gaps)
         finalize_manifest(final_manifest, persist=file_manifest_persisted)
-        error = GapError(last_gap, payload=last_payload)
+        final_payload: dict[str, Any] = dict(last_payload) if last_payload else {}
+        final_payload.update(
+            {
+                "missing_cells": copy.deepcopy(final_manifest["gaps"]),
+                "field_gaps": copy.deepcopy(final_manifest["field_gaps"]),
+                "incompatible_candidates": copy.deepcopy(
+                    final_manifest.get("incompatible_candidates", [])
+                ),
+                "source_counters": copy.deepcopy(final_manifest["source_counters"]),
+                "host_counters": copy.deepcopy(final_manifest.get("host_counters", {})),
+                "pass_counts": dict(pass_totals),
+                "passes": pass_totals["total"],
+            }
+        )
+        final_payload.setdefault("capability_id", capability)
+        if final_manifest.get("source") is not None:
+            final_payload.setdefault("source", final_manifest["source"])
+        if final_manifest.get("schema_version") is not None:
+            final_payload.setdefault("schema_version", final_manifest["schema_version"])
+        error = GapError(last_gap, payload=final_payload)
         error.manifest = final_manifest
         raise error

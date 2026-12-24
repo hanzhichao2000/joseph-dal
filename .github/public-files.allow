@@ -148,6 +148,7 @@ tests/test_export_no_eviction.py
 tests/test_export_overlap.py
 tests/test_export_readback.py
 tests/test_export_resume.py
+tests/test_field_gap_review_regressions.py
 tests/test_field_gap_supersession_replay.py
 tests/test_first_observed_memo_join.py
 tests/test_futures_member_positions.py
