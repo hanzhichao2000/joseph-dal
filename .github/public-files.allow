@@ -163,6 +163,7 @@ tests/test_legacy_adapter.py
 tests/test_local.py
 tests/test_local_rows.py
 tests/test_memory_batch.py
+tests/test_minute_interval_declaration.py
 tests/test_partitioned.py
 tests/test_preflight.py
 tests/test_preflight_api.py

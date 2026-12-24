@@ -85,6 +85,11 @@ class _Export:
 def validate_intervals(spec: RowProviderSpec, demand: frozenset[CoverageCell]) -> None:
     if spec.capability_id in MINUTE_CAPABILITY_IDS:
         intervals = {cell.interval for cell in demand}
+        from joseph_dal.schemas import capability_descriptor
+
+        capability_descriptor(spec.capability_id).interval_rule.reject_undeclared(
+            spec.capability_id, intervals
+        )
         if len(intervals) != 1 or not intervals <= set(spec.supported_intervals):
             raise RowProviderError(f"unsupported minute interval: {sorted(intervals, key=str)!r}")
 
