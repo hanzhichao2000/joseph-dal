@@ -309,7 +309,7 @@ def test_overlapping_chunk_demand_is_refused_before_stream_construction(tmp_path
         open_export(manifest)
 
 
-def test_superseded_scopes_merge_by_event_time_through_file_reader(tmp_path):
+def test_superseded_scopes_with_catalog_binding_merge_by_event_time(tmp_path):
     from test_field_gap_review_regressions import _spot_registration
 
     days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
@@ -361,8 +361,23 @@ def test_superseded_scopes_merge_by_event_time_through_file_reader(tmp_path):
         "capability": "spot-bar",
         "expected_chunks": [window],
         "chunks": [{**cold.manifest, "window": window}],
+        "catalog_binding": {
+            "catalog": {
+                "capability_id": "future-contract-catalog",
+                "demand": [],
+                "revisions": [],
+            },
+            "binding": {
+                "products": ["AAA", "BBB"],
+                "day_counts": {day.isoformat(): 2 for day in days},
+                "product_day_counts": [],
+            },
+        },
     }
 
+    from joseph_dal.contract_binding import current_contract_binding
+
+    assert current_contract_binding() is None
     stream = open_export(manifest, work_dir=tmp_path / "supersession-reader")
     rows = []
     stamps = []
@@ -377,3 +392,4 @@ def test_superseded_scopes_merge_by_event_time_through_file_reader(tmp_path):
     }
     assert all(not row.get("missing") for row in rows)
     assert stamps == sorted(stamps)
+    assert current_contract_binding() is None
