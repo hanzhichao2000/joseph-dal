@@ -358,9 +358,14 @@ def test_bar_product_cell_resolves_t_dated_catalog_lineage_and_listing_day(tmp_p
     assert lineage["capability_id"] == "future-contract-catalog"
     assert {r["revision_id"] for r in lineage["revisions"]}
     assert lineage["revisions"][0]["scope"]
-    entries = provenance["catalog_binding"]["binding"]["entries"]
-    entry_t1 = next(e for e in entries if e["day"] == T1.isoformat())
-    assert entry_t1["contracts"] == sorted(OLD_CONTRACTS + (NEW_CONTRACT,))
+    binding_summary = provenance["catalog_binding"]["binding"]
+    assert binding_summary["products"] == [PRODUCT]
+    assert binding_summary["day_counts"][T1.isoformat()] == 3
+    assert binding_summary["product_day_counts"] == [
+        {"day": T0.isoformat(), "product": PRODUCT, "count": 2},
+        {"day": T1.isoformat(), "product": PRODUCT, "count": 3},
+    ]
+    assert "contracts" not in json.dumps(binding_summary)
     json.dumps(provenance["catalog_binding"])
 
     manifest_path = tmp_path / "work" / "future-bar" / "manifest.json"
@@ -399,8 +404,11 @@ def test_explicit_empty_catalog_cell_binds_empty_tuple_not_none(tmp_path):
     )
     assert result.capability("future-bar").result.manifest["status"] == "success"
     assert stack.bar_bindings[-1][1][cell] == ()
-    entries = result.provenance["future-bar"]["catalog_binding"]["binding"]["entries"]
-    assert entries == [{"day": T1.isoformat(), "product": PRODUCT, "contracts": []}]
+    summary = result.provenance["future-bar"]["catalog_binding"]["binding"]
+    assert summary["product_day_counts"] == [
+        {"day": T1.isoformat(), "product": PRODUCT, "count": 0}
+    ]
+    assert summary["day_counts"] == {T1.isoformat(): 0}
 
 
 def test_minute_and_day_only_cost_binding_from_selector_and_demands(tmp_path):
@@ -429,16 +437,16 @@ def test_minute_and_day_only_cost_binding_from_selector_and_demands(tmp_path):
     cost_manifest = json.loads(
         (tmp_path / "c" / "work" / "execution-costs" / "manifest.json").read_text()
     )
-    assert cost_manifest["catalog_binding"]["binding"]["entries"][0]["product"] == PRODUCT
+    assert cost_manifest["catalog_binding"]["binding"]["products"] == [PRODUCT]
 
-    # Day-only costs infer product from product cells in demands and explicit catalog cells.
+    # Day-only costs infer product from selector or explicit catalog cells.
     stack2 = FixtureStack()
     bar_cell = CoverageCell("future-bar", T1, PRODUCT)
     cat_cell = CoverageCell("future-contract-catalog", T1, PRODUCT)
     combined = stack2.admit(
         tmp_path / "both",
         {"future-bar": {bar_cell}, "execution-costs": {cost_cell}},
-        AdmissionContext(session_days=frozenset({T1})),
+        AdmissionContext(session_days=frozenset({T1}), selector=f"{PRODUCT}%1"),
     )
     assert set(combined.capabilities) == {"future-bar", "execution-costs"}
     assert stack2.cost_bindings[-1][1][cost_cell] == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
@@ -608,6 +616,7 @@ def test_binding_product_inference_sources_and_pinned_target_without_days(tmp_pa
 
     scope_cell = CoverageCell("future-bar", T1, "CFFEX.IF2402")
     products = _binding_products(
+        "future-bar",
         AdmissionContext(scope=frozenset({scope_cell}), selector="SHFE.rb%1"),
         frozenset({scope_cell}),
         {"future-contract-catalog": {CoverageCell("future-contract-catalog", T1, "SHFE.au")}},
@@ -637,3 +646,203 @@ def test_binding_product_inference_sources_and_pinned_target_without_days(tmp_pa
     )
     assert pinned_only.capability("future-bar").scope == frozenset({cell})
     assert pinned_only.capability("future-bar").result.manifest["status"] == "success"
+
+
+def test_cfe_catalog_symbols_map_to_full_canonical_contracts_end_to_end(tmp_path):
+    stack = FixtureStack()
+    stack.catalog_data[(T1, PRODUCT)] = [
+        ("IF2401.CFE", date(2023, 12, 1)),
+        ("IF2402.CFE", date(2023, 12, 1)),
+    ]
+    cell = CoverageCell("future-bar", T1, PRODUCT)
+    result = stack.admit(
+        tmp_path,
+        {"future-bar": {cell}},
+        AdmissionContext(session_days=frozenset({T1})),
+    )
+    assert result.capability("future-bar").result.manifest["status"] == "success"
+    assert stack.bar_bindings[-1][1][cell] == ("CFFEX.IF2401", "CFFEX.IF2402")
+    rows = _read_rows(
+        stack.providers["binding-bars"],
+        result.capability("future-bar").result.revisions,
+        "future-bar",
+    )
+    assert sorted({row["symbol"] for row in rows}) == ["CFFEX.IF2401", "CFFEX.IF2402"]
+
+    from joseph_dal.admission import _canonical_contract_symbol
+
+    assert _canonical_contract_symbol("IF2401.CFE", PRODUCT) == "CFFEX.IF2401"
+
+
+def test_strict_local_replay_manifest_missing_day_is_structured_catalog_gap(tmp_path, monkeypatch):
+    from joseph_dal.batch import BatchProviderRegistration
+
+    stack = FixtureStack()
+    t0_cat = CoverageCell("future-contract-catalog", T0, PRODUCT)
+    _, t0_manifest = _catalog_pin(tmp_path / "t0-only", stack, {t0_cat})
+
+    activations = []
+    original_activate = BatchProviderRegistration.activate
+
+    def spy(reg_self, read_policy):
+        activations.append((reg_self.provider_id, read_policy))
+        return original_activate(reg_self, read_policy)
+
+    monkeypatch.setattr(BatchProviderRegistration, "activate", spy)
+    cell = CoverageCell("future-bar", T1, PRODUCT)
+    catalog_calls_before = len(stack.catalog_calls)
+    with pytest.raises(GapError) as caught:
+        stack.admit(
+            tmp_path / "sl-manifest-gap",
+            {"future-bar": {cell}},
+            AdmissionContext(session_days=frozenset({T1})),
+            replay_manifests={"future-contract-catalog": t0_manifest},
+            read_policy="strict_local",
+        )
+    payload = json.loads(json.dumps(caught.value.payload))
+    assert payload["type"] == "catalog_binding_gap"
+    assert any(
+        m["capability_id"] == "future-contract-catalog" and m["day"] == T1.isoformat()
+        for m in payload["missing_cells"]
+    )
+    assert activations == []
+    assert len(stack.catalog_calls) == catalog_calls_before
+    assert stack.bar_calls == []
+    assert current_contract_binding() is None
+
+
+def test_demanded_binding_days_outside_session_days_fail_before_fetch(tmp_path):
+    stack = FixtureStack()
+    cells = {
+        CoverageCell("future-bar", T0, PRODUCT),
+        CoverageCell("future-bar", T1, PRODUCT),
+    }
+    with pytest.raises(AdmissionError, match="session_days"):
+        stack.admit(
+            tmp_path / "bar-days-outside",
+            {"future-bar": cells},
+            AdmissionContext(session_days=frozenset({T1})),
+        )
+    assert stack.bar_calls == [] and stack.catalog_calls == []
+
+    cost_cells = {
+        CoverageCell("execution-costs", T0, None),
+        CoverageCell("execution-costs", T1, None),
+    }
+    with pytest.raises(AdmissionError, match="session_days"):
+        stack.admit(
+            tmp_path / "cost-days-outside",
+            {"execution-costs": cost_cells},
+            AdmissionContext(session_days=frozenset({T1}), selector=f"{PRODUCT}%1"),
+        )
+    assert stack.cost_calls == [] and stack.catalog_calls == []
+
+
+def test_multicapability_binding_preconditions_fail_before_any_capability_fetch(
+    tmp_path, monkeypatch
+):
+    from joseph_dal.batch import BatchProviderRegistration
+
+    stack = FixtureStack()
+    activations = []
+    original_activate = BatchProviderRegistration.activate
+
+    def spy(reg_self, read_policy):
+        activations.append((reg_self.provider_id, read_policy))
+        return original_activate(reg_self, read_policy)
+
+    monkeypatch.setattr(BatchProviderRegistration, "activate", spy)
+
+    cost_cell = CoverageCell("execution-costs", T1, None)
+    bar_cell = CoverageCell("future-bar", T1, PRODUCT)
+    # execution-costs sorts first and has valid session_days via capability context;
+    # later future-bar product request lacks session_days entirely.
+    with pytest.raises(AdmissionError, match="session_days"):
+        admit_capabilities(
+            AdmissionRequest(
+                demands={"execution-costs": {cost_cell}, "future-bar": {bar_cell}},
+                sources=stack.sources_for("execution-costs", "future-bar"),
+                providers=stack.providers,
+                work_dir=tmp_path / "multi-work",
+                cache_dir=tmp_path / "multi-cache",
+                context=AdmissionContext(selector=f"{PRODUCT}%1"),
+                capability_contexts={
+                    "execution-costs": AdmissionContext(session_days=frozenset({T1}))
+                },
+            )
+        )
+    assert stack.cost_calls == [] and stack.bar_calls == [] and stack.catalog_calls == []
+    assert activations == []
+
+
+def test_catalog_lineage_carries_catalog_counters_separate_from_target(tmp_path):
+    stack = FixtureStack()
+    cell = CoverageCell("future-bar", T1, PRODUCT)
+    result = stack.admit(
+        tmp_path,
+        {"future-bar": {cell}},
+        AdmissionContext(session_days=frozenset({T1})),
+        work_dir=tmp_path / "lineage-counters-work",
+        cache_dir=tmp_path / "lineage-counters-cache",
+    )
+    manifest = result.capability("future-bar").result.manifest
+    lineage = result.provenance["future-bar"]["catalog_binding"]["catalog"]
+    for key in ("source_counters", "pass_counts", "host_counters"):
+        assert key in lineage
+    assert lineage["pass_counts"]["total"] >= 1
+    assert lineage["host_counters"]["dispatch_attempts"] == 1
+    assert lineage["source_counters"]["dispatches"] >= 1
+    # Target counters describe the bar preflight only (catalog calls not summed in).
+    assert manifest["host_counters"]["dispatch_attempts"] == 1
+    assert manifest["pass_counts"]["total"] == 1
+    assert manifest["host_counters"]["dispatch_successes"] == 1
+
+
+def test_binding_products_exclude_unrelated_sibling_products_for_costs(tmp_path):
+    stack = FixtureStack()
+    stack.catalog_data[(T1, "SHFE.rb")] = [("SHFE.rb2405", date(2023, 12, 1))]
+    rb_cell = CoverageCell("future-bar", T1, "SHFE.rb")
+    cost_cell = CoverageCell("execution-costs", T1, None)
+    result = stack.admit(
+        tmp_path,
+        {"future-bar": {rb_cell}, "execution-costs": {cost_cell}},
+        AdmissionContext(session_days=frozenset({T1})),
+        capability_contexts={
+            "execution-costs": AdmissionContext(
+                session_days=frozenset({T1}), selector=f"{PRODUCT}%1"
+            )
+        },
+    )
+    cost_binding, cost_per_cell = stack.cost_bindings[-1]
+    assert cost_binding is not None
+    assert cost_per_cell[cost_cell] == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+    assert cost_binding.for_product("SHFE.rb", T1) is None
+    assert "SHFE.rb2405" not in cost_per_cell[cost_cell]
+    assert result.provenance["execution-costs"]["catalog_binding"]["binding"]["products"] == [
+        PRODUCT
+    ]
+
+
+def test_strict_local_without_session_days_or_catalog_pin_is_structured_gap(tmp_path, monkeypatch):
+    from joseph_dal.batch import BatchProviderRegistration
+
+    stack = FixtureStack()
+    activations = []
+    original_activate = BatchProviderRegistration.activate
+
+    def spy(reg_self, read_policy):
+        activations.append((reg_self.provider_id, read_policy))
+        return original_activate(reg_self, read_policy)
+
+    monkeypatch.setattr(BatchProviderRegistration, "activate", spy)
+    cell = CoverageCell("future-bar", T1, PRODUCT)
+    with pytest.raises(GapError) as caught:
+        stack.admit(
+            tmp_path / "sl-no-days-no-pin",
+            {"future-bar": {cell}},
+            AdmissionContext(),
+            read_policy="strict_local",
+        )
+    assert caught.value.payload["type"] == "catalog_binding_gap"
+    json.dumps(caught.value.payload)
+    assert activations == [] and stack.bar_calls == [] and stack.catalog_calls == []

@@ -8,11 +8,13 @@ share the same binding without changing the fetch protocol signature.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
+from hashlib import sha256
 from types import MappingProxyType
 from typing import Any
 
@@ -37,14 +39,22 @@ class ContractBinding:
 
     def __post_init__(self) -> None:
         by_product_day: dict[tuple[str, date], tuple[str, ...]] = {}
+        day_unions: dict[date, list[str]] = {}
         for key, values in self.by_product_day.items():
             if not isinstance(key, tuple) or len(key) != 2:
                 raise ValueError("contract binding keys must be (product, day) pairs")
             product, day = key
             if not isinstance(product, str) or not product or type(day) is not date:
                 raise ValueError("contract binding keys must be (nonempty product, date) pairs")
-            by_product_day[(product, day)] = _contract_tuple(values)
-        by_day: dict[date, tuple[str, ...]] = {}
+            contracts = _contract_tuple(values)
+            by_product_day[(product, day)] = contracts
+            union = day_unions.setdefault(day, [])
+            for contract in contracts:
+                if contract not in union:
+                    union.append(contract)
+        by_day: dict[date, tuple[str, ...]] = {
+            day: tuple(sorted(values)) for day, values in day_unions.items()
+        }
         for day, values in self.by_day.items():
             if type(day) is not date:
                 raise ValueError("contract binding by_day keys must be dates")
@@ -56,18 +66,7 @@ class ContractBinding:
         return self.by_product_day.get((product, day))
 
     def for_day(self, day: date) -> tuple[str, ...] | None:
-        if day in self.by_day:
-            return self.by_day[day]
-        contracts: list[str] = []
-        found = False
-        for (_, entry_day), values in self.by_product_day.items():
-            if entry_day != day:
-                continue
-            found = True
-            for contract in values:
-                if contract not in contracts:
-                    contracts.append(contract)
-        return tuple(sorted(contracts)) if found else None
+        return self.by_day.get(day)
 
     def for_cell(self, cell: CoverageCell) -> tuple[str, ...] | None:
         if cell.day is None:
@@ -80,21 +79,27 @@ class ContractBinding:
         return self.for_cell(cell)
 
     def summary(self) -> dict[str, Any]:
-        items = sorted(
+        ordered = sorted(
             self.by_product_day.items(),
             key=lambda item: (item[0][0], item[0][1].isoformat()),
         )
+        canonical = [
+            [product, day.isoformat(), list(contracts)] for (product, day), contracts in ordered
+        ]
+        digest = sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
         return {
             "products": sorted({product for product, _ in self.by_product_day}),
-            "days": sorted({day.isoformat() for _, day in self.by_product_day}),
-            "entries": [
-                {
-                    "day": day.isoformat(),
-                    "product": product,
-                    "contracts": list(contracts),
-                }
-                for (product, day), contracts in items
+            "days": sorted(day.isoformat() for day in self.by_day),
+            "product_day_count": len(ordered),
+            "day_counts": {
+                day.isoformat(): len(values)
+                for day, values in sorted(self.by_day.items(), key=lambda item: item[0])
+            },
+            "product_day_counts": [
+                {"day": day.isoformat(), "product": product, "count": len(contracts)}
+                for (product, day), contracts in ordered
             ],
+            "binding_digest": digest,
         }
 
 

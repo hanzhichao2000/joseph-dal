@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, date, datetime
 
 import pytest
@@ -120,8 +121,23 @@ def test_binding_distinguishes_absent_entry_from_empty_roster():
 
     summary = binding.summary()
     assert summary["products"] == sorted({PRODUCT, "SHFE.rb"})
-    assert summary["days"] == [DAY.isoformat()]
-    assert len(summary["entries"]) == 2
+    assert summary["days"] == [DAY.isoformat(), NEXT.isoformat()]
+    assert summary["day_counts"] == {
+        DAY.isoformat(): 2,
+        NEXT.isoformat(): 1,
+    }
+    assert binding.for_day(DAY) == CONTRACTS  # precomputed by_day from product entries
+
+    explicit_only = ContractBinding(by_day={NEXT: ("SHFE.rb2405", "SHFE.rb2406")})
+    explicit_summary = explicit_only.summary()
+    assert explicit_summary["days"] == [NEXT.isoformat()]
+    assert explicit_summary["day_counts"] == {NEXT.isoformat(): 2}
+    assert explicit_only.for_day(NEXT) == ("SHFE.rb2405", "SHFE.rb2406")
+
+    big = ContractBinding({(PRODUCT, DAY): tuple(f"CFFEX.IF2{i:03d}" for i in range(500))})
+    encoded = json.dumps(big.summary())
+    assert "CFFEX.IF2001" not in encoded
+    assert len(encoded) < 2000
 
 
 def test_binding_validates_entries():
@@ -327,3 +343,10 @@ def test_admission_context_merges_binding_and_explicit_binding_needs_no_session_
         AdmissionContext(contract_binding=override_binding),
     )
     assert merged_override.contract_binding is override_binding
+
+
+def test_binding_by_day_precomputed_and_o1_day_lookup():
+    binding = ContractBinding({(PRODUCT, DAY): CONTRACTS, ("SHFE.rb", DAY): ("SHFE.rb2405",)})
+    assert dict(binding.by_day) == {DAY: tuple(sorted(CONTRACTS + ("SHFE.rb2405",)))}
+    assert binding.for_day(DAY) == tuple(sorted(CONTRACTS + ("SHFE.rb2405",)))
+    assert binding.for_day(NEXT) is None
