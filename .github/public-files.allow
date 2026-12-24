@@ -66,6 +66,7 @@ src/joseph_dal/data/quickstart/quickstart.revision.json
 src/joseph_dal/demand.py
 src/joseph_dal/exceptions.py
 src/joseph_dal/execution_costs.py
+src/joseph_dal/export.py
 src/joseph_dal/function_source.py
 src/joseph_dal/futures_member_positions.py
 src/joseph_dal/futures_universe.py
@@ -139,6 +140,14 @@ tests/test_demand.py
 tests/test_derived_file_providers.py
 tests/test_exact_coverage.py
 tests/test_execution_costs.py
+tests/test_export.py
+tests/test_export_calendar.py
+tests/test_export_location.py
+tests/test_export_manifest.py
+tests/test_export_no_eviction.py
+tests/test_export_overlap.py
+tests/test_export_readback.py
+tests/test_export_resume.py
 tests/test_first_observed_memo_join.py
 tests/test_futures_member_positions.py
 tests/test_futures_universe_admitted_catalog.py

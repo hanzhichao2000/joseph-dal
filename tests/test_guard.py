@@ -126,6 +126,7 @@ NON_PROVIDER_PROBES = {
     },
     "function_source.py": {"__name__"},
     "ingest.py": {"DAL_PROVIDERS"},
+    "export.py": {"DAL_PROVIDERS"},
     "memory_batch.py": {"availability", "allow_multiple_rows", "empty"},
     "preflight.py": {"close", "declaration", "previous_schema_version", "registration"},
     "row_provider.py": {
