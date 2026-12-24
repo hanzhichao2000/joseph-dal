@@ -32,15 +32,16 @@ def test_per_chunk_manifest_counters_scopes_and_dispatch_not_calls(tmp_path):
     cal = calendar_provider()
     providers = providers_map(bars, cal)
     lake = tmp_path / "lake"
-    export_window(
-        "fix-bars",
-        "spot-bar",
-        start=date(2024, 1, 2),
-        end=date(2024, 1, 31),
-        symbols=["AAA"],
-        providers=providers,
-        sources=CAL_SOURCE,
-        lake_dir=lake,
+    from joseph_dal import select_preflight
+    from joseph_dal.coverage import CoverageCell
+
+    seed_days = [date(2024, 1, d) for d in range(2, 32) if date(2024, 1, d).weekday() < 5]
+    select_preflight(
+        {CoverageCell("spot-bar", day, "AAA") for day in seed_days},
+        ["fix-bars"],
+        providers,
+        work_dir=tmp_path / "seed-work",
+        cache_dir=lake,
     )
     manifest = export_window(
         "fix-bars",

@@ -86,20 +86,21 @@ def _demand_from_json(rows: Iterable[Mapping[str, Any]]) -> frozenset[CoverageCe
     )
 
 
-def _protect_revisions(preflight_manifest: Mapping[str, Any]) -> None:
+def _protect_revisions(preflight_manifest: Mapping[str, Any], receipt_name: str) -> None:
     for entry in preflight_manifest.get("revisions", ()):
-        protect_revision(Path(entry["root"]))
+        protect_revision(Path(entry["root"]), receipt_name)
 
 
 def _merge_chunk(manifest_path: Path, doc: dict[str, Any], chunk_entry: dict[str, Any]) -> None:
+    key = (chunk_entry["window"]["start"], chunk_entry["window"]["end"])
     chunks = [
         c
         for c in doc.get("chunks", [])
         if isinstance(c, dict)
-        and c.get("window", {}).get("start") != chunk_entry["window"]["start"]
+        and (c.get("window", {}).get("start"), c.get("window", {}).get("end")) != key
     ]
     chunks.append(chunk_entry)
-    chunks.sort(key=lambda c: c["window"]["start"])
+    chunks.sort(key=lambda c: (c["window"]["start"], c["window"]["end"]))
     doc["chunks"] = chunks
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     _persist(manifest_path, doc)
@@ -227,6 +228,9 @@ def export_window(
     )
     effective_location = _location_root(provider_id, provider_settings, default_location)
     manifest_path = default_location / EXPORT_MANIFEST_NAME
+    doc_window = {"start": start.isoformat(), "end": end.isoformat()}
+    doc_symbols = list(symbol_tuple) if shape.symbol_scoped else None
+    doc_interval = interval if shape.interval_scoped else None
     existing_chunks: list[dict[str, Any]] = []
     if manifest_path.exists():
         existing = json.loads(manifest_path.read_text())
@@ -239,12 +243,29 @@ def export_window(
                 f"{manifest_path} belongs to another provider or capability; "
                 "use a separate lake root"
             )
+        mismatches = [
+            field
+            for field, expected in (
+                ("window", doc_window),
+                ("symbols", doc_symbols),
+                ("interval", doc_interval),
+                ("effective_location", str(effective_location)),
+            )
+            if existing.get(field) != expected
+        ]
+        if mismatches:
+            raise DalHostError(
+                f"export manifest request mismatch ({', '.join(mismatches)}): "
+                f"{manifest_path} already belongs to a different export request; "
+                "use a separate lake root"
+            )
         existing_chunks = [
             c
             for c in existing.get("chunks", [])
             if isinstance(c, dict) and isinstance(c.get("window"), dict)
         ]
 
+    target_receipt = getattr(providers[provider_id].provider, "receipt_name", "receipt.json")
     calendar_record: dict[str, Any] | None = None
     trading_days: set[date] = set()
     if capability != TRADING_CALENDAR:
@@ -252,7 +273,7 @@ def export_window(
             CoverageCell(TRADING_CALENDAR, day, None) for day in _civil_days(start, end)
         )
         with _chunk_work_dir(work_dir) as cal_work:
-            _, cal_result = select_preflight(
+            cal_pid, cal_result = select_preflight(
                 calendar_demand,
                 calendar_ids,
                 providers,
@@ -262,7 +283,8 @@ def export_window(
                 persist_manifest=False,
                 maintain=False,
             )
-        _protect_revisions(cal_result.manifest)
+        cal_receipt = getattr(providers[cal_pid].provider, "receipt_name", "receipt.json")
+        _protect_revisions(cal_result.manifest, cal_receipt)
         for item in cal_result.revisions:
             for cell, _, row in _decode_scoped(
                 item.provider, item.revision, TRADING_CALENDAR, item.scope
@@ -288,9 +310,9 @@ def export_window(
         "default_location": str(default_location),
         "lake_dir": str(default_location),
         "effective_location": str(effective_location),
-        "window": {"start": start.isoformat(), "end": end.isoformat()},
-        "symbols": list(symbol_tuple) if shape.symbol_scoped else None,
-        "interval": interval if shape.interval_scoped else None,
+        "window": doc_window,
+        "symbols": doc_symbols,
+        "interval": doc_interval,
         "calendar_admission": calendar_record,
         "chunks": existing_chunks,
     }
@@ -346,7 +368,7 @@ def export_window(
             }
             _merge_chunk(manifest_path, doc, failure_entry)
             raise
-        _protect_revisions(result.manifest)
+        _protect_revisions(result.manifest, target_receipt)
         chunk_entry = copy.deepcopy(result.manifest)
         chunk_entry.update(
             {

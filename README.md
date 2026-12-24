@@ -1053,8 +1053,11 @@ new `.dal-managed.json` ownership marking; `maintain=False` alone does not prote
 revisions, which is why the durable marker is required. `.dal-protected` is host maintenance
 metadata like `.dal-access`, not part of the payload and receipt file set.
 
-`export-manifest.json` is rewritten atomically after each chunk and merges chunks by their window
-start. Each chunk entry stores its `window`, `cells`, `status`, `source`, `schema_version`,
+`export-manifest.json` is rewritten atomically after each chunk and merges chunks by `(window.start,
+window.end)`. If the file already exists, its provider, capability, full window start/end, symbols,
+interval and effective location must match the current request; any mismatch is refused before data
+access rather than mixed or overwritten. An identical re-run after a failure replaces the failed
+chunk entry with its final result. Each chunk entry stores its `window`, `cells`, `status`, `source`, `schema_version`,
 `capability_id`, the successful preflight's `demand` and `revisions` entries (`root`, `record`,
 `scope`), and `source_counters`. Resumed closed-week chunks show `attempts: 0`, `dispatches: 0`
 and `measured: true`. DAL's own dispatch counts stay in `host_counters`

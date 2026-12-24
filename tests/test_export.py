@@ -507,3 +507,43 @@ def test_cli_refusal_returns_nonzero_diagnostic_before_fetch(tmp_path, monkeypat
     assert rc == 1
     assert "symbols" in capsys.readouterr().err
     assert bars.calls == [] and cal.calls == []
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"symbols": ["BBB"]},
+        {"start": date(2024, 1, 3), "end": date(2024, 1, 5)},
+        {"start": date(2024, 1, 2), "end": date(2024, 1, 9)},
+    ],
+)
+def test_different_symbols_or_window_same_lake_refused_without_mixing(tmp_path, override):
+    from joseph_dal.export import read_export
+
+    bars = make_row_provider("fix-bars", "spot-bar")
+    cal = calendar_provider()
+    providers = providers_map(bars, cal)
+    lake = tmp_path / "lake"
+    base_kwargs = {
+        "start": date(2024, 1, 2),
+        "end": date(2024, 1, 5),
+        "symbols": ["AAA"],
+        "providers": providers,
+        "sources": {"trading-calendar": ["fixture-cal"]},
+        "lake_dir": lake,
+    }
+    first = export_window("fix-bars", "spot-bar", **base_kwargs)
+    first_rows = read_export(first, providers, work_dir=tmp_path / "replay-1")
+    bars.calls.clear()
+    cal.calls.clear()
+
+    with pytest.raises(DalHostError, match="mismatch"):
+        export_window("fix-bars", "spot-bar", **{**base_kwargs, **override})
+
+    # Refused before calendar or target data access and manifest untouched.
+    assert bars.calls == [] and cal.calls == []
+    from joseph_dal.export import EXPORT_MANIFEST_NAME
+
+    saved = json.loads((lake / EXPORT_MANIFEST_NAME).read_text())
+    assert saved == first
+    assert read_export(saved, providers, work_dir=tmp_path / "replay-2") == first_rows
