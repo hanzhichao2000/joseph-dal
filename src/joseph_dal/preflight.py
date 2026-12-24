@@ -38,6 +38,7 @@ from joseph_dal.counters import CounterSink, source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell, coverage_gaps
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.journal import Cell, RequestJournal
+from joseph_dal.pit_availability import PitTally
 from joseph_dal.verify import AdmittedRevision, admit_revision
 
 
@@ -190,6 +191,38 @@ class _FieldScan:
     contracts: dict[CoverageCell, set[str]] = field(default_factory=dict)
     gap_cells: set[CoverageCell] = field(default_factory=set)
     empty_cells: set[CoverageCell] = field(default_factory=set)
+
+
+def _plan_stage(stage: str, cells: Iterable[CoverageCell]) -> dict[str, Any]:
+    cells = set(cells)
+    return {
+        "stage": stage,
+        "cells": len(cells),
+        "symbols": len({cell.symbol for cell in cells}),
+        "days": len({cell.day for cell in cells}),
+        "batches": 0,
+    }
+
+
+def _gap_plan(
+    requested: Iterable[CoverageCell], remaining: Iterable[CoverageCell], dispatch: bool
+) -> dict[str, Any]:
+    """Plan the upstream work from gaps preflight already computed.
+
+    A batch is one DAL ``acquire`` dispatch; vendor requests are counted separately in
+    ``source_counters`` and are never estimated here.
+    """
+    demand = len(set(requested))
+    initial = _plan_stage("initial", remaining)
+    initial["batches"] = 1 if dispatch else 0
+    reused = demand - initial["cells"]
+    return {
+        "demand_cells": demand,
+        "cached_cells": reused,
+        "cache_state": "warm" if not initial["cells"] else ("cold" if not reused else "partial"),
+        "stages": [initial],
+        "batches": initial["batches"],
+    }
 
 
 def _supersession_sort_key(cell: CoverageCell) -> tuple[str, str, str, int]:
@@ -918,6 +951,7 @@ def _preflight(
         "strict_local_zero_host_live": None,
         "strict_local_zero_live": None,
     }
+    pit_tally = PitTally()
     adapter_provenance = getattr(provider, "legacy_adapter", None)
     if adapter_provenance is not None:
         if (
@@ -983,10 +1017,15 @@ def _preflight(
                 if isinstance(value, frozenset):
                     scan.empty_cells.update(cell for cell in value if cell in item_scope)
             events = _decode_scoped(provider, item.revision, spec.capability_id, item_scope)
+            revision_id = item.revision.record.revision_id
+            item_pit = PitTally()
+            for cell in item_scope:
+                item_pit.touch(revision_id, cell)
             try:
                 for cell, _stamp, row in events:
                     if cell not in item_scope or not isinstance(row, Mapping):
                         continue
+                    item_pit.add(revision_id, cell, row)
                     contract = row_contract_name(cell, row)
                     scan.contracts.setdefault(cell, set()).add(contract)
                     row_dict = dict(row)
@@ -1014,6 +1053,7 @@ def _preflight(
                 close = getattr(events, "close", None)
                 if callable(close):
                     close()
+            pit_tally.update(item_pit)
         for (cell, contract), names in sorted(
             missing_by_key.items(),
             key=lambda pair: (_supersession_sort_key(pair[0][0]), pair[0][1]),
@@ -1393,14 +1433,16 @@ def _preflight(
                 )
         if remaining and replay_rows is not None:
             raise GapError(remaining, payload=make_gap_payload(remaining, []))
+        dispatch_initial = bool(
+            remaining
+            and (not allow_partial or dispatch_partial)
+            and spec.read_policy != "strict_local"
+            and spec.on_gap == "dispatch"
+        )
+        manifest["gap_plan"] = _gap_plan(requested, remaining, dispatch_initial)
         with source_counter_scope() as sink, contract_binding_scope(resolved_binding):
             try:
-                if (
-                    remaining
-                    and (not allow_partial or dispatch_partial)
-                    and spec.read_policy != "strict_local"
-                    and spec.on_gap == "dispatch"
-                ):
+                if dispatch_initial:
                     if spec.work_dir is None:
                         raise ValueError("work_dir required for acquisition")
                     spec.work_dir.mkdir(parents=True, exist_ok=True)
@@ -1533,6 +1575,9 @@ def _preflight(
                         ):
                             initial_gap_cells.add(cell)
                     manifest["field_gaps"] = initial_entries
+                    requery_stage = _plan_stage("field_gap_requery", initial_gap_cells)
+                    requery_stage["field_gap_entries"] = len(initial_entries)
+                    manifest["gap_plan"]["stages"].append(requery_stage)
                     read_only_pin = (
                         explicit_pin
                         and spec.read_policy != "strict_local"
@@ -1574,6 +1619,8 @@ def _preflight(
                         if spec.work_dir is None:
                             raise ValueError("work_dir required for acquisition")
                         spec.work_dir.mkdir(parents=True, exist_ok=True)
+                        requery_stage["batches"] = 1
+                        manifest["gap_plan"]["batches"] += 1
                         requery_cells = frozenset(initial_gap_cells)
                         requery_journal = RequestJournal(spec.work_dir / "journal.jsonl")
                         requery_run_id = uuid.uuid4().hex
@@ -1847,6 +1894,9 @@ def _preflight(
             for entry in item.revision.record.files:
                 item.revision.verify_file(entry.path)
         close_pending()
+        manifest["pit_availability"] = pit_tally.entries(
+            (item.revision.record.revision_id, cell) for item in scoped for cell in item.scope
+        )
         if remaining and not allow_partial and not read_only_field_gaps:
             raise GapError(remaining, payload=make_gap_payload(remaining, manifest["field_gaps"]))
         if spec.read_policy == "strict_local":

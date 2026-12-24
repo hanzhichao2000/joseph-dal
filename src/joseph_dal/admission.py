@@ -403,6 +403,9 @@ class AdmittedWindow:
         manifest["gaps"] = []
         manifest["status"] = "success"
         manifest["revisions"] = rows
+        pit = [e for c, _ in selections for e in c.result.manifest.get("pit_availability") or ()]
+        manifest.pop("pit_availability", None)
+        manifest.update({"pit_availability": pit} if pit else {})
         return PreflightResult(tuple(revisions), [], manifest, frozenset())
 
     def select(self, cells: Iterable[CoverageCell]) -> PreflightResult:

@@ -79,6 +79,7 @@ src/joseph_dal/legacy_adapter.py
 src/joseph_dal/file_reader.py
 src/joseph_dal/memory_batch.py
 src/joseph_dal/partitioned.py
+src/joseph_dal/pit_availability.py
 src/joseph_dal/preflight.py
 src/joseph_dal/preflight_cache.py
 src/joseph_dal/protocols.py
@@ -209,6 +210,8 @@ tests/test_schema_gate.py
 tests/test_selection_contract.py
 tests/test_selection_explain.py
 tests/test_future_bar_margin_fields.py
+tests/test_gap_plan.py
+tests/test_pit_markers_carried.py
 tests/test_shared_schemas.py
 tests/test_streaming.py
 tests/test_strict_local_no_live_client.py
