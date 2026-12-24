@@ -3,7 +3,9 @@
 DAL owns these schemas. Providers declare the fields they supply; discovery of installed
 providers describes the current environment and does not promise universal coverage. Minute
 capabilities (`future-bar-minute` and `spot-bar-minute`) require an explicit positive integer
-interval in minutes, supported by the provider. `spot-bar-minute` keeps the full
+interval in minutes, supported by the provider. The registry rule of `future-bar-minute` declares
+interval 1 next to the framework interval 5; any other interval is rejected, and a demand interval
+must equal the interval of the admitted revision. `spot-bar-minute` keeps the full
 exchange-qualified symbol as its instrument identity and adds no asset-type dimension.
 
 <!-- registry-directory:start -->

@@ -407,6 +407,7 @@ _CAPABILITY_INTERVALS: Mapping[str, IntervalRule] = {
         minute=True,
         requires_explicit_positive=True,
         minute_interval=5,
+        additional_intervals=(1,),
         legacy_implied_intervals={"contract-bars-5m": 5},
     ),
     "spot-bar-minute": IntervalRule(

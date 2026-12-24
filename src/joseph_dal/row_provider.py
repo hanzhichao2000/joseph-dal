@@ -40,6 +40,7 @@ class IntervalRule:
     implied_interval: int | None = None
     legacy_implied_intervals: Mapping[str, int] = field(default_factory=dict)
     legacy_explicit_interval_ids: tuple[str, ...] = ()
+    additional_intervals: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -61,6 +62,15 @@ class IntervalRule:
             for value, interval in self.legacy_implied_intervals.items()
         ):
             raise RowProviderError("legacy implied minute intervals must name positive integers")
+        if not isinstance(self.additional_intervals, tuple) or any(
+            type(value) is not int or value <= 0 or value == self.minute_interval
+            for value in self.additional_intervals
+        ):
+            raise RowProviderError("additional minute intervals must be positive integers")
+        if len(set(self.additional_intervals)) != len(self.additional_intervals):
+            raise RowProviderError("additional minute intervals must be unique")
+        if self.additional_intervals and (not self.minute or self.minute_interval is None):
+            raise RowProviderError("additional minute intervals require a framework interval")
         if any(
             not isinstance(value, str) or not value.strip()
             for value in self.legacy_explicit_interval_ids
@@ -79,6 +89,18 @@ class IntervalRule:
             and not self.requires_explicit_positive
         ):
             raise RowProviderError("a minute capability must require an explicit positive interval")
+
+    def reject_undeclared(self, capability_id: str, intervals: Iterable[object]) -> None:
+        """Reject intervals outside the framework and additional set when the rule lists any."""
+        if not self.additional_intervals or self.minute_interval is None:
+            return
+        declared = {self.minute_interval, *self.additional_intervals}
+        bad = sorted({value for value in intervals if value not in declared}, key=str)
+        if bad:
+            raise ValueError(
+                f"unsupported minute interval for {capability_id!r}: {bad!r}; "
+                f"declared intervals {sorted(declared)!r}"
+            )
 
     def implied_interval_for(self, capability_id: str) -> int | None:
         return self.legacy_implied_intervals.get(capability_id)

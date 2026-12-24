@@ -416,6 +416,11 @@ def _preflight(
         elif legacy_id is None:
             supported = getattr(declaration_provider, "supported_intervals", ())
             intervals = {cell.interval for cell in requested}
+            from joseph_dal.schemas import capability_descriptor
+
+            capability_descriptor(
+                next(iter(requested)).capability_id
+            ).interval_rule.reject_undeclared(next(iter(requested)).capability_id, intervals)
             if (
                 not isinstance(supported, tuple)
                 or any(type(value) is not int or value <= 0 for value in supported)
