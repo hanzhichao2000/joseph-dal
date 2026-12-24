@@ -33,7 +33,7 @@ from joseph_dal.batch import (
 )
 from joseph_dal.cache_policy import CachePolicy, check_uncached_features, resolve_cache_policy
 from joseph_dal.capability_ids import retired_replacement
-from joseph_dal.contract_binding import ContractBinding
+from joseph_dal.contract_binding import ContractBinding, is_canonical_product_name
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
 from joseph_dal.preflight import (
@@ -81,12 +81,23 @@ class AdmissionContext:
     cutoff: datetime | None = None
     scope: frozenset[CoverageCell] | None = None
     contract_binding: ContractBinding | None = None
+    catalog_products: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         if self.contract_binding is not None and not isinstance(
             self.contract_binding, ContractBinding
         ):
             raise AdmissionError("admission context contract_binding must be a ContractBinding")
+        if self.catalog_products is not None:
+            if isinstance(self.catalog_products, (str, bytes)) or not isinstance(
+                self.catalog_products, Iterable
+            ):
+                raise AdmissionError("admission context catalog_products must be product names")
+            if any(not is_canonical_product_name(p) for p in self.catalog_products):
+                raise AdmissionError(
+                    "admission context catalog_products require canonical products"
+                )
+            object.__setattr__(self, "catalog_products", frozenset(self.catalog_products))
         for name in ("instrument_kind", "authority_binding", "selector"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -784,6 +795,9 @@ def _merge_context(base: AdmissionContext, override: AdmissionContext | None) ->
         contract_binding=override.contract_binding
         if override.contract_binding is not None
         else base.contract_binding,
+        catalog_products=override.catalog_products
+        if override.catalog_products is not None
+        else base.catalog_products,
     )
 
 
@@ -1293,6 +1307,7 @@ def _binding_products(
         collect(cell.symbol)
     if context.selector is not None and is_selector(context.selector):
         products.add(parse_selector(context.selector)[0])
+    products.update(context.catalog_products or ())
     return {product for product in products if product}
 
 

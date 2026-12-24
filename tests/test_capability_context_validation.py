@@ -126,3 +126,36 @@ def test_explicit_binding_cannot_downgrade_derived_futures_window(tmp_path: Path
                 AdmissionContext(instrument_kind="tradable_spot", authority_binding="standalone")
             )
         )
+
+
+def test_catalog_products_validation_normalization_and_merge() -> None:
+    from joseph_dal.admission import _merge_context
+
+    assert AdmissionContext().catalog_products is None
+    ctx = AdmissionContext(catalog_products=["CFFEX.IF", "SHFE.rb"])
+    assert ctx.catalog_products == frozenset({"CFFEX.IF", "SHFE.rb"})
+    assert isinstance(ctx.catalog_products, frozenset)
+    assert AdmissionContext(catalog_products=()).catalog_products == frozenset()
+
+    for bad in (
+        "CFFEX.IF",
+        123,
+        ("CFFEX.IF2401",),
+        ("IF",),
+        ("CFFEX.IF%1",),
+        ("UNKNOWN.IF",),
+        ("CFFEX.IF ",),
+        ("",),
+        (123,),
+    ):
+        with pytest.raises(AdmissionError, match="catalog_products"):
+            AdmissionContext(catalog_products=bad)  # type: ignore[arg-type]
+
+    base = AdmissionContext(catalog_products=frozenset({"CFFEX.IF"}))
+    assert _merge_context(base, AdmissionContext()).catalog_products == frozenset({"CFFEX.IF"})
+    assert _merge_context(
+        base, AdmissionContext(catalog_products={"SHFE.rb"})
+    ).catalog_products == (frozenset({"SHFE.rb"}))
+    assert _merge_context(base, AdmissionContext(catalog_products=())).catalog_products == (
+        frozenset()
+    )
