@@ -1199,17 +1199,41 @@ def test_sparse_catalog_demand_pin_and_manifest_paths(tmp_path):
 
 def test_sparse_catalog_demand_automatic_bar_and_cost(tmp_path):
     stack = FixtureStack()
-    bar_cell = CoverageCell("future-bar", T1, PRODUCT)
+    ic_product = "CFFEX.IC"
+    stack.catalog_data[(T0, ic_product)] = [("CFFEX.IC2402", date(2023, 12, 1))]
+    # Populate non-demanded cross pairs too so a Cartesian expansion would fetch them cleanly.
+    stack.catalog_data[(T1, ic_product)] = [("CFFEX.IC2403", date(2023, 12, 1))]
+    bar_ic = CoverageCell("future-bar", T0, ic_product)
+    bar_if = CoverageCell("future-bar", T1, PRODUCT)
     result = stack.admit(
         tmp_path / "sparse-auto",
-        {"future-bar": {bar_cell}},
+        {"future-bar": {bar_ic, bar_if}},
         AdmissionContext(session_days=frozenset({T0, T1})),
     )
     assert result.capability("future-bar").result.manifest["status"] == "success"
+    wanted_cats = {
+        CoverageCell("future-contract-catalog", T0, ic_product),
+        CoverageCell("future-contract-catalog", T1, PRODUCT),
+    }
     assert len(stack.catalog_calls) == 1
-    assert {c.day for c in stack.catalog_calls[0]} == {T1}
+    assert stack.catalog_calls[0] == frozenset(wanted_cats)
     lineage_cat = result.provenance["future-bar"]["catalog_binding"]["catalog"]
-    assert {d["day"] for d in lineage_cat["demand"]} == {T1.isoformat()}
+    assert len(lineage_cat["demand"]) == 2
+    binding = stack.bar_bindings[-1][0]
+    assert binding.for_product(ic_product, T0) == ("CFFEX.IC2402",)
+    assert binding.for_product(PRODUCT, T1) == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+    assert binding.for_product(PRODUCT, T0) is None
+    assert binding.for_product(ic_product, T1) is None
+    ic_rows = [
+        r
+        for r in _read_rows(
+            stack.providers["binding-bars"],
+            result.capability("future-bar").result.revisions,
+            "future-bar",
+        )
+        if r["product"] == ic_product
+    ]
+    assert [r["symbol"] for r in ic_rows] == ["CFFEX.IC2402"]
 
     cost_stack = FixtureStack()
     cost_cell = CoverageCell("execution-costs", T1, None)
@@ -1220,3 +1244,49 @@ def test_sparse_catalog_demand_automatic_bar_and_cost(tmp_path):
     )
     assert len(cost_stack.catalog_calls) == 1
     assert {c.day for c in cost_stack.catalog_calls[0]} == {T1}
+
+
+def test_sparse_interleaved_pairs_pin_and_replay_narrowing(tmp_path):
+    ic_product = "CFFEX.IC"
+    cat_ic = CoverageCell("future-contract-catalog", T0, ic_product)
+    cat_if = CoverageCell("future-contract-catalog", T1, PRODUCT)
+    cross_1 = CoverageCell("future-contract-catalog", T0, PRODUCT)
+    cross_2 = CoverageCell("future-contract-catalog", T1, ic_product)
+
+    stack = FixtureStack()
+    stack.catalog_data[(T0, ic_product)] = [("CFFEX.IC2402", date(2023, 12, 1))]
+    stack.catalog_data[(T1, ic_product)] = [("CFFEX.IC2403", date(2023, 12, 1))]
+    pin_root, manifest_path = _catalog_pin(
+        tmp_path / "four-cats", stack, {cat_ic, cat_if, cross_1, cross_2}
+    )
+    bar_ic = CoverageCell("future-bar", T0, ic_product)
+    bar_if = CoverageCell("future-bar", T1, PRODUCT)
+
+    for tag, kwargs in (
+        ("pin", {"revisions": {"future-contract-catalog": [pin_root]}}),
+        ("manifest", {"replay_manifests": {"future-contract-catalog": manifest_path}}),
+    ):
+        fresh = FixtureStack()
+        result = fresh.admit(
+            tmp_path / f"interleaved-{tag}",
+            {"future-bar": {bar_ic, bar_if}},
+            AdmissionContext(session_days=frozenset({T0, T1})),
+            work_dir=tmp_path / f"interleaved-work-{tag}",
+            cache_dir=tmp_path / f"interleaved-cache-{tag}",
+            **kwargs,
+        )
+        assert result.capability("future-bar").result.manifest["status"] == "success"
+        lineage_cat = result.provenance["future-bar"]["catalog_binding"]["catalog"]
+        wanted = {cat_ic, cat_if}
+        got_scope = {
+            CoverageCell("future-contract-catalog", date.fromisoformat(d["day"]), d["symbol"])
+            for rev in lineage_cat["revisions"]
+            for d in rev["scope"]
+        }
+        assert got_scope == wanted
+        assert {d["day"] for d in lineage_cat["demand"]} == {T0.isoformat(), T1.isoformat()}
+        binding = fresh.bar_bindings[-1][0]
+        assert binding.for_product(ic_product, T0) == ("CFFEX.IC2402",)
+        assert binding.for_product(ic_product, T1) is None
+        assert binding.for_product(PRODUCT, T0) is None
+        assert binding.for_product(PRODUCT, T1) == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))

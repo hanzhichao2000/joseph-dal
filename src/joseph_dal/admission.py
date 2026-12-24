@@ -1296,6 +1296,28 @@ def _binding_products(
     return {product for product in products if product}
 
 
+def _catalog_binding_pairs(
+    capability: str,
+    context: AdmissionContext,
+    cells: Iterable[CoverageCell],
+    normalized_demands: Mapping[str, set[CoverageCell]],
+) -> frozenset[tuple[str, date]]:
+    cell_list = tuple(cells)
+    if capability in _BINDING_BAR_CAPABILITIES:
+        pairs = {
+            (c.symbol, c.day)
+            for c in cell_list
+            if c.symbol is not None
+            and c.day is not None
+            and _is_canonical_product_cell_symbol(c.symbol)
+        }
+        if pairs:
+            return frozenset(pairs)
+    products = _binding_products(capability, context, frozenset(cell_list), normalized_demands)
+    days = {c.day for c in cell_list if c.day is not None}
+    return frozenset((product, day) for day in days for product in products)
+
+
 def _parsed_manifest_rows(
     manifest: Mapping[str, Any],
 ) -> list[tuple[dict[str, Any], frozenset[CoverageCell]]] | None:
@@ -1497,16 +1519,23 @@ def _resolve_catalog_binding(
     corporate_actions: bool = False,
     contract_authority: bool = False,
     demand_days: Iterable[date] | None = None,
+    catalog_pairs: frozenset[tuple[str, date]] | None = None,
 ) -> tuple[ContractBinding, dict[str, Any]]:
     session_days = context.session_days
     catalog_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
     catalog_manifest = manifest_maps.get(_BINDING_CATALOG_CAPABILITY)
+    pairs_set = (
+        catalog_pairs
+        if catalog_pairs is not None
+        else frozenset(
+            (product, day)
+            for day in (set(demand_days) if demand_days is not None else set(session_days or ()))
+            for product in products
+        )
+    )
     if request.read_policy == "strict_local" and not catalog_pins and catalog_manifest is None:
-        gap_days = session_days if session_days else frozenset()
         catalog_cells = frozenset(
-            CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
-            for day in sorted(gap_days)
-            for product in sorted(products)
+            CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product) for product, day in pairs_set
         )
         raise GapError(
             catalog_cells,
@@ -1543,8 +1572,7 @@ def _resolve_catalog_binding(
         )
     catalog_cells = frozenset(
         CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
-        for day in sorted(binding_days)
-        for product in sorted(products)
+        for product, day in sorted(pairs_set)
     )
     effective_cat_manifest: Mapping[str, Any] | None = catalog_manifest
     manifest_narrowed = False
@@ -1574,9 +1602,7 @@ def _resolve_catalog_binding(
         corporate_actions=corporate_actions,
         contract_authority=contract_authority,
     )
-    buckets: dict[tuple[str, date], list[str]] = {
-        (product, day): [] for day in binding_days for product in products
-    }
+    buckets: dict[tuple[str, date], list[str]] = {pair: [] for pair in pairs_set}
     rows = _catalog_rows_from_results((cat_result,), _BINDING_CATALOG_CAPABILITY)
     for cell_day, cell_symbol, row in rows:
         product = row.get("product")
@@ -2549,7 +2575,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     cat_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
     cat_manifest = manifest_maps.get(_BINDING_CATALOG_CAPABILITY)
     cat_provider_ids = validated_sources.get(_BINDING_CATALOG_CAPABILITY, ())
-    binding_products_by_cap: dict[str, frozenset[str]] = {}
+    binding_pairs_by_cap: dict[str, frozenset[tuple[str, date]]] = {}
     for capability in ordered:
         explicit_cells = frozenset(normalized_demands.get(capability, ()))
         if not explicit_cells:
@@ -2563,12 +2589,11 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             manifest=manifest_maps.get(capability),
         ):
             continue
-        products = _binding_products(capability, context, explicit_cells, normalized_demands)
+        pairs = _catalog_binding_pairs(capability, context, explicit_cells, normalized_demands)
+        products = {product for product, _day in pairs}
         demand_days = {c.day for c in explicit_cells if c.day is not None}
         wanted_for_gap = frozenset(
-            CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
-            for day in sorted(demand_days)
-            for product in sorted(products)
+            CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product) for product, day in pairs
         )
         if request.read_policy == "strict_local" and not cat_pins and cat_manifest is None:
             raise GapError(
@@ -2610,7 +2635,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             )
             if manifest_gap is not None:
                 raise manifest_gap
-        binding_products_by_cap[capability] = frozenset(products)
+        binding_pairs_by_cap[capability] = pairs
 
     capabilities: dict[str, CapabilityAdmission] = {}
     windows: dict[str, AdmittedWindow] = {}
@@ -2673,17 +2698,15 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                         f"capability {capability!r}: context.session_days does not cover "
                         f"demanded binding days: {[day.isoformat() for day in uncovered_days]}"
                     )
-                products = set(binding_products_by_cap.get(capability, ()))
-                if not products:
-                    products = _binding_products(capability, context, requested, normalized_demands)
+                target_pairs = binding_pairs_by_cap.get(capability)
+                if target_pairs is None:
+                    target_pairs = _catalog_binding_pairs(
+                        capability, context, requested, normalized_demands
+                    )
+                products = {product for product, _day in target_pairs}
                 cat_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
                 cat_manifest = manifest_maps.get(_BINDING_CATALOG_CAPABILITY)
-                cache_key = (
-                    frozenset(products),
-                    tuple(sorted(demand_days)),
-                    cat_pins,
-                    cat_manifest is not None,
-                )
+                cache_key = (target_pairs, cat_pins, cat_manifest is not None)
                 if cache_key in binding_cache:
                     target_binding, binding_info = binding_cache[cache_key]
                 else:
@@ -2700,6 +2723,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                         provider_ids=cat_provider_ids,
                         validated_sources=validated_sources,
                         demand_days=demand_days,
+                        catalog_pairs=target_pairs,
                         corporate_actions=active_corporate.get(
                             (_BINDING_CATALOG_CAPABILITY, cat_primary), False
                         ),
