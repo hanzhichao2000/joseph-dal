@@ -598,8 +598,41 @@ def test_mixed_cache_and_uncached_fallback_failure_consistent_gaps(tmp_path, per
     assert manifest["status"] == "failure"
     assert _manifest_gap_keys(manifest) == _cell_keys(exc.gaps)
     assert manifest["revisions"] == []
+    assert manifest["source"] == "p2"
+    assert manifest["mode"] == "memory"
+    assert manifest["read_policy"] == "memory"
+    assert manifest["cache"]["effective"] is False
     persisted_path = work / "manifest.json"
     if persist:
         assert json.loads(persisted_path.read_text()) == manifest
     else:
         assert not persisted_path.exists()
+
+
+def test_pure_uncached_gap_failure_writes_no_manifest_by_default(tmp_path):
+    def fetch(cells):
+        report_transport_attempt("history", "ok", "initial", 2)
+        return [_row(CELL_B)]
+
+    registration = _registration(fetch, "p2")
+    work = tmp_path / "work"
+    with pytest.raises(GapError) as caught:
+        select_preflight(
+            [CELL_A, CELL_B],
+            ["p2"],
+            {"p2": registration},
+            work_dir=work,
+            cache_dir=tmp_path / "cache",
+            provider_settings={"p2": {"cache": False}},
+        )
+
+    exc = caught.value
+    assert exc.gaps == frozenset({CELL_A})
+    manifest = exc.manifest
+    assert manifest is not None
+    assert manifest["status"] == "failure"
+    assert manifest["source"] == "p2"
+    assert manifest["mode"] == "memory"
+    assert manifest["source_counters"]["attempts"] == 1
+    assert _manifest_gap_keys(manifest) == _cell_keys(exc.gaps)
+    assert not work.exists()

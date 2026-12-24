@@ -45,7 +45,7 @@ from joseph_dal.host import (
     _refuse_mixed_provider,
     _refuse_storage_requirement,
 )
-from joseph_dal.memory_batch import admit_memory
+from joseph_dal.memory_batch import MEMORY_MODE, admit_memory
 from joseph_dal.preflight import (
     GapError,
     PreflightResult,
@@ -881,7 +881,7 @@ def select_preflight(
         raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     last_gap = requested
     last_manifest: dict[str, Any] | None = None
-    last_failure_memory = False
+    last_memory_manifest: dict[str, Any] | None = None
     file_manifest_persisted = False
     host_totals: dict[str, int] = {}
     persisted_snapshot: dict[str, Any] | None = None
@@ -893,12 +893,12 @@ def select_preflight(
             if type(value) is int:
                 host_totals[key] = host_totals.get(key, 0) + value
 
-    def finalize_manifest(manifest: dict[str, Any]) -> None:
+    def finalize_manifest(manifest: dict[str, Any], *, persist: bool = True) -> None:
         nonlocal persisted_snapshot
         manifest["source_counters"] = sink.summary()
         if host_totals:
             manifest["host_counters"] = dict(host_totals)
-        if persist_manifest and work_dir is not None and manifest != persisted_snapshot:
+        if persist and persist_manifest and work_dir is not None and manifest != persisted_snapshot:
             _persist_work_manifest(work_dir, manifest)
         persisted_snapshot = copy.deepcopy(manifest)
 
@@ -954,7 +954,22 @@ def select_preflight(
                         admitted.manifest["source_counters"] = memory_sink.summary()
                 except GapError as exc:
                     last_gap = exc.gaps
-                    last_failure_memory = True
+                    last_memory_manifest = {
+                        "status": "failure",
+                        "mode": MEMORY_MODE,
+                        "revisions": [],
+                        "source": source_rows.declaration.source,
+                        "schema_version": source_rows.declaration.schema_version,
+                        "capability_id": capability,
+                        "read_policy": MEMORY_MODE,
+                        "availability": source_rows.availability,
+                        "demand": _cells(requested),
+                        "gaps": _cells(last_gap),
+                        "cache": policy.provenance(),
+                        "nested_live_transport": None,
+                        "strict_local_zero_host_live": None,
+                        "strict_local_zero_live": None,
+                    }
                     continue
                 admitted.manifest["cache"] = policy.provenance()
                 admitted.manifest["source_counters"] = sink.summary()
@@ -1011,7 +1026,7 @@ def select_preflight(
                 if persisted_snapshot is not None:
                     file_manifest_persisted = True
                 accumulate_host(exc.manifest)
-                last_failure_memory = False
+                last_memory_manifest = None
                 if exc.manifest is not None:
                     last_manifest = exc.manifest
                 if pinned:
@@ -1030,7 +1045,7 @@ def select_preflight(
                 if persisted_snapshot is not None:
                     file_manifest_persisted = True
                 accumulate_host(exc_manifest)
-                last_failure_memory = False
+                last_memory_manifest = None
                 if exc_manifest is not None:
                     last_manifest = exc_manifest
                 if pinned:
@@ -1050,25 +1065,30 @@ def select_preflight(
             else:
                 finalize_manifest(result.manifest)
             return provider_id, result
-        final_manifest: dict[str, Any] = (
-            dict(last_manifest)
-            if last_manifest is not None
-            else {
-                "capability_id": capability,
-                "read_policy": read_policy,
-                "demand": _cells(requested),
-            }
-        )
-        final_manifest.update(
-            {
-                "status": "failure",
-                "revisions": [] if last_failure_memory else final_manifest.get("revisions", []),
-                "gaps": _cells(last_gap),
-                "error": "GapError",
-                "host_counters": dict(host_totals),
-            }
-        )
-        finalize_manifest(final_manifest)
+        if last_memory_manifest is not None:
+            final_manifest = dict(last_memory_manifest)
+            final_manifest["gaps"] = _cells(last_gap)
+            final_manifest["error"] = "GapError"
+            final_manifest["host_counters"] = dict(host_totals)
+        else:
+            final_manifest = (
+                dict(last_manifest)
+                if last_manifest is not None
+                else {
+                    "capability_id": capability,
+                    "read_policy": read_policy,
+                    "demand": _cells(requested),
+                }
+            )
+            final_manifest.update(
+                {
+                    "status": "failure",
+                    "gaps": _cells(last_gap),
+                    "error": "GapError",
+                    "host_counters": dict(host_totals),
+                }
+            )
+        finalize_manifest(final_manifest, persist=file_manifest_persisted)
         error = GapError(last_gap)
         error.manifest = final_manifest
         raise error
