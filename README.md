@@ -1070,7 +1070,9 @@ recording its failure). `read_export` refuses any manifest whose top-level statu
 results or superseded chunks are never replayed as complete. Failed chunk `source_counters` keep
 the measured attempts, outcomes and client constructions attached to the failure's preflight
 manifest without double counting; if an exception carries no counter observation, the fallback
-sets `measured: false` rather than claiming a measured zero. Each successful chunk stores its `window`, `cells`, `status`, `source`, `schema_version`,
+sets `measured: false` rather than claiming a measured zero. A failed calendar admission
+likewise persists `calendar_admission` with `status: "failure"`, `error` and its measured
+`source_counters` while leaving the run `incomplete` with no target chunks. Each successful chunk stores its `window`, `cells`, `status`, `source`, `schema_version`,
 `capability_id`, the successful preflight's `demand` and `revisions` entries (`root`, `record`,
 `scope`), and `source_counters`. Resumed closed-week chunks show `attempts: 0`, `dispatches: 0`
 and `measured: true`. DAL's own dispatch counts stay in `host_counters`

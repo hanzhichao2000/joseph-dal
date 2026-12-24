@@ -132,10 +132,14 @@ def make_row_provider(
     return handle
 
 
-def calendar_provider(provider_id: str = "fixture-cal", holidays: set[date] | None = None):
+def calendar_provider(
+    provider_id: str = "fixture-cal",
+    holidays: set[date] | None = None,
+    fetch: Any = None,
+):
     holidays = holidays if holidays is not None else set()
 
-    def fetch(cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
+    def default_fetch(cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
         handle.calls.append(frozenset(cells))
         report_transport_attempt("calendar", "ok", "initial", len(cells))
         return [
@@ -149,7 +153,7 @@ def calendar_provider(provider_id: str = "fixture-cal", holidays: set[date] | No
             if c.day is not None
         ]
 
-    handle = make_row_provider(provider_id, "trading-calendar", fetch=fetch)
+    handle = make_row_provider(provider_id, "trading-calendar", fetch=fetch or default_fetch)
     return handle
 
 

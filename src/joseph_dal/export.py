@@ -304,17 +304,30 @@ def export_window(
         calendar_demand = frozenset(
             CoverageCell(TRADING_CALENDAR, day, None) for day in _civil_days(start, end)
         )
-        with _chunk_work_dir(work_dir) as cal_work:
-            cal_pid, cal_result = select_preflight(
-                calendar_demand,
-                calendar_ids,
-                providers,
-                work_dir=cal_work,
-                cache_dir=default_location,
-                provider_settings=provider_settings,
-                persist_manifest=False,
-                maintain=False,
-            )
+        try:
+            with _chunk_work_dir(work_dir) as cal_work:
+                cal_pid, cal_result = select_preflight(
+                    calendar_demand,
+                    calendar_ids,
+                    providers,
+                    work_dir=cal_work,
+                    cache_dir=default_location,
+                    provider_settings=provider_settings,
+                    persist_manifest=False,
+                    maintain=False,
+                )
+        except Exception as exc:
+            doc["calendar_admission"] = {
+                "provider_ids": list(calendar_ids),
+                "status": "failure",
+                "error": f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__,
+                "demand": _cells(calendar_demand),
+                "revisions": [],
+                "source_counters": _failure_counters(exc),
+            }
+            doc["status"] = "incomplete"
+            _persist(manifest_path, doc)
+            raise
         cal_receipt = getattr(providers[cal_pid].provider, "receipt_name", "receipt.json")
         _protect_revisions(cal_result.manifest, cal_receipt)
         for item in cal_result.revisions:

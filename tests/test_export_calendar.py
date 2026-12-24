@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
 from datetime import date
 
+import pytest
 from test_export import calendar_provider, make_row_provider, providers_map
 
-from joseph_dal.export import export_window, read_export
+from joseph_dal.counters import report_live_client_construction, report_transport_attempt
+from joseph_dal.exceptions import DalHostError
+from joseph_dal.export import EXPORT_MANIFEST_NAME, export_window, read_export
 
 CAL_SOURCE = {"trading-calendar": ["fixture-cal"]}
 
@@ -76,3 +80,69 @@ def test_calendar_admission_counted_separately_from_target_calls(tmp_path):
     assert second["calendar_admission"]["source_counters"]["attempts"] == 0
     assert second["chunks"][0]["source_counters"]["attempts"] == 0
     assert second["chunks"][0]["source_counters"]["measured"] is True
+
+
+def test_calendar_admission_failure_persists_counters_and_blocks_readback(tmp_path):
+    target = make_row_provider("fix-bars", "spot-bar")
+
+    def failing_cal_fetch(cells):
+        report_live_client_construction()
+        report_transport_attempt("calendar", "failed", "initial", 1)
+        raise TimeoutError("calendar transport timeout")
+
+    cal = calendar_provider(fetch=failing_cal_fetch)
+    providers = providers_map(target, cal)
+    lake = tmp_path / "lake"
+    with pytest.raises(DalHostError):
+        export_window(
+            "fix-bars",
+            "spot-bar",
+            start=date(2024, 1, 2),
+            end=date(2024, 1, 5),
+            symbols=["AAA"],
+            providers=providers,
+            sources=CAL_SOURCE,
+            lake_dir=lake,
+        )
+    assert target.calls == [] and cal.calls == []
+    path = lake / EXPORT_MANIFEST_NAME
+    saved = json.loads(path.read_text())
+    assert saved["status"] == "incomplete"
+    assert saved["chunks"] == []
+    assert saved["expected_chunks"] == []
+    record = saved["calendar_admission"]
+    assert record is not None and record["status"] == "failure"
+    assert isinstance(record["error"], str) and record["error"]
+    sc = record["source_counters"]
+    assert sc["attempts"] == 1
+    assert sc["by_outcome"]["failed"] == 1
+    assert sc["live_client_constructions"] == 1
+    assert sc["measured"] == (sc["observed_dispatches"] == sc["dispatches"])
+    with pytest.raises((ValueError, DalHostError)):
+        read_export(path, providers, work_dir=tmp_path / "rb")
+
+
+def test_silent_calendar_failure_counters_are_unmeasured(tmp_path):
+    target = make_row_provider("fix-bars", "spot-bar")
+
+    def silent_fail(cells):
+        raise TimeoutError("silent timeout without transport report")
+
+    cal_handle = calendar_provider(fetch=silent_fail)
+    providers = providers_map(target, cal_handle)
+    lake = tmp_path / "lake"
+    with pytest.raises(DalHostError):
+        export_window(
+            "fix-bars",
+            "spot-bar",
+            start=date(2024, 1, 2),
+            end=date(2024, 1, 5),
+            symbols=["AAA"],
+            providers=providers,
+            sources=CAL_SOURCE,
+            lake_dir=lake,
+        )
+    saved = json.loads((lake / EXPORT_MANIFEST_NAME).read_text())
+    assert saved["status"] == "incomplete" and saved["chunks"] == []
+    assert saved["calendar_admission"]["status"] == "failure"
+    assert saved["calendar_admission"]["source_counters"]["measured"] is False
