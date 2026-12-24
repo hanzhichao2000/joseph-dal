@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
 
@@ -305,3 +305,35 @@ def test_arrow_type_failure_is_a_row_provider_error_with_context(tmp_path):
     with pytest.raises(RowProviderError, match=r"fixture.*close|close.*fixture") as caught:
         write_rows(entries, spec=spec(), schema_version="1", out_dir=tmp_path / "r")
     assert "2010-01" in str(caught.value)
+
+
+def test_decoded_row_timestamp_is_the_utc_iso_of_the_stream_stamp(tmp_path):
+    plus8 = timezone(timedelta(hours=8))
+    day = date(2026, 10, 12)
+    base = {"day": day.isoformat(), "close": 1.0, "amount": 2.0}
+    rows = {
+        "AAA": {
+            **base,
+            "symbol": "AAA",
+            "timestamp": datetime(2026, 10, 12, 9, 35, tzinfo=plus8),
+            "known_at": datetime(2026, 10, 12, 9, 30, tzinfo=plus8),
+            "field_known_at": {"close": datetime(2026, 10, 12, 9, 31, tzinfo=plus8)},
+        },
+        "BBB": {**base, "symbol": "BBB", "timestamp": "2026-10-12T09:35:00+08:00"},
+        "CCC": {**base, "symbol": "CCC", "timestamp": "2026-10-12T01:35:00+00:00"},
+        "DDD": {**base, "symbol": "DDD"},
+    }
+    entries = [(CoverageCell("spot-bar", day, symbol), row) for symbol, row in rows.items()]
+    record = publish_revision(
+        Export(entries), "spot-bar", None, tmp_path / "revision", receipt_name="receipt.json"
+    )
+    revision = admit_receipt_file(tmp_path / "revision", "receipt.json", record)
+    decoded = {cell.symbol: (stamp, row) for cell, stamp, row in iter_rows(revision, spec=spec())}
+    expected = "2026-10-12T01:35:00+00:00"
+    for symbol in ("AAA", "BBB", "CCC"):
+        stamp, row = decoded[symbol]
+        assert row["timestamp"] == expected == stamp.isoformat()
+    assert "timestamp" not in decoded["DDD"][1]
+    assert decoded["AAA"][1]["known_at"] == rows["AAA"]["known_at"]
+    assert decoded["AAA"][1]["field_known_at"] == rows["AAA"]["field_known_at"]
+    assert decoded["AAA"][1]["known_at"].utcoffset() == timedelta(hours=8)
