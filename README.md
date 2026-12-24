@@ -993,6 +993,105 @@ controlled mode. The factory must defer lookup until acquisition, and may return
 `credentials().auth_source.as_dict()` through the spec's `auth_source` hook.
 The reserved argument cannot be supplied in source settings.
 
+### Exporting a window to a durable lake
+
+`joseph-dal export` admits one provider's by-date capability over a window into a lake
+location that uses the cache layout, so large windows are fetched once and read back offline:
+
+```sh
+joseph-dal export --provider PROVIDER --capability spot-bar \
+  --source-data source.json --start 2024-01-01 --end 2024-03-31 \
+  --symbols EXAMPLE.S1,EXAMPLE.S2 --lake-dir /srv/lake
+```
+
+Flags mirror `ingest` for `--provider`, `--capability` and `--source-data`, and add required
+`--start` and `--end` ISO dates plus `--symbols` (comma-separated), `--interval` (minutes) and
+`--lake-dir`. `--symbols` is required for symbol-scoped shapes (catalog cells use scope IDs such
+as `CFFEX.IF`) and rejected for day-only shapes such as `execution-costs`, which run with
+`symbol=None`. Interval-scoped capabilities require a positive `--interval`.
+
+Location resolution: `--lake-dir`, else `dal.lake_dir` in the source-data JSON, supplies the
+default lake location; otherwise `resolve_cache_root()` is used. A provider's
+`dal.providers.<id>.location` setting overrides the default for that provider and is resolved in
+`select_preflight`'s provider-namespace block; `location` is a DAL setting and is not passed to
+row-provider factories. Revisions and `receipt.json` live under
+`<effective-location>/provider-<sha256(provider_id)>/` in the ordinary cache payload and receipt
+layout. `<default-location>/export-manifest.json` lives under the default location and records
+both the default and each provider's effective location.
+
+Cells follow the capability's demand shape and the admitted trading calendar of the configured
+`dal.sources["trading-calendar"]` providers (a non-empty priority list of provider IDs). The
+calendar is admitted over all civil days in the window; decoded rows with `is_trading` true and
+inside the window supply the trading days for every other capability, so non-trading days produce
+no cells. Exporting `trading-calendar` itself keeps every civil day in the window with its
+`is_trading` value. Calendar admission runs in its own `select_preflight` call and its
+`source_counters` are recorded separately under `calendar_admission`, never folded into the
+target capability's counters. Event-scoped, snapshot-only, authority-receipt and non-by-date
+capabilities, providers resolving to `cache: false`, missing symbols for symbol-scoped shapes,
+invalid intervals, a missing `trading-calendar` source and providers without a calendar
+capability are all refused before any data access.
+
+The window is split into calendar-month chunks and processed in order; months with no cells are
+skipped. Each chunk calls `select_preflight` with `local_first` against the lake location, an
+isolated temporary work directory and `persist_manifest=False`. Covered closed-week cells are
+discovered by receipt with zero dispatches, gaps alone are dispatched and published, and
+current-week cells follow ordinary `local_first` behavior (re-fetched each run). A failing chunk
+stops the run, records its failure status and keeps completed chunks in the manifest; re-running
+the same command completes the remaining chunks and updates closed-week chunks with zero-attempt
+results. Once two conflicting versions for one cell both fall before the closed-week boundary,
+export fails with the existing overlap-conflict diagnostic naming both revisions before any
+fetch for that chunk; it never picks a newer version automatically. A provider identity change
+makes old chunks non-covering: they are fetched and published under the new identity side by side
+and old revision directories are left in place.
+
+Every revision referenced by the export manifest — cache hits from ordinary cache runs as well
+as newly published lake revisions — receives a `.dal-protected` marker file beside its receipt.
+`maintain_cache_root` in any process skips protected revisions, so later cache maintenance
+(idle age or size limit) never evicts exported revisions. Lake runs pass `maintain=False` through
+`select_preflight` and `_BatchSource` so lake roots skip both the startup/maintenance sweeps and
+new `.dal-managed.json` ownership marking; `maintain=False` alone does not protect cache-hit
+revisions, which is why the durable marker is required. `.dal-protected` is host maintenance
+metadata like `.dal-access`, not part of the payload and receipt file set.
+
+`export-manifest.json` is rewritten atomically after each chunk and merges chunks by their window
+start. Each chunk entry stores its `window`, `cells`, `status`, `source`, `schema_version`,
+`capability_id`, the successful preflight's `demand` and `revisions` entries (`root`, `record`,
+`scope`), and `source_counters`. Resumed closed-week chunks show `attempts: 0`, `dispatches: 0`
+and `measured: true`. DAL's own dispatch counts stay in `host_counters`
+(`dispatch_attempts`/`dispatch_successes`) and are never reported as provider calls; transport
+attempts reported by the provider appear in `source_counters`.
+
+Read back offline by replaying each saved chunk manifest with `manifest=` under `strict_local`
+and no cache directory, for example with `joseph_dal.export.read_export(manifest, providers)` or
+directly:
+
+```python
+from datetime import date
+from joseph_dal import select_preflight
+
+for chunk in manifest["chunks"]:
+    demand = [
+        CoverageCell(c["capability_id"], date.fromisoformat(c["day"]), c["symbol"], c.get("interval"))
+        for c in chunk["demand"]
+    ]
+    _, result = select_preflight(
+        demand,
+        [manifest["provider"]],
+        providers,
+        work_dir=work,
+        manifest=chunk,
+        read_policy="strict_local",
+        persist_manifest=False,
+    )
+```
+
+Replaying the saved `scope` bindings ensures each revision serves exactly the cells it was
+admitted for; passing bare revision roots can assign cells to the wrong revision when one chunk
+contains two versions. Offline replay constructs no live client and returns rows equal to the
+exported rows. A vendor-neutral, file-only reader plugin that registers exported `source`
+identities (configured provider order, alphabetical fallback) is deferred to a follow-up and is
+not part of this command.
+
 
 Row publication directories distinguish the source identity, capability, schema
 version, boundary and rows. Equal values from different source configurations

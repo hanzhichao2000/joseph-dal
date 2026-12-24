@@ -92,10 +92,26 @@ def resolve_cache_root(cache_dir: Path | None = None) -> Path:
     return (base / "joseph-dal").resolve()
 
 
+def _location_root(
+    provider_id: str,
+    provider_settings: Mapping[str, Mapping[str, Any]] | None,
+    default_root: Path,
+) -> Path:
+    entry = (provider_settings or {}).get(provider_id)
+    location = entry.get("location") if isinstance(entry, Mapping) else None
+    if location is None:
+        return default_root
+    if not isinstance(location, str) or not location.strip():
+        raise DalHostError(f"dal.providers.{provider_id}.location must be a path string")
+    return Path(location).expanduser().resolve()
+
+
 def cache_publication_hook(
     registration: BatchProviderRegistration,
     capability: str,
     cache_dir: Path | None = None,
+    *,
+    maintain: bool = True,
 ) -> Callable[[Path, RevisionRecord], None]:
     """Bind a verified publisher to this registration's existing cache index."""
     declaration = registration.capabilities[capability]
@@ -103,7 +119,9 @@ def cache_publication_hook(
         f"provider-{sha256(registration.provider_id.encode('ascii')).hexdigest()}"
     )
     _check_cache_namespace(namespace)
-    source = _BatchSource(registration, declaration, "local_first", namespace, namespace)
+    source = _BatchSource(
+        registration, declaration, "local_first", namespace, namespace, maintain=maintain
+    )
     source._check_offline_methods(cached=True)
 
     def published(root: Path, record: RevisionRecord) -> None:
@@ -141,11 +159,13 @@ def cache_publication_hook(
         coverage = source.coverage(revision)
         if not coverage.supported:
             raise DalHostError("published revision has unsupported coverage")
-        mark_managed(root, source.receipt_name, record, revision._root_identity, after)
-        record_access(root, revision._root_identity, source.receipt_name, record)
+        if maintain:
+            mark_managed(root, source.receipt_name, record, revision._root_identity, after)
+            record_access(root, revision._root_identity, source.receipt_name, record)
         index = source._cache_index(namespace)
         index.register(root, coverage.cells, after, revision._root_identity)
-        maintain_cache_root(namespace.parent)
+        if maintain:
+            maintain_cache_root(namespace.parent)
 
     return published
 
@@ -332,6 +352,14 @@ def discover_batch_providers(
                 declarations[auth.provider] = auth
                 values["credentials"] = cache(partial(credentials_for, auth))
             cache_setting = values.pop("cache", True)
+            location_setting = values.pop("location", None)
+            if location_setting is not None and (
+                not isinstance(location_setting, str) or not location_setting.strip()
+            ):
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} capability {provider.capability_id!r} "
+                    "setting 'location' must be a path string"
+                )
             if type(cache_setting) is not bool:
                 raise ProviderDiscoveryError(
                     f"provider {name!r} capability {provider.capability_id!r} setting 'cache' must be bool"
@@ -501,6 +529,7 @@ class _BatchSource:
     target_dir: Path
     on_gap: OnGap = "dispatch"
     exclusive_scopes: bool = True
+    maintain: bool = True
     index_codes: Mapping[CoverageCell, str] | None = field(default=None, repr=False)
     offline: Any = field(init=False, repr=False)
     configured: bool = field(init=False, default=False)
@@ -572,7 +601,10 @@ class _BatchSource:
 
     def _register_cache_revision(self, root: Path, record: RevisionRecord) -> None:
         cache_publication_hook(
-            self.registration, self.declaration.capability_id, self.target_dir.parent
+            self.registration,
+            self.declaration.capability_id,
+            self.target_dir.parent,
+            maintain=self.maintain,
         )(root, record)
 
     def _retire_corrupt_revision(self, root: Path) -> bool:
@@ -588,7 +620,8 @@ class _BatchSource:
         record_access(revision._root, revision._root_identity, self.receipt_name, revision.record)
 
     def _start_cache(self) -> None:
-        self.registration._maintenance.start(self.target_dir.parent)
+        if self.maintain:
+            self.registration._maintenance.start(self.target_dir.parent)
 
     @property
     def auth_source(self) -> Mapping[str, Any] | None:
@@ -821,6 +854,7 @@ def select_preflight(
     provider_settings: Mapping[str, Mapping[str, Any]] | None = None,
     corporate_actions: bool = False,
     contract_authority: bool = False,
+    maintain: bool = True,
 ) -> tuple[str, PreflightResult]:
     """Resolve one nonempty capability demand, trying each provider for the whole demand.
 
@@ -831,6 +865,8 @@ def select_preflight(
     """
     if type(persist_manifest) is not bool:
         raise TypeError("persist_manifest must be bool")
+    if type(maintain) is not bool:
+        raise TypeError("maintain must be bool")
     requested = frozenset(demand)
     capabilities = {cell.capability_id for cell in requested}
     if len(capabilities) != 1:
@@ -980,8 +1016,9 @@ def select_preflight(
                 return provider_id, admitted
             provider_cache = None
             if cache_dir is not None:
+                namespace_root = _location_root(provider_id, provider_settings, cache_dir)
                 provider_cache = (
-                    cache_dir / f"provider-{sha256(provider_id.encode('ascii')).hexdigest()}"
+                    namespace_root / f"provider-{sha256(provider_id.encode('ascii')).hexdigest()}"
                 )
                 _check_cache_namespace(provider_cache)
             source = _BatchSource(
@@ -994,6 +1031,7 @@ def select_preflight(
                 if provider_cache is not None
                 and (allow_partial or getattr(registration.provider, "published_only", False))
                 else "dispatch",
+                maintain=maintain,
             )
             source._check_offline_methods(cached=provider_cache is not None)
             spec = SourceSpec(source, revisions=revisions, manifest=manifest)

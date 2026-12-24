@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from joseph_api import AuthDeclaration, resolve_auth
 from joseph_api.env import Registry
 
-from joseph_dal import daily, ingest
+from joseph_dal import daily, export, ingest
 from joseph_dal.exceptions import ProviderDiscoveryError
 from joseph_dal.host import _entry_points, _load_entry_point, _refuse_storage_requirement
 from joseph_dal.protocols import PROVIDER_ENTRY_POINT_GROUP, AuthDeclaring
@@ -22,6 +22,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     daily.add_arguments(commands.add_parser("daily", help="Inspect and read cached contract days"))
     daily.add_bars_arguments(commands.add_parser("bars", help="Read cached minute bars"))
     ingest.add_arguments(commands.add_parser("ingest", help="Publish row-provider cells"))
+    export.add_arguments(commands.add_parser("export", help="Export a window to a lake location"))
     auth = commands.add_parser("auth")
     actions = auth.add_subparsers(dest="action", required=True)
     status = actions.add_parser("status")
@@ -33,6 +34,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "ingest":
             return ingest.run(args)
+        if args.command == "export":
+            return export.run(args)
         output = _status(args.json)
         print(output, end="")
     except Exception as exc:  # noqa: BLE001

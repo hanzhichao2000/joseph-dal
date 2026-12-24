@@ -28,6 +28,8 @@ _ACCESS = ".dal-access"
 _ACCESS_MAGIC = b"joseph-dal-access-v1\n"
 _VERIFIED = ".dal-verified"
 _VERIFIED_MAGIC = b"joseph-dal-verified-v1\n"
+_PROTECTED = ".dal-protected"
+_PROTECTED_MAGIC = b"joseph-dal-protected-v1\n"
 _VERIFIED_VERSION = 1
 _VERIFIED_LIMIT = 32 * 1024 * 1024
 _protected: set[tuple[int, int]] = set()
@@ -274,6 +276,7 @@ def _lifecycle_state(
             _RECEIPT_PROOF,
             _ACCESS,
             _VERIFIED,
+            _PROTECTED,
             *(entry.path for entry in record.files),
         }
         directories = {
@@ -436,6 +439,8 @@ def maintain_cache_root(
                             try:
                                 info = os.fstat(fd)
                                 identity = (info.st_dev, info.st_ino)
+                                if _marker_matches(fd, _PROTECTED_MAGIC, _PROTECTED):
+                                    continue
                                 marker_fd = os.open(
                                     _MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
                                 )
@@ -576,6 +581,7 @@ def _retire_lifecycle(
         if (
             (info.st_dev, info.st_ino) != identity
             or identity in _protected
+            or _marker_matches(fd, _PROTECTED_MAGIC, _PROTECTED)
             or (anchor_unchanged is not None and not anchor_unchanged())
             or _candidate_state(fd, receipt, owner) != state
         ):
@@ -706,6 +712,22 @@ def mark_managed(
         current = root.stat(follow_symlinks=False)
         if (current.st_dev, current.st_ino) != (value["device"], value["inode"]):
             raise DalHostError("cache revision changed while marking ownership")
+    finally:
+        os.close(fd)
+
+
+def protect_revision(root: Path, receipt_name: str = "receipt.json") -> None:
+    """Install a durable, cross-process protection marker beside a verified receipt."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        receipt_fd = os.open(receipt_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            if not stat.S_ISREG(os.fstat(receipt_fd).st_mode):
+                raise DalHostError("protection target receipt is not a regular file")
+        finally:
+            os.close(receipt_fd)
+        _install_marker(fd, _PROTECTED, _PROTECTED_MAGIC, "protection")
     finally:
         os.close(fd)
 
