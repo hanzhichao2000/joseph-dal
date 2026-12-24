@@ -81,6 +81,56 @@ class LegacyIntervalError(GapError):
         self.args = (message,)
 
 
+class IncompatibleRevisionError(ValueError):
+    """A pinned or acquired revision's identity or compatibility does not match demand."""
+
+    def __init__(self, message: str, diagnostic: Mapping[str, Any]):
+        self.diagnostic: dict[str, Any] = json.loads(json.dumps(dict(diagnostic)))
+        self.payload: dict[str, Any] = dict(self.diagnostic)
+        super().__init__(message)
+
+
+def _incompatibility_diagnostic(
+    record: RevisionRecord | None,
+    *,
+    expected_source: Any,
+    expected_capability: str,
+    expected_schema_version: str,
+    reason: str,
+    root: Path | None = None,
+    actual: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    actual_block = (
+        dict(actual)
+        if actual is not None
+        else {
+            "source": record.source if record is not None else None,
+            "capability_id": record.capability_id if record is not None else None,
+            "schema_version": record.schema_version if record is not None else None,
+        }
+    )
+    expected_block = {
+        "source": expected_source,
+        "capability_id": expected_capability,
+        "schema_version": expected_schema_version,
+    }
+    return {
+        "type": "incompatible_revision",
+        "reason": reason,
+        "root": str(root) if root is not None else None,
+        "source": actual_block.get("source"),
+        "actual_source": actual_block.get("source"),
+        "expected_source": expected_source,
+        "capability_id": actual_block.get("capability_id"),
+        "expected_capability_id": expected_capability,
+        "schema_version": actual_block.get("schema_version"),
+        "expected_schema_version": expected_schema_version,
+        "revision_id": record.revision_id if record is not None else None,
+        "actual": actual_block,
+        "expected": expected_block,
+    }
+
+
 def _cells(cells: Iterable[CoverageCell]) -> list[dict[str, str | int | None]]:
     result = [
         {
@@ -569,29 +619,58 @@ def _preflight(
         exclusive_scopes=getattr(provider, "exclusive_scopes", False),
     )
 
+    from joseph_dal.row_provider import SchemaVersionRefused
+
+    current_record: RevisionRecord | None = None
+
     def check_identity(record: RevisionRecord) -> None:
+        nonlocal current_record
+        current_record = record
         allowed_capability = (
             getattr(provider, "legacy_capability_id", None) if expected_record is not None else None
         )
-        if (record.source, record.capability_id) != (
-            spec.source,
-            allowed_capability or spec.capability_id,
-        ):
-            raise ValueError("revision identity mismatch")
+        expected_capability = allowed_capability or spec.capability_id
+        if (record.source, record.capability_id) != (spec.source, expected_capability):
+            reason = "source_mismatch" if record.source != spec.source else "capability_mismatch"
+            raise IncompatibleRevisionError(
+                "revision identity mismatch",
+                _incompatibility_diagnostic(
+                    record,
+                    expected_source=spec.source,
+                    expected_capability=expected_capability,
+                    expected_schema_version=spec.schema_version,
+                    reason=reason,
+                ),
+            )
         declaration = getattr(provider, "declaration", None)
         previous = getattr(declaration, "previous_schema_version", None)
         if record.schema_version != spec.schema_version:
+            schema_diag = _incompatibility_diagnostic(
+                record,
+                expected_source=spec.source,
+                expected_capability=expected_capability,
+                expected_schema_version=spec.schema_version,
+                reason="schema_version",
+            )
             if previous is None:
                 admit_version = getattr(provider, "admit_schema_version", None)
-                if admit_version is not None:
-                    admit_version(record.schema_version)
-                raise ValueError("revision identity mismatch")
+                try:
+                    if admit_version is not None:
+                        admit_version(record.schema_version)
+                except SchemaVersionRefused as exc:
+                    exc.__dict__["diagnostic"] = schema_diag
+                    raise
+                except ValueError:
+                    raise IncompatibleRevisionError(
+                        "revision identity mismatch", schema_diag
+                    ) from None
+                raise IncompatibleRevisionError("revision identity mismatch", schema_diag)
             if record.schema_version != previous:
-                from joseph_dal.row_provider import SchemaVersionRefused
-
-                raise SchemaVersionRefused(
+                err = SchemaVersionRefused(
                     spec.capability_id, record.schema_version, spec.schema_version, previous
                 )
+                err.__dict__["diagnostic"] = schema_diag
+                raise err
 
     from joseph_dal.row_provider import CapabilitySchema
 
@@ -610,6 +689,7 @@ def _preflight(
     )
     pass_counts = {"initial": 0, "field_gap_requery": 0, "total": 0}
     unresolved_field_cells: set[CoverageCell] = set()
+    incompatible_candidates: list[dict[str, Any]] = []
     provider_name = getattr(provider, "provider_id", None)
     if not isinstance(provider_name, str) or not provider_name:
         registration_obj = getattr(provider, "registration", None)
@@ -685,6 +765,7 @@ def _preflight(
         "host_counters": counters,
         "source_counters": CounterSink().summary(),
         "field_gaps": [],
+        "incompatible_candidates": incompatible_candidates,
         "superseded_revisions": [],
         "pass_counts": dict(pass_counts),
         "nested_live_transport": None,
@@ -777,10 +858,34 @@ def _preflight(
             scan.gap_cells.add(cell)
         return scan
 
+    def record_incompatible(diag: Mapping[str, Any], root: Path | None = None) -> None:
+        entry = dict(diag)
+        if entry.get("root") is None and root is not None:
+            entry["root"] = str(root)
+        marker = (
+            entry.get("root"),
+            entry.get("reason"),
+            entry.get("source"),
+            entry.get("schema_version"),
+            entry.get("revision_id"),
+        )
+        for existing in incompatible_candidates:
+            existing_marker = (
+                existing.get("root"),
+                existing.get("reason"),
+                existing.get("source"),
+                existing.get("schema_version"),
+                existing.get("revision_id"),
+            )
+            if existing_marker == marker:
+                return
+        incompatible_candidates.append(entry)
+
     def make_gap_payload(
         missing_cell_set: Iterable[CoverageCell], entries: list[dict[str, Any]]
     ) -> dict[str, Any]:
         return {
+            "incompatible_candidates": [dict(d) for d in incompatible_candidates],
             "capability_id": spec.capability_id,
             "provider": provider_name,
             "source": spec.source,
@@ -896,21 +1001,28 @@ def _preflight(
 
                 def load_candidate(root: Path) -> frozenset[CoverageCell] | None:
                     nonlocal retired
+                    candidate: AdmittedRevision | None = None
                     try:
                         if expected_record is not None:
                             unpinned = admit_receipt_file(root, spec.receipt_name)
                             if unpinned.record != expected_record:
                                 return None
                         candidate = admit(root, spec.receipt_name, reuse=True)
-                        try:
-                            check_identity(candidate.record)
-                        except ValueError:
-                            # An unrelated or out-of-window revision is not corrupt.
-                            return None
+                        check_identity(candidate.record)
                         if (
                             measured("hash_bytes_compatible", spec.provider.compatible, candidate)
                             is not True
                         ):
+                            record_incompatible(
+                                _incompatibility_diagnostic(
+                                    candidate.record,
+                                    expected_source=spec.source,
+                                    expected_capability=spec.capability_id,
+                                    expected_schema_version=spec.schema_version,
+                                    reason="compatible_false",
+                                    root=root,
+                                )
+                            )
                             return None
                         candidate_coverage = measured(
                             "hash_bytes_coverage", spec.provider.coverage, candidate
@@ -937,6 +1049,23 @@ def _preflight(
                             cells = frozenset(effective_cells)
                         loaded[root] = (candidate, cells)
                         return cells
+                    except (IncompatibleRevisionError, SchemaVersionRefused) as exc:
+                        diag = exc.__dict__.get("diagnostic")
+                        if isinstance(diag, dict):
+                            record_incompatible(diag, root)
+                        else:
+                            record_incompatible(
+                                _incompatibility_diagnostic(
+                                    candidate.record if candidate is not None else None,
+                                    expected_source=spec.source,
+                                    expected_capability=spec.capability_id,
+                                    expected_schema_version=spec.schema_version,
+                                    reason="schema_version",
+                                    root=root,
+                                )
+                            )
+                        # Incompatible identities are reported, never treated as corrupt.
+                        return None
                     except (
                         OSError,
                         ValueError,
@@ -1038,7 +1167,17 @@ def _preflight(
                 compatible is not None
                 and measured("hash_bytes_compatible", compatible, reader) is not True
             ):
-                raise ValueError("incompatible revision")
+                raise IncompatibleRevisionError(
+                    "incompatible revision",
+                    _incompatibility_diagnostic(
+                        record,
+                        expected_source=spec.source,
+                        expected_capability=spec.capability_id,
+                        expected_schema_version=spec.schema_version,
+                        reason="compatible_false",
+                        root=root,
+                    ),
+                )
             value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
             if (value.source, value.schema_version) != (spec.source, record.schema_version) or any(
                 cell.capability_id != spec.capability_id for cell in value.cells
@@ -1104,7 +1243,17 @@ def _preflight(
                                 and measured("hash_bytes_compatible", compatible, reader)
                                 is not True
                             ):
-                                raise ValueError("incompatible revision")
+                                raise IncompatibleRevisionError(
+                                    "incompatible revision",
+                                    _incompatibility_diagnostic(
+                                        record,
+                                        expected_source=spec.source,
+                                        expected_capability=spec.capability_id,
+                                        expected_schema_version=spec.schema_version,
+                                        reason="compatible_false",
+                                        root=root,
+                                    ),
+                                )
                             value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
                             if (
                                 value.source,
@@ -1198,7 +1347,17 @@ def _preflight(
                                     and measured("hash_bytes_compatible", compatible, reader)
                                     is not True
                                 ):
-                                    raise ValueError("incompatible revision")
+                                    raise IncompatibleRevisionError(
+                                        "incompatible revision",
+                                        _incompatibility_diagnostic(
+                                            record,
+                                            expected_source=spec.source,
+                                            expected_capability=spec.capability_id,
+                                            expected_schema_version=spec.schema_version,
+                                            reason="compatible_false",
+                                            root=root,
+                                        ),
+                                    )
                                 value = measured(
                                     "hash_bytes_coverage", spec.provider.coverage, reader
                                 )
@@ -1420,6 +1579,24 @@ def _preflight(
             except BaseException as evidence_error:  # noqa: BLE001
                 exc.add_note(f"Failed to record partial acquisition: {evidence_error!r}")
         manifest["pass_counts"] = dict(pass_counts)
+        exc_diag: dict[str, Any] | None = None
+        if isinstance(exc, IncompatibleRevisionError):
+            exc_diag = exc.diagnostic
+        elif isinstance(exc, SchemaVersionRefused):
+            raw_diag = exc.__dict__.get("diagnostic")
+            exc_diag = dict(raw_diag) if isinstance(raw_diag, dict) else None
+            if exc_diag is None:
+                exc_diag = _incompatibility_diagnostic(
+                    current_record,
+                    expected_source=spec.source,
+                    expected_capability=spec.capability_id,
+                    expected_schema_version=spec.schema_version,
+                    reason="schema_version",
+                )
+        if exc_diag is not None:
+            record_incompatible(exc_diag)
+            manifest["incompatibility"] = dict(exc_diag)
+            exc.__dict__["diagnostic"] = exc_diag
         manifest["status"] = "failure"
         try:
             manifest["error"] = type(exc).__name__
@@ -1431,10 +1608,18 @@ def _preflight(
                 exc.payload["pass_counts"] = dict(pass_counts)
                 exc.payload["source_counters"] = manifest["source_counters"]
                 exc.payload["host_counters"] = dict(counters)
+                exc.payload["incompatible_candidates"] = [dict(d) for d in incompatible_candidates]
                 exc.payload.setdefault("capability_id", spec.capability_id)
                 exc.payload.setdefault("provider", provider_name)
                 exc.payload.setdefault("source", spec.source)
                 exc.payload.setdefault("schema_version", spec.schema_version)
+            elif isinstance(exc, IncompatibleRevisionError):
+                exc.payload["incompatible_candidates"] = [dict(d) for d in incompatible_candidates]
+            elif isinstance(exc, SchemaVersionRefused):
+                exc.__dict__["payload"] = {
+                    "incompatibility": dict(exc_diag) if exc_diag is not None else None,
+                    "incompatible_candidates": [dict(d) for d in incompatible_candidates],
+                }
             if persist_manifest and spec.work_dir is not None:
                 spec.work_dir.mkdir(parents=True, exist_ok=True)
                 _persist(spec.work_dir / "manifest.json", manifest)

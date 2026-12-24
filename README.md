@@ -543,8 +543,29 @@ fails closed. Explicit replay and strict-local rules are unchanged.
 
 For one file-only provider, automatic selection also accepts `allow_partial=True`.
 It returns verified available scopes and `PreflightResult.gaps` without acquiring
-missing cells. A result with gaps has manifest status `partial` and is not saved
-as a replay manifest. The default retains whole-demand selection and fallback.
+missing cells. A result with gaps has manifest status `partial` and is not a
+replayable manifest. The default retains whole-demand selection and fallback.
+
+In a durable `work_dir` (with `persist_manifest=True`, the default), `manifest.json` is
+atomically written even when gaps remain or preflight fails, with status `partial` or
+`failure` and rejected as a complete demand receipt by replay; `persist_manifest=False`
+writes no manifest file. Field coverage is evaluated from persisted row values and
+`missing` diagnostics against schema-required fields (schema fields minus
+`optional_fields` and `conditional_fields`); optional and conditional absences are not
+field gaps, and `amount` absence remains a consumer-exclusion diagnostic. Unpinned
+non-partial runs that dispatch on gap run at most one bounded field-gap re-query over
+only the affected cells, fetching full rows. Where the re-query resolves cells, it
+reduces prior manifest scopes by those cells, omits empty scopes, lists
+`superseded_revisions`, and writes `.dal-supersessions.json` under the provider cache
+namespace so later cache-index rebuilds serve those cells only from the superseding
+revision; explicit pins bypass that record and still read the weak revision. Runs
+that still lack required fields or re-queried contract rows raise `GapError` with a
+JSON-serializable `payload` (`missing_cells`, `field_gaps`, `passes`, `pass_counts`,
+`source`, `source_counters`). Cache candidates skipped by identity or compatibility
+checks and incompatible pins are reported in `incompatible_candidates` (plus
+`incompatibility` on the failure manifest for a single offending pin) with actual and
+expected `source`, `capability_id` and `schema_version`; they are never treated as
+corrupt, merged or retired.
 
 A provider may declare `rejected_environment_names` as a tuple of uppercase
 environment field names. Discovery rejects a declared name present in the process

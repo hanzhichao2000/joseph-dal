@@ -157,10 +157,12 @@ tests/test_futures_universe_plugin.py
 tests/test_guard.py
 tests/test_host.py
 tests/test_host_credentials.py
+tests/test_incompatible_candidates_reported.py
 tests/test_index_constituents.py
 tests/test_index_daily_merge.py
 tests/test_ingest_cli.py
 tests/test_legacy_adapter.py
+tests/test_legacy_pin_incompatible.py
 tests/test_local.py
 tests/test_local_rows.py
 tests/test_manifest_persisted_on_gap.py
