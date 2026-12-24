@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,7 @@ from typing import Any
 from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal.capability_ids import MINUTE_CAPABILITY_IDS
-from joseph_dal.coverage import Coverage, CoverageCell
+from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
 from joseph_dal.partitioned import (
     Partition,
     PartitionManifest,
@@ -46,6 +46,8 @@ ROW_FORMAT_PATH = "row-format.json"
 ROW_METADATA_COLUMN = "_dal_metadata"
 ROW_MISSING_COLUMN = "_dal_missing"
 FIELDS_PATH = "row-fields.json"
+# Written only when a catalog revision carries completeness evidence, so other revision ids hold.
+COMPLETENESS_PATH = "catalog-completeness.json"
 _FORMAT_VERSION = 2
 
 
@@ -146,6 +148,7 @@ def write_rows(
     boundary: date | None = None,
     conditional_fields: tuple[str, ...] = (),
     empty_cells: frozenset[CoverageCell] = frozenset(),
+    completeness: Mapping[CoverageCell, datetime] | None = None,
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
@@ -303,6 +306,24 @@ def write_rows(
         (out_dir / BOUNDARY_PATH).write_bytes(payload)
         files.append(RevisionFile(path=BOUNDARY_PATH, size=len(payload), digest=_digest(payload)))
         auxiliary.append(BOUNDARY_PATH)
+    if completeness:
+        if any(cell not in ordinals and cell not in empty_cells for cell in completeness):
+            raise RowProviderError("completeness evidence names an uncovered cell")
+        payload = json.dumps(
+            [
+                [_cell_day(cell).isoformat(), cell.symbol, at.isoformat()]
+                for cell, at in sorted(
+                    completeness.items(),
+                    key=lambda item: (_cell_day(item[0]), item[0].symbol or ""),
+                )
+            ],
+            separators=(",", ":"),
+        ).encode()
+        (out_dir / COMPLETENESS_PATH).write_bytes(payload)
+        files.append(
+            RevisionFile(path=COMPLETENESS_PATH, size=len(payload), digest=_digest(payload))
+        )
+        auxiliary.append(COMPLETENESS_PATH)
     manifest = json.dumps(
         {
             "format_version": _FORMAT_VERSION,
@@ -360,10 +381,34 @@ def supplies_fields(revision: AdmittedRevision, fields: tuple[str, ...]) -> bool
 
 
 def coverage_from_manifest(
-    manifest: PartitionManifest, *, spec: RowProviderSpec, schema_version: str
+    manifest: PartitionManifest,
+    *,
+    spec: RowProviderSpec,
+    schema_version: str,
+    revision: AdmittedRevision | None = None,
 ) -> Coverage:
     cells = frozenset(cell for part in manifest.partitions for cell in part.cells)
-    return Coverage(spec.source, schema_version, cells, True)
+    if revision is None or not any(f.path == COMPLETENESS_PATH for f in revision.record.files):
+        return Coverage(spec.source, schema_version, cells, True)
+    evidence = tuple(
+        CatalogCompleteness(
+            CoverageCell(spec.capability_id, date.fromisoformat(day), symbol),
+            revision.record.revision_id,
+            revision.record.content_digest,
+            datetime.fromisoformat(at),
+        )
+        for day, symbol, at in json.loads(revision.read_bytes(COMPLETENESS_PATH))
+    )
+    # Partial evidence keeps the revision incomplete and unadmittable as a catalog.
+    complete = {item.cell for item in evidence} == cells
+    return Coverage(
+        spec.source,
+        schema_version,
+        cells,
+        True,
+        complete=complete,
+        catalog_completeness=evidence if complete else (),
+    )
 
 
 def select_partitions(

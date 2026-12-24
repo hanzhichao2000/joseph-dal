@@ -60,9 +60,11 @@ class _Export:
         boundary: date,
         conditional_fields: tuple[str, ...],
         empty: frozenset[CoverageCell],
+        completeness: Mapping[CoverageCell, datetime] | None = None,
     ) -> None:
         self.conditional_fields = conditional_fields
         self.empty = empty
+        self.completeness = completeness or {}
         self.spec, self.schema_version, self.pairs, self.boundary = (
             spec,
             schema_version,
@@ -79,6 +81,7 @@ class _Export:
             boundary=self.boundary,
             conditional_fields=self.conditional_fields,
             empty_cells=self.empty,
+            completeness=self.completeness,
         )
 
 
@@ -102,11 +105,13 @@ def _fetch(
     *,
     optional_pit_fields: tuple[str, ...] = (),
     schema_fields: tuple[str, ...] = (),
-) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell]]:
+) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell], dict[CoverageCell, datetime]]:
     validate_intervals(spec, demand)
     result = spec.fetch(demand)
+    completeness: dict[CoverageCell, datetime] = {}
     if isinstance(result, RowFetchResult):
         rows, empty = result.rows, frozenset(result.covered_empty)
+        completeness = dict(result.completeness)
     else:
         rows, empty = result, frozenset()
     pairs = list(iter_cells(spec, rows))
@@ -160,7 +165,16 @@ def _fetch(
         or empty & {cell for cell, _ in pairs}
     ):
         raise RowProviderError("invalid covered empty cells")
-    return pairs, empty
+    if completeness and (
+        spec.capability_id != "future-contract-catalog"
+        or any(not isinstance(cell, CoverageCell) or cell not in demand for cell in completeness)
+        or any(
+            not isinstance(stamp, datetime) or stamp.utcoffset() is None
+            for stamp in completeness.values()
+        )
+    ):
+        raise RowProviderError("invalid catalog completeness evidence")
+    return pairs, empty, completeness
 
 
 class RowMemorySource:
@@ -192,7 +206,7 @@ class RowMemorySource:
 
     def rows(self, demand: frozenset[CoverageCell]) -> Iterator[tuple[CoverageCell, datetime, Row]]:
         spec = self.spec
-        pairs, self.empty = _fetch(
+        pairs, self.empty, _ = _fetch(
             spec,
             demand,
             self.attestation,
@@ -326,7 +340,10 @@ def register_row_provider(
             if revision.record.schema_version != schema_version:
                 return cast(Coverage, previous_offline().coverage(revision))
             return coverage_from_manifest(
-                read_partition_manifest(revision), spec=spec, schema_version=schema_version
+                read_partition_manifest(revision),
+                spec=spec,
+                schema_version=schema_version,
+                revision=revision,
             )
 
         @staticmethod
@@ -359,7 +376,7 @@ def register_row_provider(
             return iter_rows(revision, spec=spec, cells=cells)
 
         def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
-            pairs, empty = _fetch(
+            pairs, empty, completeness = _fetch(
                 spec,
                 gaps,
                 covered_empty,
@@ -396,6 +413,26 @@ def register_row_provider(
                             if empty
                             else {}
                         ),
+                        **(
+                            {
+                                "completeness": [
+                                    [
+                                        cell.day.isoformat() if cell.day else None,
+                                        cell.symbol,
+                                        at.isoformat(),
+                                    ]
+                                    for cell, at in sorted(
+                                        completeness.items(),
+                                        key=lambda item: (
+                                            item[0].day or date.min,
+                                            item[0].symbol or "",
+                                        ),
+                                    )
+                                ]
+                            }
+                            if completeness
+                            else {}
+                        ),
                         "rows": [
                             [cell.day.isoformat() if cell.day else None, cell.symbol, row]
                             for cell, row in pairs
@@ -408,7 +445,15 @@ def register_row_provider(
             ).encode()
             destination = target_dir / hashlib.sha256(canonical).hexdigest()
             publish_revision(
-                _Export(spec, schema_version, pairs, boundary, schema.conditional_fields, empty),
+                _Export(
+                    spec,
+                    schema_version,
+                    pairs,
+                    boundary,
+                    schema.conditional_fields,
+                    empty,
+                    completeness,
+                ),
                 spec.capability_id,
                 None,
                 destination,
