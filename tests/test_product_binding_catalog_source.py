@@ -343,8 +343,11 @@ def test_bar_product_cell_resolves_t_dated_catalog_lineage_and_listing_day(tmp_p
     assert binding is not None and current_contract_binding() is None
     assert per_cell[cell] == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
     # T-dated binding for T includes listing-day contract; T0 binding is separate.
-    assert binding.for_product(PRODUCT, T0) == OLD_CONTRACTS
+    assert binding.for_product(PRODUCT, T0) is None  # sparse: only T1 demanded
     assert binding.for_product(PRODUCT, T1) == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+    lineage_catalog = result.provenance["future-bar"]["catalog_binding"]["catalog"]
+    assert {d["day"] for d in lineage_catalog["demand"]} == {T1.isoformat()}
+    assert {d["day"] for d in lineage_catalog["revisions"][0]["scope"]} == {T1.isoformat()}
 
     # Selection eligibility for T from T-1 listing day still excludes a contract listed on T.
     listing_day = date(2024, 1, 3)
@@ -360,10 +363,9 @@ def test_bar_product_cell_resolves_t_dated_catalog_lineage_and_listing_day(tmp_p
     assert lineage["revisions"][0]["scope"]
     binding_summary = provenance["catalog_binding"]["binding"]
     assert binding_summary["products"] == [PRODUCT]
-    assert binding_summary["day_counts"][T1.isoformat()] == 3
+    assert binding_summary["day_counts"] == {T1.isoformat(): 3}
     assert binding_summary["product_day_counts"] == [
-        {"day": T0.isoformat(), "product": PRODUCT, "count": 2},
-        {"day": T1.isoformat(), "product": PRODUCT, "count": 3},
+        {"day": T1.isoformat(), "product": PRODUCT, "count": 3}
     ]
     assert "contracts" not in json.dumps(binding_summary)
     json.dumps(provenance["catalog_binding"])
@@ -633,6 +635,7 @@ def test_binding_product_inference_sources_and_pinned_target_without_days(tmp_pa
         ["binding-bars"],
         {"binding-bars": pin_stack.providers["binding-bars"]},
         work_dir=tmp_path / "bar-pre",
+        cache_dir=tmp_path / "bar-pre-cache",
     )[1]
     bar_root = Path(bar_pin.manifest["revisions"][0]["root"])
     pinned_only = admit_capabilities(
@@ -943,3 +946,277 @@ def test_superset_catalog_replay_manifest_narrowed_for_binding(tmp_path, read_po
         assert len(stack.catalog_calls) == catalog_calls_before
         assert len(stack.bar_calls) == bar_calls_before
     assert current_contract_binding() is None
+
+
+def test_cache_binding_growth_from_empty_catalog_and_warm_replay(tmp_path):
+    product_cell = CoverageCell("future-bar", T1, PRODUCT)
+    cat_cell = CoverageCell("future-contract-catalog", T1, PRODUCT)
+
+    empty_stack = FixtureStack()
+    empty_stack.catalog_data[(T1, PRODUCT)] = []
+    empty_pin, _ = _catalog_pin(tmp_path / "pin-empty", empty_stack, {cat_cell})
+
+    full_stack = FixtureStack()
+    full_pin, _ = _catalog_pin(tmp_path / "pin-full", full_stack, {cat_cell})
+    expected_contracts = tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+
+    bar_stack = FixtureStack()
+    bar_reg = bar_stack.providers["binding-bars"]
+    shared_cache = tmp_path / "shared-bar-cache"
+
+    def run_bar(tag, cat_root, work_name, use_cache=True):
+        return admit_capabilities(
+            AdmissionRequest(
+                demands={"future-bar": {product_cell}},
+                sources=(
+                    {"future-bar": ["binding-bars"], "future-contract-catalog": ["binding-cat"]}
+                    if cat_root is not None
+                    else {"future-bar": ["binding-bars"]}
+                ),
+                providers=bar_stack.providers,
+                work_dir=tmp_path / work_name,
+                cache_dir=shared_cache if use_cache else None,
+                revisions=({"future-contract-catalog": [cat_root]} if cat_root is not None else {}),
+                replay_manifests=(
+                    {"future-bar": tmp_path / work_name / "future-bar" / "manifest.json"}
+                    if cat_root is None
+                    else {}
+                ),
+                context=AdmissionContext(session_days=frozenset({T1})),
+                persist_manifest=True,
+            )
+        )
+
+    # Cold: empty catalog -> covered_empty, zero bar rows.
+    r_empty = run_bar("empty", empty_pin, "w-empty")
+    assert r_empty.capability("future-bar").result.manifest["status"] == "success"
+    source_id = r_empty.capability("future-bar").result.manifest["source"]
+    empty_rev_id = r_empty.capability("future-bar").result.manifest["revisions"][0]["record"][
+        "revision_id"
+    ]
+    assert len(bar_stack.bar_calls) == 1
+    assert (
+        _read_rows(bar_reg, r_empty.capability("future-bar").result.revisions, "future-bar") == []
+    )
+
+    # Same target cache, grow binding to 3 contracts via a different catalog pin.
+    r_grow = run_bar("grow", full_pin, "w-grow")
+    m_grow = r_grow.capability("future-bar").result.manifest
+    assert m_grow["status"] == "success"
+    assert m_grow["source"] == source_id  # binding never enters source identity
+    assert m_grow["pass_counts"]["field_gap_requery"] == 1
+    assert empty_rev_id in m_grow["superseded_revisions"]
+    assert len(bar_stack.bar_calls) == 2  # exactly one re-fetch for the changed cell
+    assert bar_stack.bar_calls[-1] == frozenset({product_cell})
+    assert sorted(
+        row["symbol"]
+        for row in _read_rows(
+            bar_reg, r_grow.capability("future-bar").result.revisions, "future-bar"
+        )
+    ) == list(expected_contracts)
+
+    # Warm run with same binding: zero bar fetch, same 3 rows.
+    bar_stack.bar_calls.clear()
+    r_warm = run_bar("warm", full_pin, "w-warm")
+    assert r_warm.capability("future-bar").result.manifest["status"] == "success"
+    assert bar_stack.bar_calls == []
+    assert sorted(
+        row["symbol"]
+        for row in _read_rows(
+            bar_reg, r_warm.capability("future-bar").result.revisions, "future-bar"
+        )
+    ) == list(expected_contracts)
+
+    # Replay-visible: pass-1/growth manifest replays the 3 bound rows, not stale rows.
+    bar_stack.bar_calls.clear()
+    r_replay = run_bar("replay", None, "w-grow", use_cache=False)
+    assert len(bar_stack.bar_calls) == 0
+    assert sorted(
+        row["symbol"]
+        for row in _read_rows(
+            bar_reg, r_replay.capability("future-bar").result.revisions, "future-bar"
+        )
+    ) == list(expected_contracts)
+
+
+@pytest.mark.parametrize("mode", ["shrink_two", "shrink_zero"])
+def test_cache_binding_shrink_from_three_to_two_or_zero(tmp_path, mode):
+    product_cell = CoverageCell("future-bar", T1, PRODUCT)
+    cat_cell = CoverageCell("future-contract-catalog", T1, PRODUCT)
+    full_three = tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+    two_contracts = full_three[:2]
+
+    full_stack = FixtureStack()
+    full_pin, _ = _catalog_pin(tmp_path / "pin-full", full_stack, {cat_cell})
+
+    small_stack = FixtureStack()
+    if mode == "shrink_two":
+        small_stack.catalog_data[(T1, PRODUCT)] = [(c, date(2023, 12, 1)) for c in two_contracts]
+        expected = two_contracts
+    else:
+        small_stack.catalog_data[(T1, PRODUCT)] = []
+        expected = ()
+    small_pin, _ = _catalog_pin(tmp_path / "pin-small", small_stack, {cat_cell})
+
+    bar_stack = FixtureStack()
+    bar_reg = bar_stack.providers["binding-bars"]
+    shared_cache = tmp_path / "shared-bar-cache"
+
+    def run_pin(pin_root, work_name):
+        return admit_capabilities(
+            AdmissionRequest(
+                demands={"future-bar": {product_cell}},
+                sources={
+                    "future-bar": ["binding-bars"],
+                    "future-contract-catalog": ["binding-cat"],
+                },
+                providers=bar_stack.providers,
+                work_dir=tmp_path / work_name,
+                cache_dir=shared_cache,
+                revisions={"future-contract-catalog": [pin_root]},
+                context=AdmissionContext(session_days=frozenset({T1})),
+                persist_manifest=True,
+            )
+        )
+
+    r1 = run_pin(full_pin, "w3")
+    assert r1.capability("future-bar").result.manifest["status"] == "success"
+    source_id = r1.capability("future-bar").result.manifest["source"]
+    rev1_id = r1.capability("future-bar").result.manifest["revisions"][0]["record"]["revision_id"]
+    assert len(bar_stack.bar_calls) == 1
+
+    r2 = run_pin(small_pin, "w-shrink")
+    m2 = r2.capability("future-bar").result.manifest
+    assert m2["status"] == "success"
+    assert m2["source"] == source_id
+    assert m2["pass_counts"]["field_gap_requery"] == 1
+    assert rev1_id in m2["superseded_revisions"]
+    assert len(bar_stack.bar_calls) == 2  # re-fetched, not silently reused
+    assert bar_stack.bar_calls[-1] == frozenset({product_cell})
+    rows2 = _read_rows(bar_reg, r2.capability("future-bar").result.revisions, "future-bar")
+    assert sorted(row["symbol"] for row in rows2) == list(expected)
+    assert {row["symbol"] for row in rows2} & (set(full_three) - set(expected)) == set()
+
+    # Warm read with shrunk binding serves only current roster and zero fetches.
+    bar_stack.bar_calls.clear()
+    r3 = run_pin(small_pin, "w-warm-shrink")
+    assert r3.capability("future-bar").result.manifest["status"] == "success"
+    assert bar_stack.bar_calls == []
+    rows3 = _read_rows(bar_reg, r3.capability("future-bar").result.revisions, "future-bar")
+    assert sorted(row["symbol"] for row in rows3) == list(expected)
+
+    # Replay of shrink manifest exposes only current roster.
+    bar_stack.bar_calls.clear()
+    r4 = admit_capabilities(
+        AdmissionRequest(
+            demands={"future-bar": {product_cell}},
+            sources={"future-bar": ["binding-bars"]},
+            providers=bar_stack.providers,
+            work_dir=tmp_path / "w-replay-shrink",
+            cache_dir=None,
+            replay_manifests={"future-bar": tmp_path / "w-shrink" / "future-bar" / "manifest.json"},
+            persist_manifest=True,
+        )
+    )
+    assert r4.capability("future-bar").result.manifest["status"] == "success"
+    assert bar_stack.bar_calls == []
+    rows4 = _read_rows(bar_reg, r4.capability("future-bar").result.revisions, "future-bar")
+    assert sorted(row["symbol"] for row in rows4) == list(expected)
+
+
+def test_tampered_catalog_manifest_declared_demand_rejected_zero_calls(tmp_path, monkeypatch):
+    from joseph_dal.batch import BatchProviderRegistration
+
+    stack = FixtureStack()
+    t1_cat = CoverageCell("future-contract-catalog", T1, PRODUCT)
+    _, manifest_path = _catalog_pin(tmp_path / "pin-t1", stack, {t1_cat})
+    base_manifest = json.loads(manifest_path.read_text())
+
+    tampered = json.loads(json.dumps(base_manifest))
+    tampered["demand"] = [
+        {"capability_id": "future-contract-catalog", "day": T0.isoformat(), "symbol": PRODUCT}
+    ]
+    # Also inconsistent extra demand cell shape / mismatch variants.
+    tampered_path = tmp_path / "tampered-manifest.json"
+    tampered_path.write_text(json.dumps(tampered))
+
+    activations = []
+    original_activate = BatchProviderRegistration.activate
+
+    def spy(reg_self, read_policy):
+        activations.append((reg_self.provider_id, read_policy))
+        return original_activate(reg_self, read_policy)
+
+    monkeypatch.setattr(BatchProviderRegistration, "activate", spy)
+
+    cell = CoverageCell("future-bar", T1, PRODUCT)
+    for value in (tampered, tampered_path):
+        cat_calls_before = len(stack.catalog_calls)
+        with pytest.raises(ValueError, match="manifest"):
+            stack.admit(
+                tmp_path / f"tamper-{type(value).__name__}",
+                {"future-bar": {cell}},
+                AdmissionContext(session_days=frozenset({T1})),
+                replay_manifests={"future-contract-catalog": value},
+            )
+        assert stack.bar_calls == []
+        assert len(stack.catalog_calls) == cat_calls_before
+        assert activations == []
+
+
+def test_sparse_catalog_demand_pin_and_manifest_paths(tmp_path):
+    # session_days has T0 and T1, but bar demand only T1 -> catalog demand only T1.
+    stack_pin = FixtureStack()
+    both_cats = {
+        CoverageCell("future-contract-catalog", T0, PRODUCT),
+        CoverageCell("future-contract-catalog", T1, PRODUCT),
+    }
+    pin_root, manifest_path = _catalog_pin(tmp_path / "both-cats", stack_pin, both_cats)
+    bar_cell = CoverageCell("future-bar", T1, PRODUCT)
+
+    for kwargs in (
+        {"revisions": {"future-contract-catalog": [pin_root]}},
+        {"replay_manifests": {"future-contract-catalog": manifest_path}},
+    ):
+        fresh = FixtureStack()
+        cell_res = fresh.admit(
+            tmp_path / f"sparse-{next(iter(kwargs))}",
+            {"future-bar": {bar_cell}},
+            AdmissionContext(session_days=frozenset({T0, T1})),
+            work_dir=tmp_path / f"sparse-work-{next(iter(kwargs))}",
+            cache_dir=tmp_path / f"sparse-cache-{next(iter(kwargs))}",
+            **kwargs,
+        )
+        lineage_cat = cell_res.provenance["future-bar"]["catalog_binding"]["catalog"]
+        assert {d["day"] for d in lineage_cat["demand"]} == {T1.isoformat()}
+        assert all(
+            d["day"] == T1.isoformat() for row in lineage_cat["revisions"] for d in row["scope"]
+        )
+        binding = fresh.bar_bindings[-1][0]
+        assert binding.for_product(PRODUCT, T0) is None
+        assert binding.for_product(PRODUCT, T1) == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+
+
+def test_sparse_catalog_demand_automatic_bar_and_cost(tmp_path):
+    stack = FixtureStack()
+    bar_cell = CoverageCell("future-bar", T1, PRODUCT)
+    result = stack.admit(
+        tmp_path / "sparse-auto",
+        {"future-bar": {bar_cell}},
+        AdmissionContext(session_days=frozenset({T0, T1})),
+    )
+    assert result.capability("future-bar").result.manifest["status"] == "success"
+    assert len(stack.catalog_calls) == 1
+    assert {c.day for c in stack.catalog_calls[0]} == {T1}
+    lineage_cat = result.provenance["future-bar"]["catalog_binding"]["catalog"]
+    assert {d["day"] for d in lineage_cat["demand"]} == {T1.isoformat()}
+
+    cost_stack = FixtureStack()
+    cost_cell = CoverageCell("execution-costs", T1, None)
+    cost_stack.admit(
+        tmp_path / "sparse-cost",
+        {"execution-costs": {cost_cell}},
+        AdmissionContext(session_days=frozenset({T0, T1}), selector=f"{PRODUCT}%1"),
+    )
+    assert len(cost_stack.catalog_calls) == 1
+    assert {c.day for c in cost_stack.catalog_calls[0]} == {T1}

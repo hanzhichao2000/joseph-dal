@@ -350,3 +350,32 @@ def test_binding_by_day_precomputed_and_o1_day_lookup():
     assert dict(binding.by_day) == {DAY: tuple(sorted(CONTRACTS + ("SHFE.rb2405",)))}
     assert binding.for_day(DAY) == tuple(sorted(CONTRACTS + ("SHFE.rb2405",)))
     assert binding.for_day(NEXT) is None
+
+
+def test_open_stream_filters_unbound_rows_when_binding_active(tmp_path):
+    binding = ContractBinding({(PRODUCT, DAY): (CONTRACTS[1],)})
+    cell = CoverageCell("future-bar", DAY, PRODUCT)
+    reg = _bar_registration(
+        lambda cells: [
+            _bar_row(DAY, CONTRACTS[0], settle=1.0),
+            _bar_row(DAY, CONTRACTS[1], settle=2.0),
+        ]
+    )
+    result = select_preflight(
+        [cell],
+        [reg.provider_id],
+        {reg.provider_id: reg},
+        work_dir=tmp_path / "work-stream",
+        cache_dir=tmp_path / "cache-stream",
+    )[1]
+    with contract_binding_scope(binding):
+        stream = open_stream(result.revisions, "future-bar", reg.provider)
+        try:
+            rows = []
+            while stream.peek() is not None:
+                rows.append(stream.next())
+        finally:
+            stream.close()
+    assert [row["symbol"] for row in rows] == [CONTRACTS[1]]
+    # Explicit pin read without binding scope still returns full stored rows.
+    assert len(_drain(reg.provider, result.revisions)) == 2

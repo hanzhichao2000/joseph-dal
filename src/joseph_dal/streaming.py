@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Generic, Protocol, TypeVar
 
+from joseph_dal.contract_binding import current_contract_binding, row_contract_name
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.verify import AdmittedRevision
 
@@ -183,6 +184,12 @@ class Stream(Generic[Revision, Event]):
                     from joseph_dal.schemas import DAILY_BARS
 
                     _clocked_fields(dict(event), self._cutoff, DAILY_BARS.pit_fields)
+                if isinstance(event, Mapping) and cell.day is not None:
+                    binding = current_contract_binding()
+                    if binding is not None:
+                        bound = binding.for_cell(cell)
+                        if bound is not None and row_contract_name(cell, event) not in bound:
+                            continue
                 yield timestamp, event
         finally:
             close = getattr(events, "close", None)

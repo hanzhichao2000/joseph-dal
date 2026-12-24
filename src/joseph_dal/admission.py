@@ -1356,6 +1356,60 @@ def _manifest_scope_cells(manifest: Mapping[str, Any]) -> set[CoverageCell] | No
     return {cell for _row, scope in parsed for cell in scope}
 
 
+def _manifest_declared_demand(manifest: Mapping[str, Any]) -> frozenset[CoverageCell] | None:
+    raw_demand = manifest.get("demand")
+    if not isinstance(raw_demand, list) or not raw_demand:
+        return None
+    cells: set[CoverageCell] = set()
+    for raw in raw_demand:
+        if (
+            not isinstance(raw, dict)
+            or set(raw)
+            not in (
+                {"capability_id", "day", "symbol"},
+                {"capability_id", "day", "symbol", "interval"},
+            )
+            or not isinstance(raw.get("capability_id"), str)
+            or (raw.get("day") is not None and not isinstance(raw.get("day"), str))
+            or (raw.get("symbol") is not None and not isinstance(raw.get("symbol"), str))
+            or (raw.get("interval") is not None and type(raw.get("interval")) is not int)
+        ):
+            return None
+        try:
+            cells.add(
+                CoverageCell(
+                    raw["capability_id"],
+                    date.fromisoformat(raw["day"]) if raw["day"] is not None else None,
+                    raw.get("symbol"),
+                    raw.get("interval"),
+                )
+            )
+        except ValueError:
+            return None
+    if len(cells) != len(raw_demand) or _cells(cells) != raw_demand:
+        return None
+    return frozenset(cells)
+
+
+def _validate_catalog_binding_manifest(manifest: Mapping[str, Any]) -> None:
+    parsed = _parsed_manifest_rows(manifest)
+    declared = _manifest_declared_demand(manifest)
+    if parsed is None or declared is None:
+        raise AdmissionError("invalid replay manifest")
+    covered = {cell for _row, scope in parsed for cell in scope}
+    if covered != set(declared):
+        raise AdmissionError("manifest identity or demand mismatch")
+    for row, _scope in parsed:
+        try:
+            record = RevisionRecord.model_validate(row["record"])
+        except ValueError:
+            raise AdmissionError("invalid replay manifest") from None
+        if record.source != manifest.get("source") or record.capability_id != manifest.get(
+            "capability_id"
+        ):
+            raise AdmissionError("manifest identity or demand mismatch")
+
+
 def _narrow_catalog_manifest(
     manifest: Mapping[str, Any], wanted: frozenset[CoverageCell]
 ) -> tuple[Mapping[str, Any], bool]:
@@ -1442,6 +1496,7 @@ def _resolve_catalog_binding(
     validated_sources: Mapping[str, tuple[str, ...]],
     corporate_actions: bool = False,
     contract_authority: bool = False,
+    demand_days: Iterable[date] | None = None,
 ) -> tuple[ContractBinding, dict[str, Any]]:
     session_days = context.session_days
     catalog_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
@@ -1468,6 +1523,13 @@ def _resolve_catalog_binding(
             f"capability {capability!r}: catalog contract binding requires "
             "context.session_days for T-dated catalog days (or an explicit contract_binding)"
         )
+    binding_days = set(demand_days) if demand_days is not None else set(session_days)
+    uncovered_days = sorted(binding_days - set(session_days))
+    if uncovered_days:
+        raise AdmissionError(
+            f"capability {capability!r}: context.session_days does not cover demanded "
+            f"binding days: {[day.isoformat() for day in uncovered_days]}"
+        )
     if not products:
         raise AdmissionError(
             f"capability {capability!r}: cannot infer product for catalog contract binding; "
@@ -1481,12 +1543,13 @@ def _resolve_catalog_binding(
         )
     catalog_cells = frozenset(
         CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
-        for day in sorted(session_days)
+        for day in sorted(binding_days)
         for product in sorted(products)
     )
     effective_cat_manifest: Mapping[str, Any] | None = catalog_manifest
     manifest_narrowed = False
     if catalog_manifest is not None:
+        _validate_catalog_binding_manifest(catalog_manifest)
         manifest_gap = _catalog_manifest_gap(
             catalog_manifest, catalog_cells, target_capability=capability
         )
@@ -1512,7 +1575,7 @@ def _resolve_catalog_binding(
         contract_authority=contract_authority,
     )
     buckets: dict[tuple[str, date], list[str]] = {
-        (product, day): [] for day in session_days for product in products
+        (product, day): [] for day in binding_days for product in products
     }
     rows = _catalog_rows_from_results((cat_result,), _BINDING_CATALOG_CAPABILITY)
     for cell_day, cell_symbol, row in rows:
@@ -2501,12 +2564,10 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         ):
             continue
         products = _binding_products(capability, context, explicit_cells, normalized_demands)
-        guess_days = context.session_days or frozenset(
-            c.day for c in explicit_cells if c.day is not None
-        )
+        demand_days = {c.day for c in explicit_cells if c.day is not None}
         wanted_for_gap = frozenset(
             CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
-            for day in sorted(guess_days)
+            for day in sorted(demand_days)
             for product in sorted(products)
         )
         if request.read_policy == "strict_local" and not cat_pins and cat_manifest is None:
@@ -2525,7 +2586,6 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 f"capability {capability!r}: product contract binding requires "
                 "context.session_days for T-dated catalog cells (or an explicit binding)"
             )
-        demand_days = {c.day for c in explicit_cells if c.day is not None}
         uncovered_days = sorted(demand_days - context.session_days)
         if uncovered_days:
             raise AdmissionError(
@@ -2544,13 +2604,9 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 "to resolve contract binding"
             )
         if cat_manifest is not None:
-            wanted_cat = frozenset(
-                CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
-                for day in context.session_days
-                for product in products
-            )
+            _validate_catalog_binding_manifest(cat_manifest)
             manifest_gap = _catalog_manifest_gap(
-                cat_manifest, wanted_cat, target_capability=capability
+                cat_manifest, wanted_for_gap, target_capability=capability
             )
             if manifest_gap is not None:
                 raise manifest_gap
@@ -2624,7 +2680,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 cat_manifest = manifest_maps.get(_BINDING_CATALOG_CAPABILITY)
                 cache_key = (
                     frozenset(products),
-                    context.session_days,
+                    tuple(sorted(demand_days)),
                     cat_pins,
                     cat_manifest is not None,
                 )
@@ -2643,6 +2699,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                         resolved_expected=resolved_expected,
                         provider_ids=cat_provider_ids,
                         validated_sources=validated_sources,
+                        demand_days=demand_days,
                         corporate_actions=active_corporate.get(
                             (_BINDING_CATALOG_CAPABILITY, cat_primary), False
                         ),

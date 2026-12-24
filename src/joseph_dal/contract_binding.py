@@ -21,6 +21,11 @@ from typing import Any
 from joseph_dal.coverage import CoverageCell
 
 
+def row_contract_name(cell: CoverageCell, row: Mapping[str, Any]) -> str:
+    raw_symbol = row.get("symbol")
+    return raw_symbol if isinstance(raw_symbol, str) and raw_symbol else (cell.symbol or "")
+
+
 def _contract_tuple(values: Iterable[str]) -> tuple[str, ...]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
         raise TypeError("contract binding entries must be iterable contract names")
