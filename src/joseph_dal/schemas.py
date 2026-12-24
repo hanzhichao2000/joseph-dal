@@ -50,6 +50,7 @@ DAILY_BARS = CapabilitySchema(
     ),
     pit_fields=("close", "adj_close", "amount"),
     optional_pit_fields=("open", "high", "low", "volume"),
+    optional_fields=("adj_close", "dividend", "split", "payment"),
 )
 
 
@@ -77,6 +78,7 @@ CORPORATE_ACTION = CapabilitySchema(
         "currency",
         "conversion_ratio",
     ),
+    optional_fields=("record_date", "ex_date", "payment_date"),
 )
 
 
@@ -145,6 +147,7 @@ CONTRACT_DAY = CapabilitySchema(
         "multiplier",
         "margin_rate",
     ),
+    optional_fields=("listing_date", "maturity_date", "multiplier", "margin_rate"),
 )
 
 CONTRACT_CATALOG = CapabilitySchema(
@@ -222,6 +225,7 @@ INDEX_CONSTITUENTS = CapabilitySchema(
     schema_version="1",
     fields=("provider_code", "membership", "weights"),
     pit_fields=("membership", "weights"),
+    optional_fields=("weights",),
 )
 
 
@@ -246,6 +250,7 @@ MEMBER_POSITIONS = CapabilitySchema(
         "long",
         "short",
     ),
+    optional_fields=("report_at", "available_at", "availability_evidence_sha256"),
 )
 
 FUTURES_OPEN_SCHEMA = CapabilitySchema(

@@ -819,6 +819,7 @@ class CapabilitySchema:
     bump: SchemaBump | None = None
     conditional_fields: tuple[str, ...] = ()
     optional_pit_fields: tuple[str, ...] = ()
+    optional_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.capability_id.strip() or not self.schema_version.strip():
@@ -841,6 +842,11 @@ class CapabilitySchema:
             _check_names(
                 self.optional_pit_fields, owner=self.capability_id, label="optional_pit_fields"
             )
+        unknown_optional = set(self.optional_fields) - set(self.fields)
+        if unknown_optional:
+            raise RowProviderError(f"optional fields outside schema: {sorted(unknown_optional)}")
+        if self.optional_fields:
+            _check_names(self.optional_fields, owner=self.capability_id, label="optional fields")
         unknown = set(self.pit_fields) - set(self.fields)
         if unknown:
             raise RowProviderError(
@@ -856,6 +862,12 @@ class CapabilitySchema:
     @property
     def previous_version(self) -> str | None:
         return None if self.bump is None else self.bump.previous_version
+
+    @property
+    def required_fields(self) -> tuple[str, ...]:
+        """Schema fields minus optional and conditional fields; optional PIT stays required."""
+        excluded = set(self.optional_fields) | set(self.conditional_fields)
+        return tuple(name for name in self.fields if name not in excluded)
 
 
 FactOrView = Literal["fact", "view"]
@@ -1232,6 +1244,29 @@ def check_missing(
     if silent:
         raise RowProviderError(f"{owner} has absent fields without a missing diagnostic: {silent}")
     return tuple(sorted(named))
+
+
+def missing_required_fields(
+    schema: CapabilitySchema,
+    row: Row,
+    supplied_fields: Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    """Required schema fields absent or named missing on one row, in schema order."""
+    required = set(schema.required_fields)
+    explicit_columns = supplied_fields is not None
+    if explicit_columns and supplied_fields is not None:
+        required &= set(supplied_fields)
+    raw_named = row.get(MISSING_KEY, ()) or ()
+    named = set(raw_named) if isinstance(raw_named, (list, tuple)) else set()
+    gaps = []
+    for name in schema.fields:
+        if name not in required:
+            continue
+        value = row.get(name)
+        absent = value is None or (isinstance(value, float) and isnan(value))
+        if name in named or (absent and (explicit_columns or name in row)):
+            gaps.append(name)
+    return tuple(gaps)
 
 
 def normalize_row(spec: RowProviderSpec, row: Row) -> Row:

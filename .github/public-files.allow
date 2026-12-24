@@ -182,6 +182,7 @@ tests/test_readme_streaming.py
 tests/test_real_publication_index.py
 tests/test_republication.py
 tests/test_request_journal.py
+tests/test_required_fields_schema.py
 tests/test_revision.py
 tests/test_revision_publish.py
 tests/test_row_discovery.py
