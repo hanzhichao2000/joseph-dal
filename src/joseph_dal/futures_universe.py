@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import date, datetime
 from importlib.metadata import version
 from itertools import pairwise
 from typing import Any, Literal
 
-from joseph_dal._selection import Selection, active, is_selector, parse_selector, select
+from joseph_dal._selection import (
+    Ranking,
+    Selection,
+    active,
+    is_selector,
+    parse_selector,
+    pick,
+    rank_candidates,
+)
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.ranked_futures import PointInTimeWindow, point_in_time_window
 from joseph_dal.universe_filter import (
@@ -61,6 +71,133 @@ def _valid_config(config: dict[str, Any]) -> bool:
         elif type(value) not in (int, float) or not 0 <= value < math.inf:
             return False
     return True
+
+
+@dataclass
+class _Trace:
+    inactive: list[dict[str, Any]] = dataclass_field(default_factory=list)
+    session_cut: list[dict[str, Any]] = dataclass_field(default_factory=list)
+    ranking: Ranking | None = None
+    winner: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class SessionExplanation:
+    day: date
+    previous_day: date
+    cutoff: datetime | None
+    outcome: Literal["resolved", "normal_null", "data_error"]
+    selected: str | None
+    reason: str | None
+    rule: str | None
+    input_identities: tuple[str, ...]
+    result: Resolved | NormalNull | DataError
+
+    def as_row(self) -> dict[str, Any]:
+        return {
+            "day": self.day,
+            "previous_day": self.previous_day,
+            "cutoff": self.cutoff,
+            "outcome": self.outcome,
+            "selected": self.selected,
+            "reason": self.reason,
+            "rule": self.rule,
+            "input_identities": list(self.input_identities),
+        }
+
+
+@dataclass(frozen=True)
+class CandidateExplanation:
+    day: date
+    contract: str
+    listing_date: date
+    maturity_date: date
+    open_interest: float | None
+    volume: float | None
+    close: float | None
+    score: float | None
+    order: int | None
+    excluded_reason: str | None
+    tied: bool
+    selected: bool
+
+    def as_row(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+@dataclass(frozen=True)
+class WindowExplanation:
+    sessions: tuple[SessionExplanation, ...]
+    candidates: tuple[CandidateExplanation, ...]
+
+    def as_rows(self) -> dict[str, list[dict[str, Any]]]:
+        return {
+            "sessions": [s.as_row() for s in self.sessions],
+            "candidates": [c.as_row() for c in self.candidates],
+        }
+
+
+def _session_explanation(
+    day: date, previous_day: date, result: Resolved | NormalNull | DataError
+) -> SessionExplanation:
+    if isinstance(result, DataError):
+        return SessionExplanation(
+            day, previous_day, None, "data_error", None, result.cause, None, (), result
+        )
+    receipt = result.receipt
+    selected, reason = (
+        (result.contract, None) if isinstance(result, Resolved) else (None, result.reason)
+    )
+    return SessionExplanation(
+        day,
+        previous_day,
+        receipt.cutoff,
+        "resolved" if selected else "normal_null",
+        selected,
+        reason,
+        receipt.rule,
+        receipt.input_identities,
+        result,
+    )
+
+
+def _candidate_records(day: date, trace: _Trace) -> list[CandidateExplanation]:
+    ranking = trace.ranking
+    scores: dict[int, float] = {}
+    orders: dict[int, int] = {}
+    reasons = [(r, "inactive_previous_session") for r in trace.inactive]
+    reasons += [(r, "min_sessions_before_expiry") for r in trace.session_cut]
+    if ranking is not None:
+        reasons += list(ranking.excluded)
+        for position, row in enumerate(ranking.ordered):
+            orders[id(row)] = position + 1
+            if ranking.scores:
+                scores[id(row)] = ranking.scores[position]
+    tie_score = scores.get(id(trace.winner)) if trace.winner is not None else None
+    records = []
+    entries = [(row, None) for row in (ranking.ordered if ranking else ())] + reasons
+    for row, reason in entries:
+        score = scores.get(id(row))
+        records.append(
+            CandidateExplanation(
+                day,
+                _consumer_symbol(row["symbol"]),
+                row["listing_date"],
+                row["maturity_date"],
+                row.get("open_interest"),
+                row.get("volume"),
+                row.get("close"),
+                score,
+                orders.get(id(row)),
+                reason,
+                tie_score is not None
+                and score == tie_score
+                and sum(v == tie_score for v in scores.values()) > 1,
+                row is trace.winner,
+            )
+        )
+    records.sort(key=lambda c: (c.maturity_date, c.contract))
+    return records
 
 
 class FuturesUniverseFilter:
@@ -164,8 +301,43 @@ class FuturesUniverseFilter:
         instance: str,
         config: dict[str, Any],
     ) -> Resolved | NormalNull | DataError:
-        def error(cause: str) -> DataError:
-            return DataError(day, instance, selector, cause)
+        return self._evaluate(day, previous_day, admitted_inputs, selector, instance, config)[0]
+
+    def explain_window(
+        self,
+        sessions: Iterable[tuple[date, date, dict[str, Any]]],
+        selector: str,
+        instance: str,
+        config: dict[str, Any],
+    ) -> WindowExplanation:
+        """Explain each session from inputs the caller already admitted.
+
+        Runs the same evaluation as ``resolve`` and reads only the supplied
+        inputs; a rejected session reports ``resolve``'s cause and the others continue.
+        """
+        explained = []
+        candidates = []
+        for day, previous_day, admitted_inputs in sessions:
+            result, trace = self._evaluate(
+                day, previous_day, admitted_inputs, selector, instance, config
+            )
+            explained.append(_session_explanation(day, previous_day, result))
+            candidates += _candidate_records(day, trace)
+        return WindowExplanation(tuple(explained), tuple(candidates))
+
+    def _evaluate(
+        self,
+        day: date,
+        previous_day: date,
+        admitted_inputs: dict[str, Any],
+        selector: str,
+        instance: str,
+        config: dict[str, Any],
+    ) -> tuple[Resolved | NormalNull | DataError, _Trace]:
+        trace = _Trace()
+
+        def error(cause: str) -> tuple[DataError, _Trace]:
+            return DataError(day, instance, selector, cause), _Trace()
 
         try:
             product, marker, rank = parse_selector(selector)
@@ -222,6 +394,8 @@ class FuturesUniverseFilter:
             seen[physical] = row
             if active(listing, maturity, previous_day, day):
                 candidates.append(row)
+            else:
+                trace.inactive.append(row)
         cells = frozenset(
             CoverageCell("contract-observation", previous_day, row["symbol"]) for row in candidates
         )
@@ -254,10 +428,14 @@ class FuturesUniverseFilter:
             if index >= len(calendar):
                 if any(row["maturity_date"] > calendar[-1] for row in candidates):
                     return error("insufficient trading calendar")
+                trace.session_cut.extend(candidates)
                 candidates = []
                 identities += ("calendar_end:" + calendar[-1].isoformat(),)
             else:
                 minimum = calendar[index]
+                trace.session_cut.extend(
+                    row for row in candidates if row["maturity_date"] < minimum
+                )
                 candidates = [row for row in candidates if row["maturity_date"] >= minimum]
                 identities += ("minimum_expiry:" + minimum.isoformat(),)
         receipt = Receipt(
@@ -300,20 +478,26 @@ class FuturesUniverseFilter:
                 row[field] = value
             eligible.append(row)
         try:
-            near = select(eligible, day, "@", 1, config)
-            if near is None:
-                return NormalNull("no eligible contracts", receipt)
+            near_ranking = rank_candidates(eligible, day, "@", 1, config)
+            trace.ranking = near_ranking
+            if pick(near_ranking, 1) is None:
+                return NormalNull("no eligible contracts", receipt), trace
+            near = near_ranking.ordered[0]
             if rule == "@2" and "target_days" in config:
                 options = dict(config, min_gap_days=max(1, config.get("min_gap_days", 1)))
-                winner = select(eligible, day, "@", 1, options, near["maturity_date"])
-                if winner is None:
-                    return NormalNull("no contract in target maturity range", receipt)
+                trace.ranking = rank_candidates(
+                    eligible, day, "@", 1, options, near["maturity_date"]
+                )
+                trace.winner = pick(trace.ranking, 1)
+                if trace.winner is None:
+                    return NormalNull("no contract in target maturity range", receipt), trace
             else:
-                winner = select(eligible, day, marker, rank, config)
-                if winner is None:
-                    return NormalNull("requested rank unavailable", receipt)
+                trace.ranking = rank_candidates(eligible, day, marker, rank, config)
+                trace.winner = pick(trace.ranking, rank)
+                if trace.winner is None:
+                    return NormalNull("requested rank unavailable", receipt), trace
         except ValueError:
             return error("invalid ranking inputs")
         except ArithmeticError:
             return error("invalid ranking inputs")
-        return Resolved(_consumer_symbol(winner["symbol"]), receipt)
+        return Resolved(_consumer_symbol(trace.winner["symbol"]), receipt), trace

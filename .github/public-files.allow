@@ -180,6 +180,7 @@ tests/test_row_registration.py
 tests/test_row_store.py
 tests/test_schema_gate.py
 tests/test_selection_contract.py
+tests/test_selection_explain.py
 tests/test_shared_schemas.py
 tests/test_streaming.py
 tests/test_strict_local_no_live_client.py
