@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -111,17 +110,6 @@ def _export_registration(
     return _registration(provider_id or doc["provider"], record, admitted, demand)
 
 
-def _ordered_revisions(revisions: list[Any], capability: str) -> list[Any]:
-    ordered: list[tuple[datetime, int, Any]] = []
-    for index, scoped in enumerate(revisions):
-        stream: Stream[Any, Any] = open_stream((scoped,), capability)
-        with closing(stream):
-            stamp = stream.peek()
-        if stamp is not None:
-            ordered.append((stamp, index, scoped))
-    return [scoped for _, _, scoped in sorted(ordered, key=lambda item: (item[0], item[1]))]
-
-
 def open_export(
     manifest: Mapping[str, Any] | str | Path, *, work_dir: Path | None = None
 ) -> Stream[Any, Any]:
@@ -142,7 +130,7 @@ def open_export(
                 persist_manifest=False,
             )
         revisions.extend(result.revisions)
-    return open_stream(_ordered_revisions(revisions, doc["capability"]), doc["capability"])
+    return open_stream(revisions, doc["capability"])
 
 
 def _revision_registration(

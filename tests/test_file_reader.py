@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import deepcopy
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from test_export import calendar_provider, make_row_provider, providers_map
@@ -307,3 +307,73 @@ def test_overlapping_chunk_demand_is_refused_before_stream_construction(tmp_path
 
     with pytest.raises(ValueError, match="duplicate export demand cell"):
         open_export(manifest)
+
+
+def test_superseded_scopes_merge_by_event_time_through_file_reader(tmp_path):
+    from test_field_gap_review_regressions import _spot_registration
+
+    days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+    symbols = ("AAA", "BBB")
+    base_stamp = datetime(2024, 1, 2, 9, 30, tzinfo=UTC)
+    cells = [CoverageCell("spot-bar", day, symbol) for day in days for symbol in symbols]
+    gap_cells = {
+        CoverageCell("spot-bar", days[1], "AAA"),
+        CoverageCell("spot-bar", days[2], "AAA"),
+    }
+    calls = []
+
+    def fetch(requested):
+        calls.append(frozenset(requested))
+        rows = []
+        for cell in sorted(requested, key=lambda c: (c.day, c.symbol or "")):
+            stamp = base_stamp + timedelta(days=(cell.day - days[0]).days)
+            row = {
+                "day": cell.day.isoformat(),
+                "symbol": cell.symbol,
+                "timestamp": stamp,
+                "known_at": stamp,
+                "open": 10.0,
+                "high": 11.0,
+                "low": 9.0,
+                "close": 10.5,
+                "volume": 5.0,
+            }
+            if len(calls) == 1 and cell in gap_cells:
+                row["close"] = None
+                row["missing"] = ["close"]
+            rows.append(row)
+        return rows
+
+    registration = _spot_registration("reader-supersession", fetch)
+    cold = select_preflight(
+        cells,
+        [registration.provider_id],
+        {registration.provider_id: registration},
+        work_dir=tmp_path / "supersession-work",
+        cache_dir=tmp_path / "supersession-cache",
+    )[1]
+    assert cold.manifest["status"] == "success"
+    assert cold.manifest["superseded_revisions"]
+    window = {"start": "2024-01-02", "end": "2024-01-04"}
+    manifest = {
+        "status": "complete",
+        "provider": registration.provider_id,
+        "capability": "spot-bar",
+        "expected_chunks": [window],
+        "chunks": [{**cold.manifest, "window": window}],
+    }
+
+    stream = open_export(manifest, work_dir=tmp_path / "supersession-reader")
+    rows = []
+    stamps = []
+    with closing(stream):
+        while (stamp := stream.peek()) is not None:
+            stamps.append(stamp)
+            rows.append(stream.next())
+
+    assert len(rows) == 6
+    assert {(str(row["day"]), row["symbol"]) for row in rows} == {
+        (day.isoformat(), symbol) for day in days for symbol in symbols
+    }
+    assert all(not row.get("missing") for row in rows)
+    assert stamps == sorted(stamps)
