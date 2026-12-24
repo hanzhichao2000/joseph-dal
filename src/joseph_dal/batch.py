@@ -31,6 +31,7 @@ from joseph_dal.capability_ids import (
     LEGACY_EXPLICIT_MINUTE_IDS,
     LEGACY_MINUTE_INTERVALS,
 )
+from joseph_dal.counters import CounterSink, source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
     DalHostError,
@@ -871,101 +872,146 @@ def select_preflight(
     if replacement != capability:
         raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     last_gap = requested
-    for provider_id in provider_ids:
-        registration = providers[provider_id]
-        declaration = registration.capabilities.get(capability)
-        if declaration is None:
-            continue
-        if (
-            getattr(registration.provider, "requires_expected_record", False)
-            and expected_record is None
-        ):
-            raise ValueError("provider requires a caller expected record")
-        policy = policies[provider_id]
-        if not policy.effective:
-            row_spec = getattr(registration.provider, "row_spec", None)
-            if getattr(registration.provider, "published_only", False):
-                raise ProviderDiscoveryError(
-                    f"provider {provider_id!r} is published-only and cannot resolve cache=False "
-                    f"from {policy.source}"
-                )
-            if (row_spec is None and not registration.memory_batch) or registration.transports == (
-                "file",
-            ):
-                raise ProviderDiscoveryError(
-                    f"provider {provider_id!r} resolves cache=False from {policy.source} "
-                    "but is not a live row provider"
-                )
-            from joseph_dal.row_registration import RowMemorySource
+    last_manifest: dict[str, Any] | None = None
+    saw_source_call = False
 
-            if registration.memory_batch:
-                settings = dict((provider_settings or {}).get(provider_id, {}))
-                settings.pop("cache", None)
-                source_rows = registration.memory_source(capability, settings)
-            else:
-                assert row_spec is not None
-                source_rows = RowMemorySource(
-                    row_spec,
-                    declaration,
-                    registration.provider.row_conditional_fields,
-                    registration.provider.row_covered_empty,
-                    registration.provider.row_optional_pit_fields,
-                    registration.provider.row_schema_fields,
+    def aggregate_source_summary(
+        sink: CounterSink, host_dispatched: bool = False
+    ) -> dict[str, Any]:
+        proven_zero = (
+            sink.attempts == 0
+            and sink.live_client_constructions == 0
+            and not saw_source_call
+            and not host_dispatched
+        )
+        return sink.summary(measured=True) if proven_zero else sink.summary()
+
+    with source_counter_scope() as sink:
+        for provider_id in provider_ids:
+            registration = providers[provider_id]
+            declaration = registration.capabilities.get(capability)
+            if declaration is None:
+                continue
+            if (
+                getattr(registration.provider, "requires_expected_record", False)
+                and expected_record is None
+            ):
+                raise ValueError("provider requires a caller expected record")
+            policy = policies[provider_id]
+            if not policy.effective:
+                row_spec = getattr(registration.provider, "row_spec", None)
+                if getattr(registration.provider, "published_only", False):
+                    raise ProviderDiscoveryError(
+                        f"provider {provider_id!r} is published-only and cannot resolve cache=False "
+                        f"from {policy.source}"
+                    )
+                if (row_spec is None and not registration.memory_batch) or (
+                    registration.transports == ("file",)
+                ):
+                    raise ProviderDiscoveryError(
+                        f"provider {provider_id!r} resolves cache=False from {policy.source} "
+                        "but is not a live row provider"
+                    )
+                from joseph_dal.row_registration import RowMemorySource
+
+                if registration.memory_batch:
+                    settings = dict((provider_settings or {}).get(provider_id, {}))
+                    settings.pop("cache", None)
+                    source_rows = registration.memory_source(capability, settings)
+                else:
+                    assert row_spec is not None
+                    source_rows = RowMemorySource(
+                        row_spec,
+                        declaration,
+                        registration.provider.row_conditional_fields,
+                        registration.provider.row_covered_empty,
+                        registration.provider.row_optional_pit_fields,
+                        registration.provider.row_schema_fields,
+                    )
+                saw_source_call = True
+                try:
+                    with source_counter_scope() as memory_sink:
+                        admitted = admit_memory(requested, source_rows)
+                        admitted.manifest["source_counters"] = memory_sink.summary()
+                except GapError as exc:
+                    last_gap = exc.gaps
+                    continue
+                admitted.manifest["cache"] = policy.provenance()
+                admitted.manifest["source_counters"] = aggregate_source_summary(sink)
+                return provider_id, admitted
+            provider_cache = None
+            if cache_dir is not None:
+                provider_cache = (
+                    cache_dir / f"provider-{sha256(provider_id.encode('ascii')).hexdigest()}"
                 )
+                _check_cache_namespace(provider_cache)
+            source = _BatchSource(
+                registration,
+                declaration,
+                read_policy,
+                work_dir,
+                provider_cache or work_dir,
+                on_gap="reject"
+                if provider_cache is not None
+                and (allow_partial or getattr(registration.provider, "published_only", False))
+                else "dispatch",
+            )
+            source._check_offline_methods(cached=provider_cache is not None)
+            spec = SourceSpec(source, revisions=revisions, manifest=manifest)
             try:
-                admitted = admit_memory(requested, source_rows)
+                result = (
+                    _cached_preflight(
+                        requested,
+                        spec,
+                        provider_cache,
+                        allow_partial=allow_partial,
+                        persist_manifest=persist_manifest,
+                        expected_record=expected_record,
+                        cache_provenance=policy.provenance(),
+                    )
+                    if provider_cache is not None
+                    else _preflight(
+                        requested,
+                        spec,
+                        persist_manifest=persist_manifest,
+                        expected_record=expected_record,
+                        cache_provenance=policy.provenance(),
+                    )
+                )
             except GapError as exc:
+                exc_manifest = exc.manifest
+                if exc_manifest is not None and (
+                    exc_manifest.get("host_counters", {}).get("dispatch_attempts", 0) > 0
+                ):
+                    saw_source_call = True
+                if isinstance(exc_manifest, dict):
+                    last_manifest = exc_manifest
+                    exc_manifest["source_counters"] = aggregate_source_summary(sink)
+                if pinned:
+                    raise
                 last_gap = exc.gaps
                 continue
-            admitted.manifest["cache"] = policy.provenance()
-            return provider_id, admitted
-        provider_cache = None
-        if cache_dir is not None:
-            provider_cache = (
-                cache_dir / f"provider-{sha256(provider_id.encode('ascii')).hexdigest()}"
+            except UnsupportedDemand:
+                if pinned:
+                    raise
+                continue
+            result.manifest["source_counters"] = aggregate_source_summary(
+                sink,
+                result.manifest.get("host_counters", {}).get("dispatch_attempts", 0) > 0,
             )
-            _check_cache_namespace(provider_cache)
-        source = _BatchSource(
-            registration,
-            declaration,
-            read_policy,
-            work_dir,
-            provider_cache or work_dir,
-            on_gap="reject"
-            if provider_cache is not None
-            and (allow_partial or getattr(registration.provider, "published_only", False))
-            else "dispatch",
+            return provider_id, result
+        final_manifest: dict[str, Any] = (
+            dict(last_manifest)
+            if last_manifest is not None
+            else {
+                "status": "failure",
+                "capability_id": capability,
+                "read_policy": read_policy,
+                "host_counters": {},
+            }
         )
-        source._check_offline_methods(cached=provider_cache is not None)
-        spec = SourceSpec(source, revisions=revisions, manifest=manifest)
-        try:
-            result = (
-                _cached_preflight(
-                    requested,
-                    spec,
-                    provider_cache,
-                    allow_partial=allow_partial,
-                    persist_manifest=persist_manifest,
-                    expected_record=expected_record,
-                    cache_provenance=policy.provenance(),
-                )
-                if provider_cache is not None
-                else _preflight(
-                    requested,
-                    spec,
-                    persist_manifest=persist_manifest,
-                    expected_record=expected_record,
-                    cache_provenance=policy.provenance(),
-                )
-            )
-        except GapError as exc:
-            if pinned:
-                raise
-            last_gap = exc.gaps
-            continue
-        except UnsupportedDemand:
-            if pinned:
-                raise
-            continue
-        return provider_id, result
-    raise GapError(last_gap)
+        final_manifest["status"] = "failure"
+        final_manifest["source_counters"] = aggregate_source_summary(sink)
+        error = GapError(last_gap)
+        error.manifest = final_manifest
+        raise error

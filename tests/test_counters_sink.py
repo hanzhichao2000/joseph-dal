@@ -1,0 +1,229 @@
+import json
+from datetime import date
+
+import pytest
+
+from joseph_dal.batch import _BatchSource, select_preflight
+from joseph_dal.counters import report_live_client_construction, report_transport_attempt
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.preflight import GapError, SourceSpec, _preflight
+from joseph_dal.row_provider import CapabilitySchema, RowProviderSpec, SchemaRegistry
+from joseph_dal.row_registration import register_row_provider
+
+CELL_A = CoverageCell("spot-bar", date(2024, 1, 2), "AAA")
+CELL_B = CoverageCell("spot-bar", date(2024, 1, 3), "AAA")
+
+
+def _row(cell: CoverageCell) -> dict:
+    assert cell.day is not None
+    return {
+        "day": cell.day.isoformat(),
+        "symbol": cell.symbol,
+        "close": 10.0,
+        "amount": 100.0,
+        "known_at": cell.day.isoformat() + "T00:00:00+00:00",
+    }
+
+
+def _registration(fetch, provider_id: str = "fixture"):
+    registry = SchemaRegistry()
+    registry.register(
+        CapabilitySchema(
+            capability_id="spot-bar",
+            schema_version="1",
+            fields=("close", "amount"),
+            pit_fields=("close",),
+        )
+    )
+    spec = RowProviderSpec(
+        provider_id=provider_id,
+        capability_id="spot-bar",
+        fields=("close", "amount"),
+        pit_fields=("close",),
+        cell_key=lambda row: CoverageCell(
+            "spot-bar", date.fromisoformat(row["day"]), row["symbol"]
+        ),
+        fetch=fetch,
+    )
+    return register_row_provider(spec, registry=registry)
+
+
+def test_six_transport_attempts_report_six_calls_and_one_dispatch(tmp_path):
+    def fetch(cells):
+        report_live_client_construction()
+        report_transport_attempt("history", "ok", "initial", 4)
+        report_transport_attempt("history", "ok", "page", 4)
+        report_transport_attempt("reference", "failed", "page", 6)
+        report_transport_attempt("reference", "ok", "retry", 6)
+        report_transport_attempt("history", "failed", "initial", 2)
+        report_transport_attempt("history", "ok", "initial", 3)
+        return [_row(cell) for cell in cells]
+
+    providers = {"fixture": _registration(fetch)}
+    _, result = select_preflight(
+        [CELL_A, CELL_B],
+        ["fixture"],
+        providers,
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+    )
+
+    assert result.manifest["status"] == "success"
+    source = result.manifest["source_counters"]
+    assert source["attempts"] == 6
+    assert source["by_outcome"] == {"ok": 4, "failed": 2}
+    assert source["by_endpoint"] == {"history": 4, "reference": 2}
+    assert source["pages"] == 2
+    assert source["retries"] == 1
+    assert source["initial"] == 3
+    assert "failures" not in source
+    assert source["batch_sizes"] == {"min": 2, "max": 6, "sum": 25}
+    assert source["live_client_constructions"] == 1
+    assert source["measured"] is True
+
+    host = result.manifest["host_counters"]
+    assert host["dispatch_attempts"] == 1
+    assert host["dispatch_successes"] == 1
+    assert "dispatch_attempts" not in source
+    assert "dispatch_successes" not in source
+    persisted = json.loads((tmp_path / "work" / "manifest.json").read_text())
+    assert persisted["source_counters"] == source
+
+
+def test_uninstrumented_provider_is_unmeasured_not_zero_calls(tmp_path):
+    def fetch(cells):
+        return [_row(cell) for cell in cells]
+
+    providers = {"fixture": _registration(fetch)}
+    _, result = select_preflight(
+        [CELL_A],
+        ["fixture"],
+        providers,
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+    )
+
+    source = result.manifest["source_counters"]
+    assert source["measured"] is False
+    assert source["attempts"] == 0
+    assert source["by_outcome"] == {"ok": 0, "failed": 0}
+    assert source["by_endpoint"] == {}
+    assert source["live_client_constructions"] == 0
+    assert result.manifest["host_counters"]["dispatch_attempts"] == 1
+    assert result.manifest["host_counters"]["dispatch_successes"] == 1
+
+
+def test_gap_error_manifest_carries_source_counters(tmp_path):
+    def fetch(cells):
+        report_transport_attempt("history", "ok", "initial", 1)
+        first = min(cells, key=lambda cell: (cell.day, cell.symbol or ""))
+        return [_row(first)]
+
+    registration = _registration(fetch)
+    work = tmp_path / "work"
+    source = _BatchSource(
+        registration,
+        registration.capabilities["spot-bar"],
+        "local_first",
+        work,
+        tmp_path / "target",
+    )
+    with pytest.raises(GapError) as caught:
+        _preflight([CELL_A, CELL_B], SourceSpec(source))
+
+    manifest = caught.value.manifest
+    assert manifest["status"] == "failure"
+    assert manifest["source_counters"]["attempts"] == 1
+    assert manifest["source_counters"]["measured"] is True
+    assert manifest["host_counters"]["dispatch_successes"] == 1
+    persisted = json.loads((work / "manifest.json").read_text())
+    assert persisted["source_counters"] == manifest["source_counters"]
+
+
+def test_select_preflight_fallback_preserves_earlier_provider_attempts(tmp_path):
+    def failing_fetch(cells):
+        report_transport_attempt("history", "ok", "initial", 2)
+        report_transport_attempt("history", "failed", "retry", 2)
+        report_transport_attempt("reference", "ok", "page", 1)
+        first = min(cells, key=lambda cell: (cell.day, cell.symbol or ""))
+        return [_row(first)]
+
+    def succeeding_fetch(cells):
+        return [_row(cell) for cell in cells]
+
+    providers = {
+        "p1": _registration(failing_fetch, "p1"),
+        "p2": _registration(succeeding_fetch, "p2"),
+    }
+    provider_id, result = select_preflight(
+        [CELL_A, CELL_B],
+        ["p1", "p2"],
+        providers,
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+    )
+
+    assert provider_id == "p2"
+    assert result.manifest["status"] == "success"
+    source = result.manifest["source_counters"]
+    assert source["attempts"] == 3
+    assert source["measured"] is True
+    assert source["by_outcome"] == {"ok": 2, "failed": 1}
+    assert source["by_endpoint"] == {"history": 2, "reference": 1}
+    assert result.manifest["host_counters"]["dispatch_successes"] == 1
+
+
+def test_select_preflight_all_providers_fail_attaches_aggregated_counters(tmp_path):
+    def failing_fetch(count: int, label: str):
+        def fetch(cells):
+            for _ in range(count):
+                report_transport_attempt(label, "ok", "initial", 3)
+            first = min(cells, key=lambda cell: (cell.day, cell.symbol or ""))
+            return [_row(first)]
+
+        return fetch
+
+    providers = {
+        "p1": _registration(failing_fetch(3, "history"), "p1"),
+        "p2": _registration(failing_fetch(2, "reference"), "p2"),
+    }
+    with pytest.raises(GapError) as caught:
+        select_preflight(
+            [CELL_A, CELL_B],
+            ["p1", "p2"],
+            providers,
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+        )
+
+    manifest = caught.value.manifest
+    assert manifest["status"] == "failure"
+    source = manifest["source_counters"]
+    assert source["attempts"] == 5
+    assert source["measured"] is True
+    assert source["by_endpoint"] == {"history": 3, "reference": 2}
+
+
+def test_uncached_memory_source_reports_source_counters(tmp_path):
+    def fetch(cells):
+        report_transport_attempt("history", "ok", "initial", 2)
+        report_transport_attempt("history", "failed", "retry", 2)
+        report_transport_attempt("history", "ok", "retry", 2)
+        return [_row(cell) for cell in cells]
+
+    registration = _registration(fetch)
+    _, result = select_preflight(
+        [CELL_A, CELL_B],
+        ["fixture"],
+        {"fixture": registration},
+        work_dir=tmp_path / "work",
+        provider_settings={"fixture": {"cache": False}},
+    )
+
+    source = result.manifest["source_counters"]
+    assert source["attempts"] == 3
+    assert source["measured"] is True
+    assert source["by_outcome"] == {"ok": 2, "failed": 1}
+    assert source["retries"] == 2
+    assert source["by_endpoint"] == {"history": 3}
+    assert source["batch_sizes"] == {"min": 2, "max": 2, "sum": 6}

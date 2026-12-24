@@ -194,6 +194,7 @@ def admit_memory(demand: Iterable[CoverageCell], source: MemorySource) -> Memory
         "availability": availability,
         "demand": _cells(scope),
         "host_counters": {},
+        "source_counters": {},
         "nested_live_transport": None,
         "strict_local_zero_host_live": None,
         "strict_local_zero_live": None,

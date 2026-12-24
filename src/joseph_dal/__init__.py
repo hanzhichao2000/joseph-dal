@@ -39,6 +39,7 @@ from joseph_dal.capability_ids import (
     SPOT_BAR_MINUTE,
     TRADING_CALENDAR,
 )
+from joseph_dal.counters import report_live_client_construction, report_transport_attempt
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.daily_inputs import DailyObservation, DailyReport, prepare_daily
 from joseph_dal.demand import DailyInput, DailyPlan, DailyWindow, MarketException, plan_daily
@@ -182,6 +183,8 @@ __all__ = [
     "prepare_daily",
     "publish_revision",
     "replay_local",
+    "report_live_client_construction",
+    "report_transport_attempt",
     "resolve_authority",
     "resolve_cache_root",
     "resolve_capability_id",

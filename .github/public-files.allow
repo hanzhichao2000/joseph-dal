@@ -57,6 +57,7 @@ src/joseph_dal/batch.py
 src/joseph_dal/cache_policy.py
 src/joseph_dal/capability_ids.py
 src/joseph_dal/cli.py
+src/joseph_dal/counters.py
 src/joseph_dal/coverage.py
 src/joseph_dal/daily.py
 src/joseph_dal/daily_inputs.py
@@ -130,6 +131,7 @@ tests/test_cnequity_publish.py
 tests/test_configured_offline_session.py
 tests/test_consumer_smoke.py
 tests/test_corporate_action.py
+tests/test_counters_sink.py
 tests/test_daily_inputs.py
 tests/test_daily_plugins.py
 tests/test_daily_query.py
@@ -180,6 +182,7 @@ tests/test_schema_gate.py
 tests/test_selection_contract.py
 tests/test_shared_schemas.py
 tests/test_streaming.py
+tests/test_strict_local_no_live_client.py
 tests/test_transport.py
 tests/test_universe_cost_provider_contract.py
 tests/test_universe_filter.py
