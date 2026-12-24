@@ -1253,8 +1253,9 @@ def missing_required_fields(
 ) -> tuple[str, ...]:
     """Required schema fields absent or named missing on one row, in schema order.
 
-    ``supplied_fields`` bounds the fields this reader supplies; ``None`` checks all
-    schema-required fields. Absent keys and ``None`` or NaN values count as absent.
+    File-preflight helper bounding fields by ``supplied_fields`` (``None`` checks all
+    schema-required fields); absent keys and ``None`` or NaN values count as absent.
+    Uncached memory admission does not apply this check and keeps ``missing`` rows.
     """
     required = set(schema.required_fields)
     if supplied_fields is not None:

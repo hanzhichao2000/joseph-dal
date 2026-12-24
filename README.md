@@ -552,10 +552,15 @@ atomically written even when gaps remain or preflight fails, with status `partia
 writes no manifest file. Field coverage is evaluated from persisted row values and
 `missing` diagnostics against schema-required fields (schema fields minus
 `optional_fields` and `conditional_fields`) for the fields a reader supplies; optional
-and conditional absences are not field gaps. Field-gap row reads decode `iter_rows` on DAL row-store providers; custom non-`row_spec` decoders are not streamed during preflight. Missing required fields (including
-`amount` when the reader supplies it) or a missing physical contract from a declared
-per-day contract set (`demanded_contracts` or `contracts_by_day` on the provider) are
-field gaps even when `CoverageCell` coverage already holds.
+and conditional absences are not field gaps. Required-field preflight enforcement applies to
+file publish/cache admissions over supplied reader fields: non-pinned automatic candidates use
+the existing scoped decoder (always closed) for row-store and custom streaming decoders, while
+`trading-calendar` session flags stay governed by calendar planning. Custom non-`row_spec`
+decoders are never streamed on explicit pins. Uncached memory admission is unchanged: it performs
+no publish or re-query and returns row-level `missing` diagnostics for consumer exclusion. Missing
+required fields (including `amount` when the reader supplies it) or a missing physical contract
+from a declared per-day contract set (`demanded_contracts` or `contracts_by_day` on the provider)
+are field gaps even when `CoverageCell` coverage already holds.
 
 Field-gap outcomes by admission mode:
 
@@ -578,10 +583,10 @@ Field-gap outcomes by admission mode:
   reported scopes, added to `result.gaps` / manifest `gaps`, listed in `field_gaps`, and
   reported with status `partial`, so callers requiring those cells fail at admission.
 - Original explicit-pin readback through `preflight()` (`SourceSpec(revisions=...)` with
-  non-`strict_local`, `on_gap="dispatch"`, `persist_manifest` caller-chosen) returns the
-  pinned revision's original rows for readback without fetching or applying the sidecar,
-  and reports non-complete status `partial` with `field_gaps` populated. Replay and
-  admission never treat that manifest as a complete receipt.
+  non-`strict_local`, `on_gap="dispatch"`, `persist_manifest` caller-chosen) keeps the pinned
+  revision's original rows in `revisions` for readback without fetching or applying the sidecar,
+  and reports non-complete status `partial` with field-gap cells in both `result.gaps` and
+  manifest `gaps` and details in `field_gaps`. Replay rejects it (`status != "success"`).
 
 Unresolved `GapError` carries a JSON-serializable `payload` (`missing_cells`, `field_gaps`,
 `passes`, `pass_counts`, `source`, `source_counters`, `host_counters`) consistent with

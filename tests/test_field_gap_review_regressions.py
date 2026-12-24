@@ -53,7 +53,7 @@ def _spot_registration(provider_id="rev-fixture", fetch=None, source_identity=No
     return register_row_provider(spec, registry=default_registry(), transports=("file",))
 
 
-def _future_row(contract, product="CFFEX.IF", *, settle=10.5, missing_settle=False):
+def _future_row(contract, product="CFFEX.IF", *, settle=10.5, close=10.8, missing_settle=False):
     row = {
         "day": DAY1.isoformat(),
         "symbol": contract,
@@ -63,7 +63,7 @@ def _future_row(contract, product="CFFEX.IF", *, settle=10.5, missing_settle=Fal
         "open": 10.0,
         "high": 11.0,
         "low": 9.5,
-        "close": 10.8,
+        "close": close,
         "volume": 12.0,
         "open_interest": 50.0,
         "settle": settle,
@@ -671,3 +671,334 @@ def test_partial_admission_with_required_demands_fails_at_admission_without_fetc
         )
     assert isinstance(caught.value.__cause__, GapError)
     assert caught.value.__cause__.gaps == {c1}
+
+
+def test_read_only_pin_partial_populates_gaps_and_replay_rejects(tmp_path):
+    cell = CoverageCell("spot-bar", DAY1, "AAA")
+    reg = _spot_registration(
+        "rb-gaps", lambda cells: [_spot_row(DAY1, close=None, missing_close=True)]
+    )
+    pub = tmp_path / "rb-gaps-pub"
+    pub.mkdir()
+    root = next(iter(reg.provider().acquire(frozenset({cell}), target_dir=pub)))
+    result = preflight({cell}, SourceSpec(reg.provider, revisions=(root,)), persist_manifest=False)
+    assert result.manifest["status"] == "partial"
+    assert result.gaps == {cell}
+    assert result.manifest["gaps"] == [
+        {"capability_id": "spot-bar", "day": DAY1.isoformat(), "symbol": "AAA"}
+    ]
+    assert result.manifest["field_gaps"]
+    rows = _drain(reg.provider, result.revisions, "spot-bar")
+    assert len(rows) == 1 and rows[0]["close"] is None
+    with pytest.raises(ValueError, match="invalid replay manifest"):
+        preflight(
+            {cell},
+            SourceSpec(reg.provider, manifest=result.manifest),
+            persist_manifest=False,
+        )
+
+
+def _product_inner(provider_id, fetch):
+    fields = tuple(
+        name
+        for name in CONTRACT_DAY.fields
+        if name not in ("listing_date", "maturity_date", "multiplier", "margin_rate")
+    )
+    spec = RowProviderSpec(
+        provider_id=provider_id,
+        capability_id="future-bar",
+        fields=fields,
+        pit_fields=(),
+        cell_key=lambda row: CoverageCell(
+            "future-bar", date.fromisoformat(row["day"]), row["product"]
+        ),
+        fetch=fetch,
+        source_identity="multi-root-source",
+    )
+    return register_row_provider(spec, registry=default_registry())
+
+
+class _TwoRootOuter:
+    def __init__(self, work_dir: Path, target_dir: Path, plan):
+        self.provider_id = "multi-root-outer"
+        self.work_dir = work_dir
+        self.target_dir = target_dir
+        self.read_policy = "local_first"
+        self.on_gap = "dispatch"
+        self.receipt_name = "receipt.json"
+        self.schema_version = "1"
+        self.closed_week_before = staticmethod(lambda: date(2024, 1, 8))
+        self._plan = plan
+        self.calls = []
+        inner = _product_inner("multi-root-inner", lambda cells: [])
+        self.source = inner.provider.source
+        self.row_spec = inner.provider.row_spec
+        self.compatible = inner.provider.compatible
+        self.coverage = inner.provider.coverage
+        self.iter_events = inner.provider.iter_events
+        self.iter_events_scoped = inner.provider.iter_events_scoped
+        self.closed_week_before = lambda: date(2024, 1, 8)
+
+    def acquire(self, gaps):
+        self.calls.append(frozenset(gaps))
+        return tuple(self._plan(len(self.calls), gaps, self.target_dir))
+
+
+def _two_root_plan(cells_mode):
+    def plan(call_no, gaps, target_dir):
+        if call_no == 1:
+            inner = _product_inner(
+                "mr-pass1",
+                lambda cells: [
+                    _future_row("A"),
+                    _future_row("B", settle=None, missing_settle=True),
+                ],
+            )
+        elif cells_mode == "recover" or call_no > 2:
+            inner = _product_inner(
+                "mr-pass2-good",
+                lambda cells: [_future_row("A"), _future_row("B")],
+            )
+            return list(inner.provider().acquire(gaps, target_dir=target_dir))
+        else:
+            inner1 = _product_inner(
+                "mr-pass2-a",
+                lambda cells: [_future_row("B", settle=None, missing_settle=True, close=2.0)],
+            )
+            inner2 = _product_inner(
+                "mr-pass2-b",
+                lambda cells: [_future_row("B", settle=None, missing_settle=True, close=3.0)],
+            )
+            roots1 = list(inner1.provider().acquire(frozenset(gaps), target_dir=target_dir))
+            roots2 = list(inner2.provider().acquire(frozenset(gaps), target_dir=target_dir))
+            return roots1 + roots2
+        return list(inner.provider().acquire(gaps, target_dir=target_dir))
+
+    return plan
+
+
+def test_multi_root_failed_pass2_new_process_never_overlap_conflicts(tmp_path):
+    import subprocess
+    import sys
+
+    ns = tmp_path / "cache" / "ns"
+    ns.mkdir(parents=True)
+    cell = CoverageCell("future-bar", DAY1, "CFFEX.IF")
+    outer = _TwoRootOuter(tmp_path / "w1", ns, _two_root_plan("fail-pass2"))
+    with pytest.raises(GapError):
+        _preflight({cell}, SourceSpec(outer), cache_dir=ns, persist_manifest=False)
+    roots = [p for p in ns.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    assert len(roots) >= 3
+
+    script = tmp_path / "child_multi.py"
+    script.write_text(_CHILD_MULTI_SCRIPT, encoding="utf-8")
+    for mode in ("recover", "still_partial"):
+        case_ns = tmp_path / f"case-{mode}" / "ns"
+        shutil.copytree(ns, case_ns)
+        completed = subprocess.run(
+            [sys.executable, str(script), str(case_ns), mode],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert "overlap conflict" not in (completed.stdout + completed.stderr)
+        summary = json.loads(completed.stdout.strip().splitlines()[-1])
+        if mode == "recover":
+            assert summary.get("status") == "success", summary
+            assert summary.get("contracts") == ["A", "B"], summary
+        else:
+            assert summary.get("failed_with_gap") is True, summary
+
+
+_CHILD_MULTI_SCRIPT = r"""
+import json
+import sys
+from datetime import date
+from pathlib import Path
+
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.preflight import GapError, SourceSpec, _preflight
+from joseph_dal.row_provider import RowProviderSpec
+from joseph_dal.row_registration import register_row_provider
+from joseph_dal.schemas import CONTRACT_DAY, default_registry
+from joseph_dal.streaming import open_stream
+
+ns = Path(sys.argv[1])
+mode = sys.argv[2]
+
+def make_row(contract, close=10.8, missing=False):
+    row = {
+        "day": "2024-01-02", "symbol": contract, "product": "CFFEX.IF",
+        "timestamp": "2024-01-02T07:00:00+00:00", "known_at": "2024-01-02T07:00:00+00:00",
+        "open": 10.0, "high": 11.0, "low": 9.5, "close": close, "volume": 12.0,
+        "open_interest": 50.0, "settle": 10.5, "amount": 120.0,
+        "amount_basis": "vendor_reported", "amount_derived_from": None,
+        "amount_estimator": None, "amount_estimator_version": None, "amount_exact": None,
+    }
+    if missing:
+        row["settle"] = None
+        row["missing"] = ["settle"]
+    return row
+
+fields = tuple(n for n in CONTRACT_DAY.fields if n not in ("listing_date", "maturity_date", "multiplier", "margin_rate"))
+
+def inner_reg(pid, fn):
+    spec = RowProviderSpec(
+        pid, "future-bar", fields, (),
+        lambda row: CoverageCell("future-bar", date.fromisoformat(row["day"]), row["product"]),
+        fn, source_identity="multi-root-source",
+    )
+    return register_row_provider(spec, registry=default_registry())
+
+class Outer:
+    provider_id = "multi-root-outer"
+    schema_version = "1"
+    read_policy = "local_first"
+    on_gap = "dispatch"
+    receipt_name = "receipt.json"
+    closed_week_before = staticmethod(lambda: date(2024, 1, 8))
+    def __init__(self):
+        self.work_dir = ns.parent / "child-work"
+        base = inner_reg("multi-root-inner", lambda cells: [])
+        self.source = base.provider.source
+        self.row_spec = base.provider.row_spec
+        self.compatible = base.provider.compatible
+        self.coverage = base.provider.coverage
+        self.iter_events = base.provider.iter_events
+        self.iter_events_scoped = base.provider.iter_events_scoped
+        self.calls = 0
+    def acquire(self, gaps):
+        self.calls += 1
+        inner = inner_reg("child-pass", lambda cells: [
+            make_row("A"), make_row("B")
+        ] if mode == "recover" else [make_row("B", close=4.0, missing=True)])
+        return list(inner.provider().acquire(gaps, target_dir=ns))
+
+outer = Outer()
+cell = CoverageCell("future-bar", date(2024, 1, 2), "CFFEX.IF")
+try:
+    result = _preflight({cell}, SourceSpec(outer), cache_dir=ns, persist_manifest=False)
+except GapError as exc:
+    print(json.dumps({"failed_with_gap": True, "field_gaps": len(exc.payload.get("field_gaps", []))}))
+else:
+    stream = open_stream(result.revisions, "future-bar", outer)
+    symbols = []
+    try:
+        while True:
+            try:
+                symbols.append(stream.next()["symbol"])
+            except StopIteration:
+                break
+    finally:
+        stream.close()
+    print(json.dumps({"status": result.manifest["status"], "contracts": sorted(symbols)}))
+"""
+
+
+class _CustomStreamingProvider:
+    """Non-row_spec streaming provider backed by Parquet rows via a custom decoder."""
+
+    def __init__(self, cache_ns: Path, work_dir: Path, fetch):
+        self.provider_id = "custom-stream"
+        self.source = "custom-stream-source"
+        self.schema_version = "1"
+        self.read_policy = "local_first"
+        self.on_gap = "dispatch"
+        self.receipt_name = "receipt.json"
+        self.cache_ns = cache_ns
+        self.work_dir = work_dir
+        self.target_dir = cache_ns
+        self._inner = register_row_provider(
+            RowProviderSpec(
+                "custom-stream-inner",
+                "spot-bar",
+                ("open", "high", "low", "close", "volume"),
+                (),
+                lambda row: CoverageCell("spot-bar", date.fromisoformat(row["day"]), row["symbol"]),
+                fetch,
+                source_identity="custom-stream-source",
+            ),
+            registry=default_registry(),
+        )
+        self.inner_spec = self._inner.provider.row_spec
+        self.opened = []
+        self.closed = []
+
+    def closed_week_before(self):
+        return date(2024, 1, 8)
+
+    def compatible(self, revision):
+        return revision.record.source == self.source and revision.record.schema_version == "1"
+
+    def coverage(self, revision):
+        from joseph_dal.partitioned import read_partition_manifest
+        from joseph_dal.row_store import coverage_from_manifest
+
+        return coverage_from_manifest(
+            read_partition_manifest(revision), spec=self.inner_spec, schema_version="1"
+        )
+
+    def iter_events(self, revision, capability):
+        from joseph_dal.row_store import iter_rows
+
+        gen = iter_rows(revision, spec=self.inner_spec)
+        index = len(self.opened)
+        self.opened.append(index)
+        try:
+            yield from gen
+        finally:
+            gen.close()
+            self.closed.append(index)
+
+    def acquire(self, gaps):
+        roots = self._inner.provider().acquire(gaps, target_dir=self.target_dir)
+        return tuple(roots)
+
+
+def test_custom_streaming_non_row_spec_automatic_field_gap_modes(tmp_path):
+    cell = CoverageCell("spot-bar", DAY1, "AAA")
+
+    # Reject policy on weak cached custom rows: field_gaps reported, zero fetch.
+    fetch_calls = []
+
+    def weak_fetch(cells):
+        fetch_calls.append(cells)
+        return [_spot_row(cell.day, cell.symbol, close=None, missing_close=True) for cell in cells]
+
+    cache_ns = tmp_path / "c-ns"
+    cache_ns.mkdir()
+    prov = _CustomStreamingProvider(cache_ns, tmp_path / "w", weak_fetch)
+    roots = list(prov._inner.provider().acquire(frozenset({cell}), target_dir=cache_ns))
+    assert roots
+    fetch_calls.clear()
+
+    prov.on_gap = "reject"
+    with pytest.raises(GapError) as rej_exc:
+        _preflight({cell}, SourceSpec(prov), cache_dir=cache_ns, persist_manifest=False)
+    assert len(fetch_calls) == 0
+    assert any("close" in e["missing_fields"] for e in rej_exc.value.payload["field_gaps"])
+    assert prov.closed == prov.opened and prov.opened
+
+    # Dispatch allowed on non-pinned candidate: one bounded re-query then fail.
+    prov.on_gap = "dispatch"
+    with pytest.raises(GapError) as disp_exc:
+        _preflight({cell}, SourceSpec(prov), cache_dir=cache_ns, persist_manifest=False)
+    assert len(fetch_calls) == 1
+    assert disp_exc.value.payload["field_gaps"]
+
+    # allow_partial reports field gaps and noncomplete status.
+    partial = _preflight(
+        {cell}, SourceSpec(prov), cache_dir=cache_ns, allow_partial=True, persist_manifest=False
+    )
+    assert partial.manifest["status"] == "partial"
+    assert partial.manifest["field_gaps"]
+    assert sorted(prov.closed) == sorted(prov.opened)
+
+    # Explicit pin on custom non-row_spec decoder is NOT streamed during preflight.
+    prov.read_policy = "strict_local"
+    prov.opened.clear()
+    prov.closed.clear()
+    pinned = preflight({cell}, SourceSpec(prov, revisions=tuple(roots)), persist_manifest=False)
+    assert pinned.revisions
+    assert prov.opened == []

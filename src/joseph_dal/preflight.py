@@ -799,7 +799,7 @@ def _preflight(
         except AttributeError:
             row_spec_fields = None
     field_schema: CapabilitySchema | None = None
-    if row_spec_fields is not None:
+    if spec.capability_id != "trading-calendar":
         from joseph_dal.schemas import default_registry
 
         try:
@@ -956,7 +956,9 @@ def _preflight(
                         if isinstance(raw_missing, (list, tuple))
                         else []
                     )
-                    if is_current_schema and row_spec_fields is not None:
+                    if row_spec_fields is None:
+                        domain = set(missing_names)
+                    elif is_current_schema:
                         domain = {
                             name
                             for name in (*row_spec_fields, *row_dict)
@@ -1437,7 +1439,11 @@ def _preflight(
                         sink.end_dispatch()
                         manifest["pass_counts"] = dict(pass_counts)
 
-                if field_schema is not None and not dispatch_partial:
+                if (
+                    field_schema is not None
+                    and not dispatch_partial
+                    and (row_spec_fields is not None or not explicit_pin)
+                ):
                     covered_before = {cell for item in scoped for cell in item.scope} & requested
                     initial_scan = scan_field_rows(scoped, covered_before)
                     initial_entries = list(initial_scan.entries)
@@ -1514,6 +1520,7 @@ def _preflight(
                         pass2_items: list[Any] = []
                         pass2_rows: list[dict[str, Any]] = []
                         pass2_supported: list[bool] = []
+                        pass2_raw: list[tuple[Any, frozenset[CoverageCell]]] = []
                         replacement_by_cell: dict[CoverageCell, Any] = {}
                         pass2_assigned: set[CoverageCell] = set()
                         sink.begin_dispatch()
@@ -1559,6 +1566,8 @@ def _preflight(
                                     and value.cells & (requested - requery_cells)
                                 ):
                                     raise ValueError("acquired revision overlaps retained coverage")
+                                if value.supported and cells2:
+                                    pass2_raw.append((reader, frozenset(cells2)))
                                 cells2 = frozenset(cells2 - pass2_assigned)
                                 pass2_assigned.update(cells2)
                                 if cells2:
@@ -1666,10 +1675,9 @@ def _preflight(
                                 "superseded": superseded_set,
                                 "replacement_revision_id": replacement_id,
                             }
-                        for item in pass2_items:
-                            failed_scope = item.scope - resolved_cells
-                            failed_id = item.revision.record.revision_id
-                            for cell in failed_scope:
+                        for raw_reader, raw_pass2_cells in pass2_raw:
+                            failed_id = raw_reader.record.revision_id
+                            for cell in raw_pass2_cells - resolved_cells:
                                 if failed_id in prior_ids_by_cell.get(cell, set()):
                                     continue
                                 sidecar.non_serving.setdefault((cell, source_key), set()).add(
@@ -1727,6 +1735,7 @@ def _preflight(
                             )
                     elif read_only_pin and initial_gap_cells:
                         read_only_field_gaps = True
+                        remaining.update(initial_gap_cells)
             finally:
                 manifest["source_counters"] = sink.summary()
                 manifest["pass_counts"] = dict(pass_counts)
@@ -1740,7 +1749,7 @@ def _preflight(
             pending_request = None
             durable.outcome(run_id, "request", cast(Iterable[Cell], asked - remaining))
             journal = durable.events()
-        if remaining and not allow_partial:
+        if remaining and not allow_partial and not read_only_field_gaps:
             raise GapError(remaining, payload=make_gap_payload(remaining, manifest["field_gaps"]))
         if spec.read_policy == "strict_local":
             if not _strict_local_counts_valid(counters):
