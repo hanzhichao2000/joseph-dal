@@ -881,6 +881,8 @@ def select_preflight(
         raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
     last_gap = requested
     last_manifest: dict[str, Any] | None = None
+    last_failure_memory = False
+    file_manifest_persisted = False
     host_totals: dict[str, int] = {}
     persisted_snapshot: dict[str, Any] | None = None
 
@@ -952,11 +954,14 @@ def select_preflight(
                         admitted.manifest["source_counters"] = memory_sink.summary()
                 except GapError as exc:
                     last_gap = exc.gaps
+                    last_failure_memory = True
                     continue
                 admitted.manifest["cache"] = policy.provenance()
                 admitted.manifest["source_counters"] = sink.summary()
                 if host_totals:
                     admitted.manifest["host_counters"] = dict(host_totals)
+                if file_manifest_persisted and persist_manifest and work_dir is not None:
+                    _persist_work_manifest(work_dir, admitted.manifest)
                 return provider_id, admitted
             provider_cache = None
             if cache_dir is not None:
@@ -1003,7 +1008,10 @@ def select_preflight(
                     if persist_manifest and exc.manifest is not None
                     else None
                 )
+                if persisted_snapshot is not None:
+                    file_manifest_persisted = True
                 accumulate_host(exc.manifest)
+                last_failure_memory = False
                 if exc.manifest is not None:
                     last_manifest = exc.manifest
                 if pinned:
@@ -1019,11 +1027,17 @@ def select_preflight(
                     if persist_manifest and exc_manifest is not None
                     else None
                 )
+                if persisted_snapshot is not None:
+                    file_manifest_persisted = True
                 accumulate_host(exc_manifest)
+                last_failure_memory = False
+                if exc_manifest is not None:
+                    last_manifest = exc_manifest
                 if pinned:
                     if exc_manifest is not None:
                         finalize_manifest(exc_manifest)
                     raise
+                last_gap = requested
                 continue
             persisted_snapshot = (
                 copy.deepcopy(result.manifest) if persist_manifest and not result.gaps else None
@@ -1040,20 +1054,21 @@ def select_preflight(
             dict(last_manifest)
             if last_manifest is not None
             else {
-                "status": "failure",
                 "capability_id": capability,
                 "read_policy": read_policy,
                 "demand": _cells(requested),
+            }
+        )
+        final_manifest.update(
+            {
+                "status": "failure",
+                "revisions": [] if last_failure_memory else final_manifest.get("revisions", []),
                 "gaps": _cells(last_gap),
+                "error": "GapError",
                 "host_counters": dict(host_totals),
             }
         )
-        final_manifest["status"] = "failure"
-        final_manifest["source_counters"] = sink.summary()
-        if host_totals:
-            final_manifest["host_counters"] = dict(host_totals)
-        if last_manifest is not None:
-            finalize_manifest(final_manifest)
+        finalize_manifest(final_manifest)
         error = GapError(last_gap)
         error.manifest = final_manifest
         raise error
