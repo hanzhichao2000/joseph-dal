@@ -55,7 +55,7 @@ def _registration(fetch):
     spec = RowProviderSpec(
         provider_id="supersede-fixture",
         capability_id="future-bar",
-        fields=CONTRACT_DAY.fields,
+        fields=tuple(n for n in CONTRACT_DAY.fields if not n.endswith(("_long", "_short"))),
         pit_fields=(),
         cell_key=lambda row: CoverageCell(
             "future-bar", date.fromisoformat(row["day"]), row["product"]

@@ -142,7 +142,7 @@ def test_optional_absence_does_not_requery_or_fail(tmp_path):
             rows.append(row)
         return rows
 
-    fields = CONTRACT_DAY.fields
+    fields = tuple(n for n in CONTRACT_DAY.fields if not n.endswith(("_long", "_short")))
     spec = RowProviderSpec(
         provider_id="future-optional",
         capability_id="future-bar",

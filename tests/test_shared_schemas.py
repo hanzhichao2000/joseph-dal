@@ -87,6 +87,10 @@ def test_contract_day_fields_and_pit_fields_are_pinned():
         "maturity_date",
         "multiplier",
         "margin_rate",
+        "margin_rate_long",
+        "margin_rate_short",
+        "hedge_margin_rate_long",
+        "hedge_margin_rate_short",
     )
     assert schema.pit_fields == (
         "open",
@@ -101,6 +105,10 @@ def test_contract_day_fields_and_pit_fields_are_pinned():
         "maturity_date",
         "multiplier",
         "margin_rate",
+        "margin_rate_long",
+        "margin_rate_short",
+        "hedge_margin_rate_long",
+        "hedge_margin_rate_short",
     )
 
 

@@ -15,7 +15,7 @@ exchange-qualified symbol as its instrument identity and adds no asset-type dime
 | `corporate-action` | `1` | `event_id` (with row), `event_type` (known_at), `publication_date` (known_at), `record_date` (known_at), `ex_date` (known_at), `payment_date` (known_at), `cash_dividend` (known_at), `currency` (known_at), `conversion_ratio` (known_at) |
 | `customized-data` | `local-daily-v2` | `payload` (with row) |
 | `execution-costs` | `1` | `rate` (known_at), `fixed_per_lot` (known_at), `multiplier` (known_at), `close_rate` (known_at), `close_today_rate` (known_at), `close_fixed_per_lot` (known_at), `close_today_fixed_per_lot` (known_at) |
-| `future-bar` | `1` | `product` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at), `open_interest` (known_at), `settle` (known_at), `amount` (known_at), `amount_basis` (with row), `amount_derived_from` (with row), `amount_estimator` (with row), `amount_estimator_version` (with row), `amount_exact` (with row), `listing_date` (known_at), `maturity_date` (known_at), `multiplier` (known_at), `margin_rate` (known_at) |
+| `future-bar` | `1` | `product` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at), `open_interest` (known_at), `settle` (known_at), `amount` (known_at), `amount_basis` (with row), `amount_derived_from` (with row), `amount_estimator` (with row), `amount_estimator_version` (with row), `amount_exact` (with row), `listing_date` (known_at), `maturity_date` (known_at), `multiplier` (known_at), `margin_rate` (known_at), `margin_rate_long` (known_at), `margin_rate_short` (known_at), `hedge_margin_rate_long` (known_at), `hedge_margin_rate_short` (known_at) |
 | `future-bar-minute` | `1` | `bar_timestamp` (with row), `instrument` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at) |
 | `future-contract-authority` | `1` | `observed_at` (known_at), `fields` (known_at) |
 | `future-contract-catalog` | `1` | `product` (known_at), `listing_date` (known_at), `maturity_date` (known_at) |
@@ -105,6 +105,15 @@ A consumer that requires `amount` must treat the
 product as excluded for that session, with a reason, and must not invent a value.
 The same diagnostic names any other field a provider cannot supply, for
 example `margin_rate`.
+
+`future-bar` also carries four optional direction- and account-class-specific margin rates:
+`margin_rate_long`, `margin_rate_short`, `hedge_margin_rate_long` and `hedge_margin_rate_short`.
+Each is the exchange or vendor published margin rate for that trading day as a ratio of contract
+notional (0.12 means 12%), for a speculative (no prefix) or hedging (`hedge_` prefix) account
+and a long or short position. They are optional and point-in-time like `margin_rate`, which is
+unchanged; adding optional fields does not change the schema version. A consumer that needs
+direction-specific margin must use these fields, treat a missing one as a field gap and must not
+fall back to `margin_rate`.
 
 ## `corporate-action` row contract
 

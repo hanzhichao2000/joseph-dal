@@ -125,6 +125,10 @@ CONTRACT_DAY = CapabilitySchema(
         "maturity_date",
         "multiplier",
         "margin_rate",
+        "margin_rate_long",
+        "margin_rate_short",
+        "hedge_margin_rate_long",
+        "hedge_margin_rate_short",
     ),
     conditional_fields=(
         "amount_basis",
@@ -146,8 +150,21 @@ CONTRACT_DAY = CapabilitySchema(
         "maturity_date",
         "multiplier",
         "margin_rate",
+        "margin_rate_long",
+        "margin_rate_short",
+        "hedge_margin_rate_long",
+        "hedge_margin_rate_short",
     ),
-    optional_fields=("listing_date", "maturity_date", "multiplier", "margin_rate"),
+    optional_fields=(
+        "listing_date",
+        "maturity_date",
+        "multiplier",
+        "margin_rate",
+        "margin_rate_long",
+        "margin_rate_short",
+        "hedge_margin_rate_long",
+        "hedge_margin_rate_short",
+    ),
 )
 
 CONTRACT_CATALOG = CapabilitySchema(
