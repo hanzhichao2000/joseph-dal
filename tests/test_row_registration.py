@@ -428,9 +428,13 @@ def test_amount_admission_on_cached_and_memory_paths(tmp_path, cache, variant):
         row.update(
             amount=nan if variant == "nan_missing" else None, amount_basis=None, missing=["amount"]
         )
-    spec = RowProviderSpec(
-        "fixture", "future-bar", fields, ("amount",), lambda value: cell, lambda cells: [row]
-    )
+    fetch_calls = []
+
+    def fetch(cells):
+        fetch_calls.append(cells)
+        return [row]
+
+    spec = RowProviderSpec("fixture", "future-bar", fields, ("amount",), lambda value: cell, fetch)
     reg = register_row_provider(spec, registry=default_registry())
 
     def run():
@@ -446,7 +450,24 @@ def test_amount_admission_on_cached_and_memory_paths(tmp_path, cache, variant):
     if variant in ("unlabelled", "bad_estimate"):
         with pytest.raises((RowProviderError, DalHostError), match="amount|acquisition"):
             run()
+    elif variant in ("missing", "nan_missing") and cache:
+        # Normative field coverage: missing required amount is a field gap on file preflight
+        # (one bounded re-query, then structured failure), not silent consumer exclusion.
+        import json
+
+        from joseph_dal.preflight import GapError
+
+        with pytest.raises(GapError) as caught:
+            run()
+        assert len(fetch_calls) == 2
+        assert any(
+            "amount" in entry["missing_fields"] for entry in caught.value.payload["field_gaps"]
+        )
+        manifest = json.loads((tmp_path / "work" / "manifest.json").read_text())
+        assert manifest["status"] == "failure"
+        assert manifest["field_gaps"]
     else:
+        # Uncached memory admission returns missing diagnostics for consumers to exclude.
         _, result = run()
         assert not result.gaps
 

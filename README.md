@@ -543,8 +543,62 @@ fails closed. Explicit replay and strict-local rules are unchanged.
 
 For one file-only provider, automatic selection also accepts `allow_partial=True`.
 It returns verified available scopes and `PreflightResult.gaps` without acquiring
-missing cells. A result with gaps has manifest status `partial` and is not saved
-as a replay manifest. The default retains whole-demand selection and fallback.
+missing cells. A result with gaps has manifest status `partial` and is not a
+replayable manifest. The default retains whole-demand selection and fallback.
+
+In a durable `work_dir` (with `persist_manifest=True`, the default), `manifest.json` is
+atomically written even when gaps remain or preflight fails, with status `partial` or
+`failure` and rejected as a complete demand receipt by replay; `persist_manifest=False`
+writes no manifest file. Field coverage is evaluated from persisted row values and
+`missing` diagnostics against schema-required fields (schema fields minus
+`optional_fields` and `conditional_fields`) for the fields a reader supplies; optional
+and conditional absences are not field gaps. Required-field preflight enforcement applies to
+file publish/cache admissions over supplied reader fields: non-pinned automatic candidates use
+the existing scoped decoder (always closed) for row-store and custom streaming decoders, while
+`trading-calendar` session flags stay governed by calendar planning. Custom non-`row_spec`
+decoders are never streamed on explicit pins, and their field gaps are driven by fields named in
+row `missing` diagnostics (plus declared-contract completeness), not by arbitrary null metadata.
+Uncached memory admission is unchanged: it performs
+no publish or re-query and returns row-level `missing` diagnostics for consumer exclusion. Missing
+required fields (including `amount` when the reader supplies it) or a missing physical contract
+from a declared per-day contract set (`demanded_contracts` or `contracts_by_day` on the provider)
+are field gaps even when `CoverageCell` coverage already holds.
+
+Field-gap outcomes by admission mode:
+
+- Unpinned non-partial `local_first` / dispatch runs evaluate field gaps on every covered
+  cell even if cell gaps remain, and run at most one bounded field-gap re-query over only
+  those cells (fetching full rows) when `on_gap="dispatch"`. Complete cells are not
+  re-queried. For resolved cells, prior manifest scopes are reduced by those cells,
+  empty scopes omitted, `superseded_revisions` listed, and `.dal-supersessions.json`
+  (version 2) written under the provider cache namespace. Sidecar entries are bound to
+  `source` and exclude listed `superseded` revision IDs per cell (they never whitelist a
+  single replacement ID, so later valid acquisitions and other `source` identities are
+  unaffected). Pass-2 revisions are cache-registered only for resolved cells; pass-2
+  revisions covering unresolved cells are recorded in the sidecar's per-cell
+  `non_serving` list so later unpinned discovery ignores them for those cells while
+  explicit pins can still read their files.
+- `strict_local` pins (including `select_preflight(..., revisions=...)`) and
+  `on_gap="reject"` runs fail with structured `GapError` on unresolved field gaps with
+  zero fetches and a durable failure manifest when persistence is enabled.
+- `allow_partial=True` never runs a field-gap re-query: field-gap cells are removed from
+  reported scopes, added to `result.gaps` / manifest `gaps`, listed in `field_gaps`, and
+  reported with status `partial`, so callers requiring those cells fail at admission.
+- Original explicit-pin readback through `preflight()` (`SourceSpec(revisions=...)` with
+  non-`strict_local`, `on_gap="dispatch"`, `persist_manifest` caller-chosen) keeps the pinned
+  revision's original rows in `revisions` for readback without fetching or applying the sidecar,
+  and reports non-complete status `partial` with field-gap cells in both `result.gaps` and
+  manifest `gaps` and details in `field_gaps`. Replay rejects it (`status != "success"`).
+
+Unresolved `GapError` carries a JSON-serializable `payload` (`missing_cells`, `field_gaps`,
+`passes`, `pass_counts`, `source`, `source_counters`, `host_counters`) consistent with
+`gaps` and the attached `manifest`, including when multiple providers fail or a later
+provider raises `UnsupportedDemand` (field gaps are aggregated, counters come from the
+finalized sink summary and summed host counters). Cache candidates skipped by identity or
+compatibility checks and incompatible pins are reported in `incompatible_candidates`
+(plus `incompatibility` on the failure manifest for a single offending pin) with actual
+and expected `source`, `capability_id` and `schema_version`; they are never treated as
+corrupt, merged or retired.
 
 A provider may declare `rejected_environment_names` as a tuple of uppercase
 environment field names. Discovery rejects a declared name present in the process

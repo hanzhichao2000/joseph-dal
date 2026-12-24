@@ -86,6 +86,20 @@ When neither basis is available, `amount` and `amount_basis` are `None` and `mis
 `["amount"]`), and may be omitted when nothing is missing; readers use `row.get("missing") or []`. It is the same row value DAL persists
 as named diagnostics, so there is no second diagnostic channel; it carries names only.
 
+Schemas may also declare `optional_fields`. Required fields are the schema fields minus
+`optional_fields` and `conditional_fields`; `optional_pit_fields` governs clock stamping only and
+does not relax field requirements. Optional fields named in `missing` are not field gaps, and
+conditional amount-estimator fields left unset for `amount_basis="vendor_reported"` are not field gaps.
+Field presence is coverage policy only: it never enters `source`, `schema_version`, or `CoverageCell`.
+
+File preflight applies those required fields to supplied reader fields on covered cells. A row
+whose required field (including `amount`) is absent or named in `missing` is a field gap on
+automatic non-partial preflight: it triggers at most one bounded re-query, then a structured
+`GapError` if still missing. This changes the earlier cached-preflight behavior that admitted
+`amount` absence as a consumer-exclusion diagnostic; uncached memory admission still returns
+`missing` rows for consumers to exclude, and read-only `preflight()` of an explicit non-strict pin
+still returns original pinned rows with non-complete manifest status and `field_gaps` listed.
+
 A consumer that requires `amount` must treat the
 product as excluded for that session, with a reason, and must not invent a value.
 The same diagnostic names any other field a provider cannot supply, for

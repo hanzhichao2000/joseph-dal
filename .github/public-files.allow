@@ -148,6 +148,8 @@ tests/test_export_no_eviction.py
 tests/test_export_overlap.py
 tests/test_export_readback.py
 tests/test_export_resume.py
+tests/test_field_gap_review_regressions.py
+tests/test_field_gap_supersession_replay.py
 tests/test_first_observed_memo_join.py
 tests/test_futures_member_positions.py
 tests/test_futures_universe_admitted_catalog.py
@@ -156,12 +158,15 @@ tests/test_futures_universe_plugin.py
 tests/test_guard.py
 tests/test_host.py
 tests/test_host_credentials.py
+tests/test_incompatible_candidates_reported.py
 tests/test_index_constituents.py
 tests/test_index_daily_merge.py
 tests/test_ingest_cli.py
 tests/test_legacy_adapter.py
+tests/test_legacy_pin_incompatible.py
 tests/test_local.py
 tests/test_local_rows.py
+tests/test_manifest_persisted_on_gap.py
 tests/test_memory_batch.py
 tests/test_minute_interval_declaration.py
 tests/test_partitioned.py
@@ -174,6 +179,7 @@ tests/test_preflight_memo.py
 tests/test_preflight_schema_compatibility.py
 tests/test_preflight_streaming.py
 tests/test_preflight_verification_evidence.py
+tests/test_product_day_rows_retained.py
 tests/test_protocols.py
 tests/test_quickstart.py
 tests/test_ranked_futures.py
@@ -182,6 +188,8 @@ tests/test_readme_streaming.py
 tests/test_real_publication_index.py
 tests/test_republication.py
 tests/test_request_journal.py
+tests/test_required_fields_gap.py
+tests/test_required_fields_schema.py
 tests/test_revision.py
 tests/test_revision_publish.py
 tests/test_row_discovery.py
@@ -194,6 +202,9 @@ tests/test_selection_explain.py
 tests/test_shared_schemas.py
 tests/test_streaming.py
 tests/test_strict_local_no_live_client.py
+tests/test_strong_demand_weak_cache.py
+tests/test_supersession_new_process.py
+tests/test_supersession_sidecar_rebuild.py
 tests/test_transport.py
 tests/test_universe_cost_provider_contract.py
 tests/test_universe_filter.py

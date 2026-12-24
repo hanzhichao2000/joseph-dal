@@ -234,3 +234,56 @@ def test_scoped_decoder_type_error_is_sticky_and_does_not_fall_back(admitted):
     cursor.close()
     with pytest.raises(ValueError, match="closed"):
         cursor.peek()
+
+
+def test_single_stream_inversion_rejected(admitted):
+    provider = Provider([[(CELL, T2, "first"), (CELL, T1, "backwards")]])
+    cursor = open_stream([ScopedRevision(admitted(), frozenset({CELL}))], "bars", provider)
+    assert cursor.next() == "first"
+    with pytest.raises(ValueError, match="decreas"):
+        cursor.peek()
+    with pytest.raises(ValueError, match="decreas"):
+        cursor.next()
+
+
+def test_inner_stream_inversion_rejected_in_merged_streams(admitted):
+    day_a = CoverageCell("bars", date(2024, 1, 2), "A")
+    day_b = CoverageCell("bars", date(2024, 1, 3), "B")
+    early = datetime(2024, 1, 2, 1, tzinfo=UTC)
+    late = datetime(2024, 1, 3, 1, tzinfo=UTC)
+    from datetime import timedelta
+
+    early2 = early + timedelta(minutes=5)
+    # Two disjoint scopes with overlapping windows (both days 2..3 covered across revisions).
+    r1 = admitted()
+    r2 = admitted()
+    scope1 = frozenset({day_a, day_b})
+    scope2 = frozenset(
+        {
+            CoverageCell("bars", date(2024, 1, 2), "B"),
+            CoverageCell("bars", date(2024, 1, 3), "A"),
+        }
+    )
+    # Provider yields an inversion inside the first stream while second stream overlaps in time.
+    rows1 = [(day_b, late, "r1-late"), (day_a, early, "r1-early-backwards")]
+    rows2 = [
+        (CoverageCell("bars", date(2024, 1, 2), "B"), early2, "r2-a"),
+        (CoverageCell("bars", date(2024, 1, 3), "A"), late, "r2-b"),
+    ]
+
+    class TwoProv(Provider):
+        def __init__(self):
+            super().__init__()
+            self.count = 0
+
+        def iter_events(self, revision, capability):
+            self.count += 1
+            return iter(rows1 if self.count == 1 else rows2)
+
+    cursor = open_stream(
+        [ScopedRevision(r1, scope1), ScopedRevision(r2, scope2)], "bars", TwoProv()
+    )
+    with pytest.raises(ValueError, match="decreas"):
+        while cursor.peek() is not None:
+            cursor.next()
+    cursor.close()
