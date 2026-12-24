@@ -504,6 +504,7 @@ def _catalog_pin(tmp_path: Path, stack: FixtureStack, cells) -> tuple[Path, Path
         ["binding-cat"],
         {"binding-cat": stack.providers["binding-cat"]},
         work_dir=tmp_path / "cat-pre",
+        cache_dir=tmp_path / "cat-cache",
     )[1]
     assert result.manifest["status"] == "success"
     roots = sorted({Path(row["root"]) for row in result.manifest["revisions"]})
@@ -846,3 +847,99 @@ def test_strict_local_without_session_days_or_catalog_pin_is_structured_gap(tmp_
     assert caught.value.payload["type"] == "catalog_binding_gap"
     json.dumps(caught.value.payload)
     assert activations == [] and stack.bar_calls == [] and stack.catalog_calls == []
+
+
+@pytest.mark.parametrize("read_policy", ["strict_local", "local_first"])
+@pytest.mark.parametrize("form", ["dict", "path"])
+def test_superset_catalog_replay_manifest_narrowed_for_binding(tmp_path, read_policy, form):
+    from joseph_dal.admission import _resolve_catalog_binding
+
+    stack = FixtureStack()
+    t0_cat = CoverageCell("future-contract-catalog", T0, PRODUCT)
+    t1_cat = CoverageCell("future-contract-catalog", T1, PRODUCT)
+    _, manifest_path = _catalog_pin(tmp_path / "superset-cat", stack, {t0_cat, t1_cat})
+    manifest_dict = json.loads(manifest_path.read_text())
+    assert manifest_dict["status"] == "success"
+    assert {d["day"] for d in manifest_dict["demand"]} == {T0.isoformat(), T1.isoformat()}
+    # Only T1 binding demand; manifest covers superset {T0, T1} in one shared scope.
+    manifest_value = manifest_dict if form == "dict" else manifest_path
+
+    bar_cell = CoverageCell("future-bar", T1, PRODUCT)
+    context = AdmissionContext(session_days=frozenset({T1}))
+    sources = stack.sources_for("future-bar")
+    base_request = AdmissionRequest(
+        demands={"future-bar": {bar_cell}},
+        sources=sources,
+        providers=stack.providers,
+        work_dir=tmp_path / "resolve-work",
+        replay_manifests={"future-contract-catalog": manifest_value},
+        read_policy=read_policy,
+        persist_manifest=True,
+    )
+    manifest_maps = {"future-contract-catalog": manifest_dict}
+    binding, info = _resolve_catalog_binding(
+        request=base_request,
+        capability="future-bar",
+        context=context,
+        products={PRODUCT},
+        revision_paths={},
+        manifest_maps=manifest_maps,
+        resolved_expected={},
+        provider_ids=("binding-cat",),
+        validated_sources={"future-contract-catalog": ("binding-cat",)},
+    )
+    assert binding.for_product(PRODUCT, T1) == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+    assert binding.for_product(PRODUCT, T0) is None
+    cat_lineage = info["catalog"]
+    assert cat_lineage["manifest_narrowed"] is True
+    assert {d["day"] for d in cat_lineage["original_manifest_demand"]} == {
+        T0.isoformat(),
+        T1.isoformat(),
+    }
+    assert {d["day"] for d in cat_lineage["demand"]} == {T1.isoformat()}
+    for rev in cat_lineage["revisions"]:
+        assert rev["scope"]
+        assert all(s["day"] == T1.isoformat() for s in rev["scope"])
+
+    # Public admission path uses the binding-local narrowed manifest view.
+    catalog_calls_before = len(stack.catalog_calls)
+    bar_calls_before = len(stack.bar_calls)
+    if read_policy == "local_first":
+        result = stack.admit(
+            tmp_path / "e2e",
+            {"future-bar": {bar_cell}},
+            context,
+            replay_manifests={"future-contract-catalog": manifest_value},
+            read_policy="local_first",
+            work_dir=tmp_path / "e2e-work",
+            cache_dir=tmp_path / "e2e-cache",
+        )
+        assert result.capability("future-bar").result.manifest["status"] == "success"
+        rows = _read_rows(
+            stack.providers["binding-bars"],
+            result.capability("future-bar").result.revisions,
+            "future-bar",
+        )
+        assert sorted({row["symbol"] for row in rows}) == sorted(OLD_CONTRACTS + (NEW_CONTRACT,))
+        lineage = result.provenance["future-bar"]["catalog_binding"]["catalog"]
+        assert lineage["manifest_narrowed"] is True
+        assert {d["day"] for d in lineage["original_manifest_demand"]} == {
+            T0.isoformat(),
+            T1.isoformat(),
+        }
+        assert {d["day"] for d in lineage["demand"]} == {T1.isoformat()}
+    else:
+        # Catalog binding resolves strictly offline from the narrowed manifest; the
+        # unpinned strict_local target then fails on DAL's no-discovery rule only.
+        with pytest.raises(AdmissionError, match="local_first") as caught:
+            stack.admit(
+                tmp_path / "e2e-sl",
+                {"future-bar": {bar_cell}},
+                context,
+                replay_manifests={"future-contract-catalog": manifest_value},
+                read_policy="strict_local",
+            )
+        assert "demand mismatch" not in str(caught.value)
+        assert len(stack.catalog_calls) == catalog_calls_before
+        assert len(stack.bar_calls) == bar_calls_before
+    assert current_contract_binding() is None

@@ -1296,19 +1296,36 @@ def _binding_products(
     return {product for product in products if product}
 
 
-def _manifest_scope_cells(manifest: Mapping[str, Any]) -> set[CoverageCell] | None:
+def _parsed_manifest_rows(
+    manifest: Mapping[str, Any],
+) -> list[tuple[dict[str, Any], frozenset[CoverageCell]]] | None:
     if manifest.get("status") != "success":
         return None
     revisions = manifest.get("revisions")
     if not isinstance(revisions, list):
         return None
-    cells: set[CoverageCell] = set()
+    parsed: list[tuple[dict[str, Any], frozenset[CoverageCell]]] = []
     for row in revisions:
-        if not isinstance(row, Mapping) or not isinstance(row.get("scope"), list):
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"root", "record", "scope"}
+            or not isinstance(row.get("root"), str)
+            or not row["root"]
+            or not isinstance(row.get("record"), dict)
+        ):
             return None
-        for raw in row["scope"]:
+        raw_scope = row.get("scope")
+        if not isinstance(raw_scope, list) or not raw_scope:
+            return None
+        scope_cells: set[CoverageCell] = set()
+        for raw in raw_scope:
             if (
-                not isinstance(raw, Mapping)
+                not isinstance(raw, dict)
+                or set(raw)
+                not in (
+                    {"capability_id", "day", "symbol"},
+                    {"capability_id", "day", "symbol", "interval"},
+                )
                 or not isinstance(raw.get("capability_id"), str)
                 or not isinstance(raw.get("day"), str)
                 or (raw.get("symbol") is not None and not isinstance(raw.get("symbol"), str))
@@ -1316,7 +1333,7 @@ def _manifest_scope_cells(manifest: Mapping[str, Any]) -> set[CoverageCell] | No
             ):
                 return None
             try:
-                cells.add(
+                scope_cells.add(
                     CoverageCell(
                         raw["capability_id"],
                         date.fromisoformat(raw["day"]),
@@ -1326,7 +1343,41 @@ def _manifest_scope_cells(manifest: Mapping[str, Any]) -> set[CoverageCell] | No
                 )
             except ValueError:
                 return None
-    return cells
+        if len(scope_cells) != len(raw_scope) or _cells(scope_cells) != raw_scope:
+            return None
+        parsed.append((row, frozenset(scope_cells)))
+    return parsed
+
+
+def _manifest_scope_cells(manifest: Mapping[str, Any]) -> set[CoverageCell] | None:
+    parsed = _parsed_manifest_rows(manifest)
+    if parsed is None:
+        return None
+    return {cell for _row, scope in parsed for cell in scope}
+
+
+def _narrow_catalog_manifest(
+    manifest: Mapping[str, Any], wanted: frozenset[CoverageCell]
+) -> tuple[Mapping[str, Any], bool]:
+    parsed = _parsed_manifest_rows(manifest)
+    if parsed is None:
+        return manifest, False
+    narrowed_rows: list[dict[str, Any]] = []
+    for row, scope in parsed:
+        kept = frozenset(scope & wanted)
+        if not kept:
+            continue
+        copied = dict(row)
+        copied["scope"] = _cells(kept)
+        narrowed_rows.append(copied)
+    narrowed = dict(manifest)
+    narrowed["demand"] = _cells(wanted)
+    narrowed["revisions"] = narrowed_rows
+    narrowed["gaps"] = []
+    changed = narrowed["demand"] != manifest.get("demand") or narrowed["revisions"] != manifest.get(
+        "revisions"
+    )
+    return narrowed, changed
 
 
 def _catalog_manifest_gap(
@@ -1433,12 +1484,17 @@ def _resolve_catalog_binding(
         for day in sorted(session_days)
         for product in sorted(products)
     )
+    effective_cat_manifest: Mapping[str, Any] | None = catalog_manifest
+    manifest_narrowed = False
     if catalog_manifest is not None:
         manifest_gap = _catalog_manifest_gap(
             catalog_manifest, catalog_cells, target_capability=capability
         )
         if manifest_gap is not None:
             raise manifest_gap
+        effective_cat_manifest, manifest_narrowed = _narrow_catalog_manifest(
+            catalog_manifest, catalog_cells
+        )
     selected_cat, cat_result = select_preflight(
         catalog_cells,
         list(provider_ids),
@@ -1446,7 +1502,7 @@ def _resolve_catalog_binding(
         work_dir=request.work_dir / f"{capability}-catalog-binding",
         cache_dir=None if (catalog_pins or catalog_manifest is not None) else request.cache_dir,
         revisions=catalog_pins,
-        manifest=catalog_manifest,
+        manifest=effective_cat_manifest,
         read_policy=request.read_policy,
         allow_partial=False,
         persist_manifest=request.persist_manifest,
@@ -1525,6 +1581,9 @@ def _resolve_catalog_binding(
         },
         "binding": binding.summary(),
     }
+    if catalog_manifest is not None:
+        info["catalog"]["original_manifest_demand"] = catalog_manifest.get("demand", [])
+        info["catalog"]["manifest_narrowed"] = manifest_narrowed
     return binding, json.loads(json.dumps(info))
 
 
