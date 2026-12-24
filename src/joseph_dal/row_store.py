@@ -420,6 +420,11 @@ def select_partitions(
     return tuple(part for part in manifest.partitions if part.cells & cells)
 
 
+def _utc_timestamp(row: Row, stamp: datetime) -> None:
+    if row.get("timestamp") is not None:
+        row["timestamp"] = stamp.isoformat()
+
+
 def iter_rows(
     revision: AdmittedRevision,
     *,
@@ -461,6 +466,7 @@ def iter_rows(
                     row[field] = _unpack(json.loads(row[field]))
             metadata.pop("day", None)
             row.update(metadata)
+            _utc_timestamp(row, stamp)
             if missing_names:
                 row[MISSING_KEY] = missing_names
             yield cell, stamp, row
@@ -493,6 +499,7 @@ def iter_rows(
         extra = dict(metadata.get((cell, ordinal), {}))
         extra.pop("day", None)
         row.update(extra)
+        _utc_timestamp(row, stamp)
         named = missing.get((cell, ordinal))
         if named:
             row[MISSING_KEY] = list(named)

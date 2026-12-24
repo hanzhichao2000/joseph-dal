@@ -61,6 +61,7 @@ and `bar_timestamp` is the bar's own (bar-end) label; they are different values.
 A new minute row must supply a timezone-aware availability `timestamp` or `known_at`.
 When both are present, `timestamp` cannot precede `known_at`; availability also cannot
 precede a supplied `bar_timestamp`. This admission rule does not rewrite historical pins.
+A decoded row's `timestamp`, when present, is the UTC ISO-8601 string of the stream stamp; field clocks keep their offsets.
 
 ## `future-bar.amount`
 
