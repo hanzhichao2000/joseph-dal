@@ -16,6 +16,12 @@ from joseph_dal.schemas import CONTRACT_DAY, default_registry
 from joseph_dal.streaming import open_stream
 from joseph_dal.verify import admit_receipt_file
 
+DIRECTIONAL_MARGIN_FIELDS = (
+    "margin_rate_long",
+    "margin_rate_short",
+    "hedge_margin_rate_long",
+    "hedge_margin_rate_short",
+)
 DAY1 = date(2024, 1, 2)
 DAY2 = date(2024, 1, 3)
 STAMP = datetime(2024, 1, 2, 7, 0, tzinfo=UTC)
@@ -90,6 +96,7 @@ def _product_registration(fetch, contracts_by_day=None):
             "maturity_date",
             "multiplier",
             "margin_rate",
+            *DIRECTIONAL_MARGIN_FIELDS,
         )
     )
     spec = RowProviderSpec(
@@ -708,7 +715,14 @@ def _product_inner(provider_id, fetch):
     fields = tuple(
         name
         for name in CONTRACT_DAY.fields
-        if name not in ("listing_date", "maturity_date", "multiplier", "margin_rate")
+        if name
+        not in (
+            "listing_date",
+            "maturity_date",
+            "multiplier",
+            "margin_rate",
+            *DIRECTIONAL_MARGIN_FIELDS,
+        )
     )
     spec = RowProviderSpec(
         provider_id=provider_id,
@@ -847,7 +861,7 @@ def make_row(contract, close=10.8, missing=False):
         row["missing"] = ["settle"]
     return row
 
-fields = tuple(n for n in CONTRACT_DAY.fields if n not in ("listing_date", "maturity_date", "multiplier", "margin_rate"))
+fields = tuple(n for n in CONTRACT_DAY.fields if n not in ("listing_date", "maturity_date", "multiplier") and not n.startswith(("margin_rate", "hedge_margin_rate")))
 
 def inner_reg(pid, fn):
     spec = RowProviderSpec(

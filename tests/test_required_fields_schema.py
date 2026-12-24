@@ -21,7 +21,16 @@ DAY = date(2024, 1, 2)
 STAMP = datetime(2024, 1, 2, 7, 0, tzinfo=UTC)
 
 EXPECTED_OPTIONAL = {
-    "future-bar": {"listing_date", "maturity_date", "multiplier", "margin_rate"},
+    "future-bar": {
+        "listing_date",
+        "maturity_date",
+        "multiplier",
+        "margin_rate",
+        "margin_rate_long",
+        "margin_rate_short",
+        "hedge_margin_rate_long",
+        "hedge_margin_rate_short",
+    },
     "spot-bar": {"adj_close", "dividend", "split", "payment"},
     "index-constituents": {"weights"},
     "future-member-positions": {
@@ -37,7 +46,7 @@ def _future_spec(schema: CapabilitySchema) -> RowProviderSpec:
     return RowProviderSpec(
         provider_id="fixture-bars",
         capability_id="future-bar",
-        fields=schema.fields,
+        fields=tuple(n for n in schema.fields if not n.endswith(("_long", "_short"))),
         pit_fields=schema.pit_fields,
         cell_key=lambda row: CoverageCell(
             "future-bar", date.fromisoformat(row["day"]), row["symbol"]
