@@ -1,4 +1,15 @@
 from datetime import UTC, date, datetime
+from hashlib import sha256
+
+from test_capability_admission import (
+    DAY,
+    NEXT,
+    _event_revision,
+    _file_provider,
+    _request,
+    _spot_event,
+    admit_capabilities,
+)
 
 from joseph_dal.batch import select_preflight
 from joseph_dal.coverage import CoverageCell
@@ -122,3 +133,46 @@ def test_rows_without_markers_report_none(tmp_path):
     result = _run([cell], registrations, tmp_path, "work")
     assert [entry["rows"] for entry in result.manifest["pit_availability"]] == [1]
     assert summarize_pit_availability("spot-bar", [result]) is None
+
+
+def test_combined_selection_keeps_pit_entries_of_every_candidate(tmp_path):
+    capability = "spot-bar"
+    first, second = _spot_event(DAY, "X"), _spot_event(NEXT, "X")
+    cache = tmp_path / "cache"
+    for name, event in (("one", first), ("two", second)):
+        namespace = cache / ("provider-" + sha256(name.encode()).hexdigest())
+        _event_revision(namespace / "revision", capability, [event], revision_id=name)
+    result = admit_capabilities(
+        _request(
+            tmp_path,
+            {capability: {first[0], second[0]}},
+            {capability: ["one", "two"]},
+            {
+                "one": _file_provider("one", capability, [first]),
+                "two": _file_provider("two", capability, [second]),
+            },
+            cache_dir=cache,
+            allow_partial=True,
+        )
+    )
+    window = result.window(capability)
+    for candidate, event in zip(window.candidates, (first, second), strict=True):
+        (scoped,) = candidate.result.revisions
+        (cell,) = scoped.scope
+        candidate.result.manifest["pit_availability"] = [
+            {
+                "revision_id": scoped.revision.record.revision_id,
+                "cell": {
+                    "capability_id": cell.capability_id,
+                    "day": cell.day.isoformat(),
+                    "symbol": cell.symbol,
+                },
+                "rows": 1,
+                "availability_convention": [{"value": f"label-{event[1].date()}", "rows": 1}],
+            }
+        ]
+    combined = window.select({first[0], second[0]})
+    summary = summarize_pit_availability(capability, [combined], decode_missing=False)
+    assert summary == {
+        "availability_convention": {f"label-{DAY}": 1, f"label-{NEXT}": 1},
+    }

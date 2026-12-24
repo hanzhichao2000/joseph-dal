@@ -608,12 +608,15 @@ Preflight manifests also carry two descriptive keys that replay and admission ig
   cells missing from the cache; a `field_gap_requery` stage, present when the field scan
   ran, covers the field-gap cells (`field_gap_entries`) and has one batch when the bounded
   re-query dispatched. A batch is one provider `acquire` dispatch. Vendor request counts
-  stay in `source_counters` and are never estimated.
+  stay in `source_counters` and are never estimated. The key is optional: it is written
+  once preflight has computed cache gaps, so failures raised earlier (for example replay,
+  identity or verification errors) omit it.
 - `pit_availability` (successful runs) lists, per admitted revision and cell, the row count,
   `availability_convention` counts and observed `known_at`, `field_known_at` and
   `observed_at` ranges, counted from rows the field scan already decoded.
   `joseph_dal.pit_availability.summarize_pit_availability` aggregates these entries over
-  several results, counting a repeated revision cell once; rows without a convention count
+  several results, counting a repeated revision cell once (admission that combines several
+  providers keeps each provider's entries); rows without a convention count
   under `actual_acquisition_clock`. It decodes only scoped cells without an entry, or
   skips them with `decode_missing=False`. These markers never form field gaps or trigger
   a re-query.
