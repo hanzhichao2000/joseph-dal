@@ -110,3 +110,30 @@ per source. A receipt without enumeration evidence can be inspected offline
 but cannot establish a complete roster for governed admission or selection.
 Cache hits and strict replay must retain the same evidence. Rebuild stale
 derived caches from the pinned snapshot if their evidence is missing.
+
+## Shared local lake registry
+
+The Lake plugin also ships `joseph_dal_lake.LakeLibrary` for one local library
+root shared by concurrent readers and a single writer at a time. Leaves follow
+`<source-family>/<market>/<exchange>/<capability>[/<interval>m]` and must each
+bind one exact receipt source (no mixed-source cutover inside a registered leaf).
+
+Publication and registration of an existing leaf use a nonblocking exclusive
+`.writer.lock` at the library root; competing writers fail immediately with
+`LakeLockError` while leaf `.publish.lock`, `parent` checks and `CURRENT` keep
+their semantics above. Each pin gets an immutable registration record containing
+exact `source`, `exchange`, `acquisition_origin` (`legacy_import` or
+`native_download`), original `fetched_at` bounds and a separate `imported_at`.
+
+A rebuildable SQLite WAL index supports bounded discovery by market, source,
+capability, interval, exchange, date and symbol. Index contents do not establish
+coverage: discovery ends its read transaction before manifest checks, verifies
+per-pin registrations and manifest digests, requires registration source to match
+the pinned cutover, and checks requested date/symbol filters against manifest
+scope. Symlinks in metadata, registration, index, lock or leaf paths are rejected
+before writes and not followed on reads. `discover()` is read-only (never takes
+`.writer.lock` or unlinks the index); a missing, corrupt or incomplete index falls
+back to verified registrations on disk even while a writer holds the lock, and
+rebuilds commit schema, rows, `user_version` and completion marker in one
+transaction. Pins without completed registration remain undiscoverable. Reads
+through `read_snapshot` and the `lake_*` factories are unchanged.

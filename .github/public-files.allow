@@ -43,6 +43,7 @@ providers/cnequity/tests/test_daily_rows.py
 providers/lake/README.md
 providers/lake/pyproject.toml
 providers/lake/src/joseph_dal_lake/__init__.py
+providers/lake/src/joseph_dal_lake/library.py
 providers/tiingo/README.md
 providers/tiingo/pyproject.toml
 providers/tiingo/src/joseph_dal_tiingo/__init__.py
@@ -183,6 +184,7 @@ tests/test_index_constituents.py
 tests/test_index_daily_merge.py
 tests/test_ingest_cli.py
 tests/test_lake_admission.py
+tests/test_lake_local.py
 tests/test_lake_reader.py
 tests/test_lake_snapshot.py
 tests/test_legacy_adapter.py

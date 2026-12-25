@@ -1,0 +1,883 @@
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from dataclasses import asdict, replace
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from joseph_dal_lake import (
+    ACQUISITION_ORIGINS,
+    LEGACY_IMPORT,
+    NATIVE_DOWNLOAD,
+    LakeLibrary,
+    LakeLockError,
+    leaf_relative_path,
+)
+from joseph_dal_lake.library import main
+from test_export import calendar_provider, make_row_provider, providers_map
+
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.export import export_window
+from joseph_dal.lake_snapshot import (
+    Cutover,
+    LakeExport,
+    current_snapshot,
+    publish_snapshot,
+    read_snapshot,
+)
+
+D1, D2, D3 = date(2024, 1, 29), date(2024, 1, 30), date(2024, 1, 31)
+FETCH = datetime(2025, 1, 2, 12, 0, tzinfo=UTC)
+REPO = Path(__file__).resolve().parents[1]
+
+
+def make_batch(
+    leaf_root, label, days, price=10.0, source="alpha-v1", cap="spot-bar", fetch=None, interval=None
+):
+    bars = make_row_provider(source, cap, fetch=fetch)
+    bars.prices["value"] = price
+    doc = export_window(
+        source,
+        cap,
+        start=days[0],
+        end=days[-1],
+        symbols=["AAA"],
+        interval=interval,
+        providers=providers_map(calendar_provider(), bars),
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=leaf_root / "_staging" / label,
+    )
+    return LakeExport(
+        doc,
+        {
+            rev["record"]["revision_id"]: FETCH + timedelta(days=i)
+            for i, chunk in enumerate(doc["chunks"])
+            for rev in chunk["revisions"]
+        },
+        "UTC",
+        "fraction",
+        "v1",
+        "identity",
+        "09:30" if interval else None,
+    )
+
+
+def demand_for(cap, days, symbols=("AAA",), interval=None):
+    return frozenset(CoverageCell(cap, day, symbol, interval) for day in days for symbol in symbols)
+
+
+def policy(days, cap="spot-bar", interval=None, source="alpha-v1"):
+    return Cutover("CN", cap, interval, days[-1], source, source)
+
+
+def _env():
+    return dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(REPO / "src"), str(REPO / "providers/lake/src")]),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+
+
+def _export_json(item):
+    doc = asdict(item)
+    doc["fetched_at"] = {k: v.isoformat() for k, v in item.fetched_at.items()}
+    return json.dumps(doc)
+
+
+_WORKER = r"""
+import json, sys, time
+from datetime import date, datetime
+from pathlib import Path
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.lake_snapshot import Cutover, LakeExport, read_snapshot
+from joseph_dal_lake import LakeLibrary, LakeLockError
+
+mode = sys.argv[1]
+lib = LakeLibrary(sys.argv[2])
+d1, d2 = date(2024, 1, 29), date(2024, 1, 30)
+
+if mode == "locker":
+    with lib.writer_lock():
+        Path(sys.argv[3]).write_text("locked")
+        time.sleep(10.0)
+elif mode == "competitor":
+    start = time.monotonic()
+    try:
+        lib.rebuild_index()
+        print("ACQUIRED")
+        sys.exit(1)
+    except LakeLockError:
+        print(f"rejected:{time.monotonic() - start:.4f}")
+        sys.exit(0)
+elif mode == "reader":
+    pin, root, expected = sys.argv[3], Path(sys.argv[4]), json.loads(sys.argv[5])
+    demand = frozenset(
+        [CoverageCell("spot-bar", d1, "AAA"), CoverageCell("spot-bar", d2, "AAA")]
+    )
+    for _ in range(15):
+        found = {r.pin for r in lib.discover(source="alpha-v1", capability="spot-bar")}
+        if pin not in found:
+            raise SystemExit(f"pinned digest disappeared from discovery: {pin}")
+        rows = read_snapshot(root, pin, demand)
+        if sorted(r["close"] for r in rows) != expected:
+            raise SystemExit("pin content changed during concurrent publication")
+elif mode == "writer":
+    item = json.loads(sys.argv[3])
+    exports = [LakeExport(
+        item["manifest"],
+        {k: datetime.fromisoformat(v) for k, v in item["fetched_at"].items()},
+        item["timezone"], item["units"], item["transform"], item["symbol_mapping"],
+    )]
+    scope = frozenset(
+        [CoverageCell("spot-bar", d1, "AAA"), CoverageCell("spot-bar", d2, "AAA")]
+    )
+    cut = Cutover("CN", "spot-bar", None, d2, "alpha-v1", "alpha-v1")
+    try:
+        reg = lib.publish("alpha", "CN", "SSE", exports, scope, cutover=cut)
+        print(json.dumps({"pin": reg.pin}))
+    except Exception as exc:
+        print(json.dumps({"error": type(exc).__name__, "detail": str(exc)}))
+"""
+
+
+def _run_worker(mode, lib_root, *args):
+    return subprocess.Popen(
+        [sys.executable, "-B", "-c", _WORKER, mode, str(lib_root), *map(str, args)],
+        env=_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def test_layout_registration_discovery_and_immutability(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    alpha_leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    beta_leaf = lib.root / "beta" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(alpha_leaf, "b1", [D1])
+    bb = make_batch(beta_leaf, "bb", [D1], source="beta-v1")
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+    assert reg.acquisition_origin == NATIVE_DOWNLOAD
+    assert reg.root == alpha_leaf and reg.leaf == "alpha/CN/SSE/spot-bar"
+    assert (lib.root / ".writer.lock").is_file()
+    assert leaf_relative_path("alpha", "CN", "CFFEX", "future-bar-minute", 5) == Path(
+        "alpha/CN/CFFEX/future-bar-minute/5m"
+    )
+    assert leaf_relative_path("alpha", "CN", "SSE", "spot-bar") == Path("alpha/CN/SSE/spot-bar")
+
+    record_file = lib.registrations_dir / reg.leaf / f"{reg.pin}.json"
+    first_bytes = record_file.read_bytes()
+    first_stat = record_file.stat()
+    again = lib.register_leaf(
+        "alpha/CN/SSE/spot-bar",
+        source_family="alpha",
+        market="CN",
+        exchange="SSE",
+        acquisition_origin=NATIVE_DOWNLOAD,
+    )
+    assert again.imported_at == reg.imported_at
+    assert again.acquisition_origin == NATIVE_DOWNLOAD
+    assert record_file.read_bytes() == first_bytes
+    assert record_file.stat().st_mtime_ns == first_stat.st_mtime_ns
+    with pytest.raises(ValueError, match="immutable registration conflict"):
+        lib.register_leaf(
+            "alpha/CN/SSE/spot-bar",
+            source_family="alpha",
+            market="CN",
+            exchange="SSE",
+            acquisition_origin=LEGACY_IMPORT,
+        )
+
+    reg_beta = lib.publish(
+        "beta",
+        "CN",
+        "SSE",
+        [bb],
+        scope,
+        cutover=policy([D1], source="beta-v1"),
+    )
+    assert reg_beta.source == "beta-v1"
+
+    found = lib.discover(
+        market="CN",
+        exchange="SSE",
+        capability="spot-bar",
+        start_day=D1,
+        end_day=D1,
+        symbols=["AAA"],
+    )
+    assert {r.pin for r in found} == {reg.pin, reg_beta.pin}
+    assert [r.pin for r in lib.discover(source="alpha-v1")] == [reg.pin]
+    assert lib.discover(source="other-source") == []
+    assert lib.discover(exchange="SZSE") == []
+    assert lib.discover(symbols=["ZZZ"]) == []
+    assert lib.discover(start_day=D2, end_day=D3) == []
+    assert lib.discover(capability="spot-bar-minute") == []
+    assert lib.discover(interval=5) == []
+    assert len(lib.discover(interval=None)) == 2
+
+    only = lib.discover(source_family="alpha", acquisition_origin=NATIVE_DOWNLOAD)
+    assert [r.pin for r in only] == [reg.pin]
+    lp = reg.lake_pin()
+    assert (lp.root, lp.digest, lp.scope) == (reg.root, reg.pin, scope)
+    rows = read_snapshot(lp.root, lp.digest, scope)
+    assert len(rows) == 1 and rows[0]["fetched_at"] == FETCH
+    assert rows[0]["data_provider"] == "alpha-v1"
+
+
+def test_minute_leaf_path_uses_interval_segment(tmp_path):
+    cap = "spot-bar-minute"
+    d = date(2024, 1, 31)
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar-minute" / "5m"
+
+    def fetch(cells):
+        return [
+            {
+                "day": d.isoformat(),
+                "symbol": "AAA",
+                "interval": 5,
+                "close": 10.0,
+                "known_at": "2024-01-31T09:36:00Z",
+                "timestamp": "2024-01-31T09:36:00Z",
+                "bar_timestamp": "2024-01-31T09:35:00Z",
+            }
+            for _ in cells
+        ]
+
+    item = make_batch(leaf, "m5", [d], cap=cap, fetch=fetch, interval=5)
+    scope = demand_for(cap, [d], interval=5)
+    reg = lib.publish(
+        "alpha",
+        "CN",
+        "SSE",
+        [item],
+        scope,
+        cutover=Cutover("CN", cap, 5, d, "alpha-v1", "alpha-v1"),
+    )
+    assert reg.root == leaf and reg.interval == 5
+    assert lib.discover(interval=5, capability=cap) == [reg]
+    assert lib.discover(interval=1, capability=cap) == []
+    assert read_snapshot(reg.root, reg.pin, scope)[0]["close"] == 10.0
+
+
+def test_existing_leaf_legacy_import_does_not_mutate_leaf_or_fetched_at(tmp_path):
+    lib_root = tmp_path / "lake"
+    leaf = lib_root / "beta" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    b2 = make_batch(leaf, "b2", [D2], price=20)
+    scope = demand_for("spot-bar", [D1, D2])
+    old_pin = publish_snapshot(
+        leaf,
+        [b1, b2],
+        scope,
+        cutover=policy([D1, D2]),
+        parent=None,
+    )
+    snapshot_files = {
+        p.relative_to(leaf): (p.stat().st_mtime_ns, p.read_bytes())
+        for p in leaf.rglob("*")
+        if p.is_file() and p.name != ".publish.lock"
+    }
+
+    lib = LakeLibrary(lib_root)
+    reg = lib.register_leaf(
+        "beta/CN/SSE/spot-bar",
+        source_family="beta",
+        market="CN",
+        exchange="SSE",
+        acquisition_origin=LEGACY_IMPORT,
+    )
+    assert reg.pin == old_pin
+    assert reg.acquisition_origin == LEGACY_IMPORT
+    assert datetime.fromisoformat(reg.imported_at) > FETCH
+    assert reg.fetched_at_min == FETCH.isoformat()
+    for p in leaf.rglob("*"):
+        if p.is_file() and p.name != ".publish.lock":
+            assert snapshot_files[p.relative_to(leaf)] == (
+                p.stat().st_mtime_ns,
+                p.read_bytes(),
+            )
+    rows = read_snapshot(reg.root, reg.pin, scope)
+    assert {r["fetched_at"] for r in rows} == {FETCH}
+    assert [r.pin for r in lib.discover(acquisition_origin=LEGACY_IMPORT)] == [reg.pin]
+    assert lib.discover(acquisition_origin=NATIVE_DOWNLOAD) == []
+
+
+def test_writer_lock_blocks_other_process_immediately(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    scope = demand_for("spot-bar", [D1])
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    with lib.writer_lock():
+        t0 = time.monotonic()
+        with pytest.raises(LakeLockError), lib.writer_lock():
+            pass
+        with pytest.raises(LakeLockError):
+            lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+        assert time.monotonic() - t0 < 1.0
+    assert lib.discover() == []
+
+    marker = tmp_path / "locked.marker"
+    holder = _run_worker("locker", lib.root, marker)
+    try:
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists(), "lock holder did not acquire .writer.lock"
+        t0 = time.monotonic()
+        with pytest.raises(LakeLockError):
+            lib.rebuild_index()
+        with pytest.raises(LakeLockError):
+            lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+        assert time.monotonic() - t0 < 2.0
+        competitor = _run_worker("competitor", lib.root)
+        out, err = competitor.communicate(timeout=5)
+        assert competitor.returncode == 0 and out.startswith("rejected:"), (out, err)
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+    assert lib.rebuild_index() == 0
+    reg = lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+    assert lib.discover(current_only=True) == [reg]
+
+
+def test_incremental_publish_reuses_objects_and_unregistered_pin_undiscoverable(
+    tmp_path, monkeypatch
+):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    b2 = make_batch(leaf, "b2", [D2], price=20)
+    b3 = make_batch(leaf, "b3", [D3], price=30)
+    s1 = demand_for("spot-bar", [D1])
+    s2 = demand_for("spot-bar", [D1, D2])
+    r1 = lib.publish("alpha", "CN", "SSE", [b1], s1, cutover=policy([D1]))
+    obj_dirs = {p.name: p.stat().st_ino for p in (r1.root / "objects").iterdir() if p.is_dir()}
+    r2 = lib.publish("alpha", "CN", "SSE", [b1, b2], s2, cutover=policy([D1, D2]))
+    assert r2.parent == r1.pin and r2.pin != r1.pin
+    for name, ino in obj_dirs.items():
+        assert (r1.root / "objects" / name).stat().st_ino == ino
+    assert current_snapshot(r2.root) == r2.pin
+    assert {r.pin for r in lib.discover()} == {r1.pin, r2.pin}
+    assert lib.discover(current_only=True)[0].pin == r2.pin
+    assert read_snapshot(r1.root, r1.pin, s1) == read_snapshot(r2.root, r2.pin, s1)
+
+    r3_scope = s2 | demand_for("spot-bar", [D3])
+
+    def boom(*args, **kwargs):
+        raise OSError("simulated interrupt before registration")
+
+    monkeypatch.setattr(lib, "_write_record", boom)
+    with pytest.raises(OSError, match="before registration"):
+        lib.publish(
+            "alpha",
+            "CN",
+            "SSE",
+            [b1, b2, b3],
+            r3_scope,
+            cutover=policy([D1, D2, D3]),
+        )
+    monkeypatch.undo()
+    orphan_pin = current_snapshot(r2.root)
+    assert orphan_pin not in {r.pin for r in lib.discover()}
+    assert lib.rebuild_index() == 2
+    assert {r.pin for r in lib.discover()} == {r1.pin, r2.pin}
+
+    recovered = lib.register_leaf(
+        r2.root.relative_to(lib.root),
+        source_family="alpha",
+        market="CN",
+        exchange="SSE",
+        acquisition_origin=NATIVE_DOWNLOAD,
+        pin=orphan_pin,
+    )
+    assert recovered.pin == orphan_pin
+    assert recovered.parent == r2.pin
+    assert len(read_snapshot(recovered.root, recovered.pin, r3_scope)) == 3
+    assert lib.discover(current_only=True)[0].pin == orphan_pin
+
+
+def test_failed_pointer_switch_keeps_old_pin_and_unlocks(tmp_path, monkeypatch):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    b2 = make_batch(leaf, "b2", [D2], price=20)
+    s1 = demand_for("spot-bar", [D1])
+    r1 = lib.publish("alpha", "CN", "SSE", [b1], s1, cutover=policy([D1]))
+
+    def fail_replace(*args, **kwargs):
+        raise OSError("interrupt at pointer switch")
+
+    monkeypatch.setattr("joseph_dal.lake_snapshot.os.replace", fail_replace)
+    with pytest.raises(OSError, match="pointer switch"):
+        lib.publish(
+            "alpha",
+            "CN",
+            "SSE",
+            [b1, b2],
+            s1 | demand_for("spot-bar", [D2]),
+            cutover=policy([D1, D2]),
+        )
+    monkeypatch.undo()
+    assert current_snapshot(r1.root) == r1.pin
+    assert [r.pin for r in lib.discover()] == [r1.pin]
+    with lib.writer_lock():
+        pass
+
+
+def test_single_source_origin_and_fetched_at_enforced(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    s1 = demand_for("spot-bar", [D1])
+    with pytest.raises(ValueError, match="single leaf source"):
+        lib.publish(
+            "alpha",
+            "CN",
+            "SSE",
+            [b1],
+            s1,
+            cutover=Cutover("CN", "spot-bar", None, D1, "s1", "s2"),
+            source="s1",
+        )
+    with pytest.raises(ValueError, match="invalid acquisition_origin"):
+        lib.publish(
+            "alpha",
+            "CN",
+            "SSE",
+            [b1],
+            s1,
+            cutover=policy([D1]),
+            acquisition_origin="import_time",
+        )
+    missing_fetch = replace(b1, fetched_at={})
+    with pytest.raises(ValueError, match="fetched_at"):
+        lib.publish("alpha", "CN", "SSE", [missing_fetch], s1, cutover=policy([D1]))
+    assert lib.discover() == []
+    other_leaf = lib.root / "beta" / "CN" / "SSE" / "spot-bar"
+    other_pin = publish_snapshot(
+        other_leaf,
+        [make_batch(other_leaf, "ob", [D1], source="beta-v1")],
+        s1,
+        cutover=policy([D1], source="beta-v1"),
+        parent=None,
+    )
+    with pytest.raises(ValueError, match="does not match canonical"):
+        lib.register_leaf(
+            "beta/CN/SSE/spot-bar",
+            source_family="beta",
+            market="CN",
+            exchange="CFFEX",
+            pin=other_pin,
+        )
+    assert ACQUISITION_ORIGINS == {"legacy_import", "native_download"}
+
+
+def test_index_wal_corruption_stale_rows_and_rebuild(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    s1 = demand_for("spot-bar", [D1])
+    alpha_leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    gamma_leaf = lib.root / "gamma" / "CN" / "SSE" / "spot-bar"
+    reg = lib.publish(
+        "alpha", "CN", "SSE", [make_batch(alpha_leaf, "b1", [D1])], s1, cutover=policy([D1])
+    )
+    gb = make_batch(gamma_leaf, "gb", [D1], price=99)
+    orphan_pin = publish_snapshot(gamma_leaf, [gb], s1, cutover=policy([D1]), parent=None)
+    assert orphan_pin != reg.pin
+    assert orphan_pin not in {r.pin for r in lib.discover()}
+
+    conn = sqlite3.connect(lib.index_path)
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    cur = conn.execute("SELECT * FROM registrations")
+    cols = [d[0] for d in cur.description]
+    bogus = list(cur.fetchone())
+    bogus[cols.index("pin")] = "f" * 64
+    bogus[cols.index("leaf")] = "gamma/CN/SSE/spot-bar"
+    conn.execute(
+        f"INSERT INTO registrations ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+        bogus,
+    )
+    conn.execute(
+        "INSERT INTO coverage (leaf, pin, day, symbol) VALUES (?, ?, ?, ?)",
+        ("gamma/CN/SSE/spot-bar", "f" * 64, D1.isoformat(), "AAA"),
+    )
+    conn.commit()
+    conn.close()
+    assert [r.pin for r in lib.discover()] == [reg.pin]
+
+    for suffix in ("-wal", "-shm"):
+        Path(f"{lib.index_path}{suffix}").unlink(missing_ok=True)
+    lib.index_path.write_bytes(b"corrupted sqlite header")
+    assert [r.pin for r in lib.discover()] == [reg.pin]
+    assert lib.rebuild_index() == 1
+    lib.index_path.unlink()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{lib.index_path}{suffix}").unlink(missing_ok=True)
+    assert lib.rebuild_index() == 1
+    assert [r.pin for r in lib.discover()] == [reg.pin]
+
+    record_file = lib.registrations_dir / reg.leaf / f"{reg.pin}.json"
+    tampered = reg.to_record()
+    tampered["source"] = "tampered-source"
+    record_file.write_bytes(json.dumps(tampered).encode())
+    assert lib.discover() == []
+    with pytest.raises(ValueError):
+        lib.rebuild_index()
+
+
+def test_cli_register_discover_rebuild_and_no_scripts_in_lake(tmp_path, capsys):
+    lib = LakeLibrary(tmp_path / "lake")
+    s1 = demand_for("spot-bar", [D1])
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    pin = publish_snapshot(leaf, [b1], s1, cutover=policy([D1]), parent=None)
+    rel = "alpha/CN/SSE/spot-bar"
+    assert (
+        main(
+            [
+                str(lib.root),
+                "register-leaf",
+                rel,
+                "--source-family",
+                "alpha",
+                "--market",
+                "CN",
+                "--exchange",
+                "SSE",
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["pin"] == pin and out["acquisition_origin"] == LEGACY_IMPORT
+
+    assert main([str(lib.root), "discover", "--source", "alpha-v1"]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert len(found) == 1 and found[0]["pin"] == pin
+    assert main([str(lib.root), "rebuild-index"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"indexed": 1}
+    assert not list(lib.root.rglob("*.py"))
+    assert not list(lib.root.rglob("*.sh"))
+
+
+def test_two_strategy_shared_lake_concurrent_read_write_and_single_writer(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    s12 = demand_for("spot-bar", [D1, D2])
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1], price=10)
+    b2 = make_batch(leaf, "b2", [D2], price=20)
+    r1 = lib.publish("alpha", "CN", "SSE", [b1, b2], s12, cutover=policy([D1, D2]))
+    base_closes = sorted(r["close"] for r in read_snapshot(r1.root, r1.pin, s12))
+
+    w_a = make_batch(leaf, "writer-a", [D1, D2], price=50)
+    w_b = make_batch(leaf, "writer-b", [D1, D2], price=80)
+
+    readers = [
+        _run_worker("reader", lib.root, r1.pin, r1.root, json.dumps(base_closes)) for _ in range(3)
+    ]
+    writers = [_run_worker("writer", lib.root, _export_json(w)) for w in (w_a, w_b)]
+
+    w_out = [w.communicate(timeout=30) for w in writers]
+    r_out = [r.communicate(timeout=30) for r in readers]
+    for r, (out, err) in zip(readers, r_out):
+        assert r.returncode == 0, (r.returncode, out, err)
+    assert [w.returncode for w, _ in zip(writers, w_out)] == [0, 0]
+    results = [json.loads(out) for out, _ in w_out]
+    winners = [r for r in results if "pin" in r]
+    losers = [r for r in results if "error" in r]
+    assert len(winners) == 1 and len(losers) == 1, results
+    assert losers[0]["error"] in {"ValueError", "LakeLockError"}
+    assert lib.discover(current_only=True)[0].pin == winners[0]["pin"]
+    assert current_snapshot(r1.root) == winners[0]["pin"]
+    assert {r.pin for r in lib.discover()} == {r1.pin, winners[0]["pin"]}
+    assert sorted(r["close"] for r in read_snapshot(r1.root, r1.pin, s12)) == base_closes
+
+
+def test_f1_meta_registration_subdir_index_and_lock_symlinks_rejected_before_writes(
+    tmp_path,
+):
+    # 1. .lake-meta symlink (empty outside and outside with prebuilt schema-valid DB)
+    for with_prebuilt in (False, True):
+        lib = LakeLibrary(tmp_path / f"lib-meta-{with_prebuilt}")
+        outside = tmp_path / f"outside-meta-{with_prebuilt}"
+        outside.mkdir()
+        if with_prebuilt:
+            from joseph_dal_lake import library as lm
+
+            c = sqlite3.connect(outside / "index.sqlite3")
+            c.executescript(lm._DDL)
+            c.execute(f"PRAGMA user_version={lm._SCHEMA_VERSION}")
+            c.commit()
+            c.close()
+        before = {p.relative_to(outside): p.read_bytes() for p in outside.rglob("*") if p.is_file()}
+        os.symlink(outside, lib.meta_dir)
+        leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+        b1 = make_batch(leaf, "b1", [D1])
+        scope = demand_for("spot-bar", [D1])
+        with pytest.raises(ValueError, match="symlink"):
+            lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+        assert not (leaf / "CURRENT").exists()
+        after = {p.relative_to(outside): p.read_bytes() for p in outside.rglob("*") if p.is_file()}
+        assert after == before
+        with pytest.raises(ValueError, match="symlink"):
+            lib.discover()
+
+    # 2. registrations subdir symlink: must fail before publish_snapshot writes leaf files
+    lib = LakeLibrary(tmp_path / "lib-sub")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    scope = demand_for("spot-bar", [D1])
+    lib._ensure_meta()
+    outside_reg = tmp_path / "outside-reg"
+    outside_reg.mkdir()
+    os.symlink(outside_reg, lib.registrations_dir / "alpha")
+    with pytest.raises(ValueError, match="symlink"):
+        lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+    assert not (leaf / "CURRENT").exists()
+    assert not list(leaf.glob("*.json"))
+    assert not list(outside_reg.iterdir())
+
+    # 3. index.sqlite3 symlink: publish and discover both reject, target untouched
+    lib2 = LakeLibrary(tmp_path / "lib-idx")
+    outside_db = tmp_path / "outside-index.sqlite3"
+    outside_db.write_bytes(b"original-bytes")
+    lib2._ensure_meta()
+    os.symlink(outside_db, lib2.index_path)
+    leaf2 = lib2.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b2 = make_batch(leaf2, "b1", [D1])
+    with pytest.raises(ValueError, match="symlink"):
+        lib2.publish("alpha", "CN", "SSE", [b2], scope, cutover=policy([D1]))
+    assert not (leaf2 / "CURRENT").exists()
+    with pytest.raises(ValueError, match="symlink"):
+        lib2.discover()
+    assert outside_db.read_bytes() == b"original-bytes"
+
+    # 4. .writer.lock symlink: publish rejected, target unchanged, leaf not published
+    lib3 = LakeLibrary(tmp_path / "lib-lock")
+    outside_lock = tmp_path / "outside.lock"
+    outside_lock.write_text("sentinel")
+    os.symlink(outside_lock, lib3.root / ".writer.lock")
+    leaf3 = lib3.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b3 = make_batch(leaf3, "b1", [D1])
+    with pytest.raises(ValueError, match="lock"):
+        lib3.publish("alpha", "CN", "SSE", [b3], scope, cutover=policy([D1]))
+    assert outside_lock.read_text() == "sentinel"
+    assert not (leaf3 / "CURRENT").exists()
+
+
+def test_f1_leaf_path_symlinks_rejected_on_write_and_ignored_on_read(tmp_path):
+    # Intermediate family symlink to outside and internal symlink both rejected.
+    for target_inside in (False, True):
+        lib = LakeLibrary(tmp_path / f"lib-leaf-{target_inside}")
+        if target_inside:
+            target = lib.root / "real-family"
+        else:
+            target = tmp_path / f"outside-family-{target_inside}"
+        target.mkdir(parents=True)
+        os.symlink(target, lib.root / "alpha")
+        leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+        b1 = make_batch(leaf, "b1", [D1])
+        staged_before = {p for p in target.rglob("*") if p.is_file()}
+        with pytest.raises(ValueError, match="symlink"):
+            lib.publish(
+                "alpha",
+                "CN",
+                "SSE",
+                [b1],
+                demand_for("spot-bar", [D1]),
+                cutover=policy([D1]),
+            )
+        assert {p for p in target.rglob("*") if p.is_file()} == staged_before
+        assert not (target / "CN" / "SSE" / "spot-bar" / "CURRENT").exists()
+
+    # Leaf .publish.lock and CURRENT symlink rejected before publish_snapshot writes
+    for link_name in (".publish.lock", "CURRENT"):
+        lib = LakeLibrary(tmp_path / f"lib-leaf-file-{link_name.strip('.')}")
+        leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+        b1 = make_batch(leaf, "b1", [D1])
+        leaf.mkdir(parents=True, exist_ok=True)
+        outside = tmp_path / f"outside-{link_name.strip('.')}"
+        outside.write_text("keep")
+        os.symlink(outside, leaf / link_name)
+        with pytest.raises(ValueError, match="symlink"):
+            lib.publish(
+                "alpha",
+                "CN",
+                "SSE",
+                [b1],
+                demand_for("spot-bar", [D1]),
+                cutover=policy([D1]),
+            )
+        assert outside.read_text() == "keep"
+        assert not list(leaf.glob("*.json"))
+
+    # Read path: symlinked leaf (pointing to a byte-identical copy elsewhere) is refused
+    lib = LakeLibrary(tmp_path / "lib-read-sym")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+    assert lib.discover() == [reg]
+    moved = tmp_path / "moved-leaf"
+    shutil.move(str(leaf), str(moved))
+    os.symlink(moved, leaf)
+    assert lib.discover() == []
+    assert len(read_snapshot(moved, reg.pin, scope)) == 1
+
+
+def test_f2_missing_or_corrupt_index_under_writer_lock_recovers_readonly(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+
+    # Missing index while lock held by another (same-process handle or thread) writer
+    lib.index_path.unlink()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{lib.index_path}{suffix}").unlink(missing_ok=True)
+    with lib.writer_lock():
+        assert lib.discover() == [reg]
+        assert lib.discover(source="alpha-v1", start_day=D1, end_day=D1) == [reg]
+        assert lib.discover(source="other") == []
+    assert not lib.index_path.exists(), "read-only discovery must not create index"
+
+    # Corrupt index under held lock: discover recovers without unlinking corrupt file
+    lib.rebuild_index()
+    lib.index_path.write_bytes(b"corrupt-sqlite-bytes")
+    corrupt_bytes = lib.index_path.read_bytes()
+    with lib.writer_lock():
+        assert lib.discover() == [reg]
+        assert lib.discover(capability="spot-bar-minute") == []
+    assert lib.index_path.read_bytes() == corrupt_bytes
+    assert lib.rebuild_index() == 1
+    assert lib.discover() == [reg]
+
+
+def test_f2_atomic_fresh_index_transaction_and_empty_schema_index(tmp_path, monkeypatch):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1])
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish("alpha", "CN", "SSE", [b1], scope, cutover=policy([D1]))
+
+    # Schema + user_version committed alone (no complete marker): discover still finds pin
+    for suffix in ("-wal", "-shm"):
+        Path(f"{lib.index_path}{suffix}").unlink(missing_ok=True)
+    tmpdb = lib.meta_dir / "bare.sqlite3"
+    c = sqlite3.connect(tmpdb)
+    c.executescript(
+        "CREATE TABLE registrations (leaf TEXT, pin TEXT, PRIMARY KEY (leaf, pin));"
+        "CREATE TABLE coverage (leaf TEXT, pin TEXT, day TEXT, symbol TEXT);"
+        "CREATE TABLE index_state (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;"
+    )
+    c.execute("PRAGMA user_version=1")
+    c.commit()
+    c.close()
+    os.replace(tmpdb, lib.index_path)
+    for suffix in ("-wal", "-shm"):
+        Path(f"{lib.index_path}{suffix}").unlink(missing_ok=True)
+    assert lib.discover() == [reg]
+    assert lib.rebuild_index() == 1
+    assert lib.discover() == [reg]
+
+    # Fresh index build interrupted mid-row insert leaves no valid empty index at index_path
+    lib.index_path.unlink()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{lib.index_path}{suffix}").unlink(missing_ok=True)
+    orig_index = lib._index_registration
+
+    def fail_after_one(conn, item):
+        orig_index(conn, item)
+        raise RuntimeError("simulated crash after row write before commit")
+
+    monkeypatch.setattr(lib, "_index_registration", fail_after_one)
+    with pytest.raises(RuntimeError, match="before commit"):
+        lib.rebuild_index()
+    monkeypatch.undo()
+    if lib.index_path.exists():
+        conn = sqlite3.connect(lib.index_path)
+        assert lib._index_current(conn) is False
+        conn.close()
+    # Reader still recovers from verified registrations and writer can complete cleanly
+    assert lib.discover() == [reg]
+    assert lib.rebuild_index() == 1
+    assert lib.discover() == [reg]
+
+
+def test_source_cutover_consistency_and_bogus_coverage_rejected(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    b1 = make_batch(leaf, "b1", [D1], source="real-source")
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish(
+        "alpha",
+        "CN",
+        "SSE",
+        [b1],
+        scope,
+        cutover=policy([D1], source="real-source"),
+    )
+
+    # Bogus SQLite coverage rows cannot establish coverage outside manifest scope
+    conn = sqlite3.connect(lib.index_path)
+    conn.execute(
+        "INSERT INTO coverage (leaf, pin, day, symbol) VALUES (?, ?, ?, ?)",
+        (reg.leaf, reg.pin, "2030-01-01", "ZZZ"),
+    )
+    conn.commit()
+    conn.close()
+    assert lib.discover(start_day="2030-01-01", end_day="2030-01-01", symbols=["ZZZ"]) == []
+    assert lib.discover(start_day=D1, end_day=D1, symbols=["AAA"]) == [reg]
+
+    # Forged source in both immutable record and SQLite index row fails cutover check
+    rec_path = lib.registrations_dir / reg.leaf / f"{reg.pin}.json"
+    rec = json.loads(rec_path.read_text())
+    rec["source"] = "forged-source"
+    rec_path.write_text(json.dumps(rec))
+    conn = sqlite3.connect(lib.index_path)
+    conn.execute("UPDATE registrations SET source=? WHERE pin=?", ("forged-source", reg.pin))
+    conn.commit()
+    conn.close()
+    assert lib.discover(source="forged-source") == []
+    assert lib.discover() == []
+    assert lib.discover(source="real-source") == []
+    with pytest.raises(ValueError, match="source"):
+        lib.rebuild_index()
+
+
+def test_healthy_index_inode_stable_during_incremental_publish_and_rebuild(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    days = [D1 + timedelta(days=k) for k in range(4)]
+    singles = [make_batch(leaf, f"d{k}", [day], price=10 + k) for k, day in enumerate(days)]
+    s1 = demand_for("spot-bar", [D1])
+    r1 = lib.publish("alpha", "CN", "SSE", [singles[0]], s1, cutover=policy([D1]))
+    st = lib.index_path.stat()
+    fd = os.open(lib.index_path, os.O_RDONLY)
+    try:
+        for i in range(1, 4):
+            scope = demand_for("spot-bar", days[: i + 1])
+            lib.publish(
+                "alpha",
+                "CN",
+                "SSE",
+                singles[: i + 1],
+                scope,
+                cutover=policy(days[: i + 1]),
+            )
+        st2 = lib.index_path.stat()
+        assert (st2.st_dev, st2.st_ino) == (st.st_dev, st.st_ino)
+        assert lib.rebuild_index() == 4
+        st3 = lib.index_path.stat()
+        assert (st3.st_dev, st3.st_ino) == (st.st_dev, st.st_ino)
+        assert r1.pin in {r.pin for r in lib.discover()}
+    finally:
+        os.close(fd)

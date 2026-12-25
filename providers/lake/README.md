@@ -56,3 +56,104 @@ can reuse prepared revisions under the same pin and strict replay
 reads those revisions. The source identity includes the pin. Original
 source, acquisition time and revision remain in the row metadata.
 This reader confers no exception to governed admission checks.
+
+## Shared local lake directory
+
+`joseph_dal_lake.LakeLibrary` manages one local lake root that several offline
+strategies can read concurrently while at most one local writer publishes.
+The lake directory holds data and metadata only (never migration scripts).
+
+Layout is `<source-family>/<market>/<exchange>/<capability>[/<interval>m]`:
+
+- `feed_a/CN/CFFEX/future-bar-minute/5m` (minute dataset with interval 5)
+- `feed_b/CN/SSE/spot-bar` (daily dataset, no interval segment)
+
+Each leaf is a standard DAL snapshot root (`LakePin.root`) with its own
+`.publish.lock`, `CURRENT`, parent digest and `objects/` store. A leaf binds
+exactly one receipt `source`: `cutover.history == cutover.increment == source`,
+every chunk and receipt `record.source` equals it, and every row `data_provider`
+equals it. Cross-source mixing inside one leaf is rejected. Exchange is recorded
+in the registration. Fixed-source reads use a specific pin and never substitute
+another source.
+
+```python
+from datetime import date
+from pathlib import Path
+
+from joseph_dal.lake_snapshot import read_snapshot
+from joseph_dal_lake import LakeLibrary
+
+lib = LakeLibrary(Path("local-lake"))
+
+# Incremental publication from LakeExport batches (default native_download).
+# export_window must write each batch to its own staging subdirectory inside
+# the leaf, e.g. lake_dir=leaf / "_staging" / batch_id. Objects already staged
+# in leaf/objects/ are reused on retries. parent defaults to current CURRENT.
+reg = lib.publish("feed_a", "CN", "CFFEX", exports, demand, cutover=cutover)
+
+# Or register an existing leaf directory (default legacy_import), pinned to
+# CURRENT unless pin=... is given. Leaf files are left unchanged.
+reg = lib.register_leaf(
+    "feed_b/CN/SSE/spot-bar",
+    source_family="feed_b",
+    market="CN",
+    exchange="SSE",
+    acquisition_origin="legacy_import",
+)
+
+found = lib.discover(
+    market="CN",
+    exchange="SSE",
+    capability="spot-bar",
+    start_day=date(2024, 1, 1),
+    end_day=date(2024, 12, 31),
+)
+for item in found:
+    pin = item.pin  # immutable snapshot digest
+    lake_pin = item.lake_pin()  # LakePin(root, digest, scope)
+    rows = read_snapshot(item.root, item.pin, cells)  # full offline validation
+    # Batch factories keep working with {"root": str(item.root), "pin": item.pin}
+```
+
+### Locks, registrations, index and failure recovery
+
+- The library root holds `.writer.lock` with a nonblocking exclusive `flock`.
+  A competing writer (`publish`, `register_leaf`, `rebuild_index` or an explicit
+  `writer_lock()` block) fails immediately with `LakeLockError`. The writer
+  re-checks parent and contents inside the lock; staging and validation finish
+  before a short SQLite transaction updates the index.
+- Each pin has an immutable registration record at
+  `.lake-meta/registrations/<leaf-path>/<pin>.json` recording exact `source`,
+  `source_family`, `market`, `exchange`, `capability`, `interval`, `parent`,
+  `acquisition_origin` (`legacy_import` or `native_download`), original
+  `fetched_at` range and a separate `imported_at` timestamp. Re-registering an
+  identical record is idempotent and keeps the first `imported_at`; a different
+  record for the same pin is rejected. Original `fetched_at` is never replaced
+  with the import time, and missing original `fetched_at` fails closed.
+- The SQLite WAL index is `.lake-meta/index.sqlite3`, with coverage rows by
+  date and symbol and lookups by market, exact source, capability, interval,
+  exchange and `acquisition_origin`. It is derived metadata, not data proof:
+  pins without a completed registration are never discoverable, even if
+  `CURRENT` or `<pin>.json` already exists after an interrupted publish. Index
+  rows are cross-checked against the on-disk registration and manifest digest,
+  and returned `scope` is read from the digest-verified manifest.
+- `discover()` is read-only: it never takes `.writer.lock` and never writes or
+  unlinks the index. It closes its SQLite read transaction before checking any
+  manifest or market data. When the index is missing, corrupt or incomplete,
+  including while another writer holds `.writer.lock`, `discover()` recovers
+  read-only from verified registration files whose source, capability and
+  interval match the pinned manifest cutover. Writers update a healthy index
+  in short upsert transactions; a rebuild commits schema, rows, `user_version`
+  and completion marker in one transaction (`rebuild_index()` rebuilds
+  explicitly). Symlinks in metadata, registration, index, lock or leaf paths
+  are rejected before writes and never followed on reads. Readers holding an
+  old pin keep reproducing the old snapshot after `CURRENT` advances.
+
+Migration CLI (packaged in Lake, no scripts added to storage):
+
+```sh
+joseph-dal-lake ROOT register-leaf feed_b/CN/SSE/spot-bar \
+  --source-family feed_b --market CN --exchange SSE
+joseph-dal-lake ROOT discover --market CN --capability spot-bar
+joseph-dal-lake ROOT rebuild-index
+```
