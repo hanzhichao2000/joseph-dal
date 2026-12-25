@@ -321,16 +321,21 @@ class LakeChecks:
                         )
                 expected[(cell, stamp, _key(row))] += 1
             actual: Counter[tuple[CoverageCell, datetime, str]] = Counter()
+            verified_scope: set[CoverageCell] = set()
             for item in result.revisions:
                 if cap == "future-contract-catalog":
                     cached = catalog_clocks(item.revision)
                     if any(cached.get(c) != clocks.get(c) for c in item.scope):
                         raise ValueError("catalog completeness differs from selected lake receipts")
-                self._verify_empty_evidence(item, covered_empty, frozenset(cells) & pin.scope)
+                item_scope = frozenset(item.scope) & cells & pin.scope
+                self._verify_empty_evidence(item, covered_empty, item_scope)
+                verified_scope.update(item_scope)
                 for cell, stamp, row in _decode_scoped(
                     item.provider, item.revision, cap, item.scope
                 ):
                     actual[(cell, stamp, _key(row))] += 1
+            if verified_scope != cells:
+                raise ValueError("selected revisions do not cover snapshot scope")
             actual_cells = {key[0] for key in actual}
             if actual_cells & covered_empty:
                 raise ValueError("covered_empty cell carries decoded rows")

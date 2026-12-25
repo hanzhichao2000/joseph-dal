@@ -739,3 +739,74 @@ def test_snapshot_manifest_raw_sha256_and_pin_settings_mismatch(tmp_path, monkey
     )
     with pytest.raises(AdmissionError, match="identity"):
         admit_capabilities(conflicting_settings)
+
+
+def test_lake_empty_evidence_is_scoped_to_each_cached_revision(tmp_path, monkeypatch):
+    from test_daily_selection_admission import CAT
+
+    req, empty, populated, _ = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    pin = req.lake_snapshots[CAT]
+
+    def subset(cells, label):
+        scope = frozenset(cells)
+        return replace(
+            req,
+            demands={CAT: scope},
+            work_dir=tmp_path / label,
+            lake_snapshots={CAT: LakePin(pin.root, pin.digest, scope)},
+        )
+
+    assert admit_capabilities(subset({populated}, "populated-first")).capability(CAT).scope == {
+        populated
+    }
+    assert admit_capabilities(subset({empty}, "empty-first")).capability(CAT).scope == {empty}
+    combined = admit_capabilities(subset({empty, populated}, "combined"))
+    result = combined.capability(CAT).result
+    assert len(result.revisions) == 2
+    assert {frozenset(item.scope) for item in result.revisions} == {
+        frozenset({empty}),
+        frozenset({populated}),
+    }
+    assert admit_capabilities(subset({empty, populated}, "combined-warm")).capability(
+        CAT
+    ).scope == {empty, populated}
+    assert admit_capabilities(subset({empty}, "empty-warm")).capability(CAT).scope == {empty}
+
+    empty_item = next(item for item in result.revisions if empty in item.scope)
+    populated_item = next(item for item in result.revisions if populated in item.scope)
+    missing_revision = replace(result, revisions=(populated_item,))
+    with pytest.raises(AdmissionError, match="selected revisions do not cover snapshot scope"):
+        LakeChecks(req, req.sources).verify(
+            CAT, missing_revision, frozenset({empty, populated}), req.context.cutoff
+        )
+    provider_type = (
+        empty_item.provider if isinstance(empty_item.provider, type) else type(empty_item.provider)
+    )
+    original = provider_type.covered_empty
+    assert empty in empty_item.provider.covered_empty(empty_item.revision)
+    assert CAT in LakeChecks(req, req.sources).pins
+    calls = []
+
+    def forged(self, revision):
+        calls.append(revision.record.revision_id)
+        if revision.record.revision_id == empty_item.revision.record.revision_id:
+            return frozenset()
+        return original(self, revision)
+
+    monkeypatch.setattr(provider_type, "covered_empty", forged)
+    with pytest.raises(AdmissionError, match="covered_empty proof differs"):
+        LakeChecks(req, req.sources).verify(
+            CAT, result, frozenset({empty, populated}), req.context.cutoff
+        )
+    assert calls
+
+    def false_empty(self, revision):
+        if revision.record.revision_id == populated_item.revision.record.revision_id:
+            return frozenset({populated})
+        return original(self, revision)
+
+    monkeypatch.setattr(provider_type, "covered_empty", false_empty)
+    with pytest.raises(AdmissionError, match="covered_empty proof differs"):
+        LakeChecks(req, req.sources).verify(
+            CAT, result, frozenset({empty, populated}), req.context.cutoff
+        )
