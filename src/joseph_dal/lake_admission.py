@@ -1,16 +1,15 @@
-"""Request-scoped proof of immutable lake inputs, including cached physical rows."""
+"""Request-scoped proof of immutable snapshot inputs, independent of plugin names."""
 
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
 from pathlib import Path
-from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import PreflightResult
@@ -49,30 +48,141 @@ def _key(row: Row) -> str:
     return json.dumps(_pack(row), sort_keys=True)
 
 
+def provider_evidence_type(registration: Any, spec: Any) -> str:
+    """Read the declared evidence kind from registration/spec metadata, never names."""
+    if isinstance(spec, RowProviderSpec):
+        return spec.evidence_type
+    declared = getattr(registration, "row_spec", None)
+    if isinstance(declared, RowProviderSpec):
+        return declared.evidence_type
+    return "receipt"
+
+
+def _locator_from_mapping(value: Mapping[str, Any] | None) -> tuple[Any, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    has_root, has_pin = "root" in value, "pin" in value
+    if has_root and has_pin:
+        return value["root"], value["pin"]
+    if has_root or has_pin:
+        return (value.get("root"), value.get("pin"))
+    return None
+
+
 class LakeChecks:
     """Keep proof local to the admission. Never reuse a prior verification decision."""
 
-    def __init__(self, request: AdmissionRequest, sources: Mapping[str, tuple[str, ...]]) -> None:
+    def __init__(
+        self,
+        request: AdmissionRequest,
+        sources: Mapping[str, tuple[str, ...]],
+        *,
+        snapshot_pins: Mapping[str, LakePin] | None = None,
+    ) -> None:
         from joseph_dal.admission import AdmissionError
-        from joseph_dal.lake_snapshot import snapshot_cell, snapshot_layout
-        from joseph_dal.row_registration import register_row_provider
+        from joseph_dal.lake_snapshot import _load, snapshot_layout
         from joseph_dal.schemas import default_registry
 
         self.request = request
         self.seen: dict[str, set[CoverageCell]] = {}
-        self.pins = dict(request.lake_snapshots)
-        specs = {
-            name: getattr(request.providers[name].provider, "row_spec", None)
-            for ids in sources.values()
-            for name in ids
-        }
-        if not self.pins:
-            if any(isinstance(getattr(spec, "fetch", None), LakeRows) for spec in specs.values()):
-                raise AdmissionError("lake providers require explicit lake_snapshots")
+        raw_pins = (
+            dict(snapshot_pins) if snapshot_pins is not None else dict(request.lake_snapshots)
+        )
+        provider_settings = request.provider_settings or {}
+
+        demand_cells: dict[str, set[CoverageCell]] = {cap: set() for cap in sources}
+        for raw_values in request.demands.values():
+            if isinstance(raw_values, (str, bytes)):
+                continue
+            for cell in raw_values:
+                if isinstance(cell, CoverageCell) and cell.capability_id in demand_cells:
+                    demand_cells[cell.capability_id].add(cell)
+
+        def provider_kind(name: str) -> tuple[str, Any, Any]:
+            registration = request.providers[name]
+            spec = getattr(registration.provider, "row_spec", None)
+            return provider_evidence_type(registration, spec), registration, spec
+
+        snapshot_caps: set[str] = set()
+        for cap, names in sources.items():
+            for name in names:
+                if name not in request.providers:
+                    continue
+                kind, _, _ = provider_kind(name)
+                if kind == "snapshot":
+                    snapshot_caps.add(cap)
+
+        if not raw_pins and not snapshot_caps:
+            self.pins: dict[str, LakePin] = {}
+            self._full_scope: set[str] = set()
             return
+
+        pins: dict[str, LakePin] = {}
+        full_scope: set[str] = set()
+        if raw_pins:
+            if set(raw_pins) != set(sources) or not snapshot_caps >= set(raw_pins):
+                if set(raw_pins) != set(sources):
+                    raise AdmissionError(
+                        "lake requires complete, unmixed snapshot proof and offline sources"
+                    )
+                bad = sorted(set(raw_pins) - snapshot_caps)
+                raise AdmissionError(
+                    f"snapshot evidence_type is required for pinned capability {bad[0]!r}"
+                )
+            for cap, pin in raw_pins.items():
+                if not isinstance(pin, LakePin):
+                    raise AdmissionError(f"invalid lake pin for {cap}")
+                if not isinstance(pin.scope, frozenset) or not pin.scope:
+                    raise AdmissionError(f"invalid lake pin scope for {cap}")
+                pins[cap] = LakePin(Path(pin.root), pin.digest, pin.scope)
+            full_scope = set(pins)
+        else:
+            if snapshot_caps != set(sources):
+                raise AdmissionError(
+                    "lake requires complete, unmixed snapshot proof and offline sources"
+                )
+            for cap, names in sources.items():
+                if len(names) != 1:
+                    raise AdmissionError(f"ambiguous source for snapshot capability {cap}")
+                name = names[0]
+                _, _, spec = provider_kind(name)
+                settings = (
+                    provider_settings.get(name) if isinstance(provider_settings, Mapping) else None
+                )
+                settings_loc = _locator_from_mapping(
+                    settings if isinstance(settings, Mapping) else None
+                )
+                ref_loc = _locator_from_mapping(
+                    spec.evidence_ref if isinstance(spec, RowProviderSpec) else None
+                )
+                if settings_loc is not None and ref_loc is not None:
+                    if settings_loc[0] is None or settings_loc[1] is None:
+                        raise AdmissionError(
+                            f"snapshot provider {name!r} requires root and pin configuration"
+                        )
+                    if (
+                        ref_loc[0] is None
+                        or ref_loc[1] is None
+                        or Path(settings_loc[0]).resolve() != Path(ref_loc[0]).resolve()
+                        or settings_loc[1] != ref_loc[1]
+                    ):
+                        raise AdmissionError(f"snapshot pin identity mismatch for {cap}")
+                locator = settings_loc or ref_loc
+                if locator is None or locator[0] is None or locator[1] is None:
+                    raise AdmissionError(
+                        f"snapshot provider {name!r} requires root and pin configuration"
+                    )
+                root, digest = locator
+                scope = frozenset(demand_cells.get(cap, ()))
+                if not scope:
+                    doc = _load(Path(root), str(digest))
+                    from joseph_dal.export import _demand_from_json
+
+                    scope = frozenset(_demand_from_json(doc["scope"]))
+                pins[cap] = LakePin(Path(root), str(digest), scope)
+
         if (
-            set(self.pins) != set(sources)
-            or request.authority is not None
+            request.authority is not None
             or request.expected_records
             or request.revisions
             or request.allow_partial
@@ -85,58 +195,90 @@ class LakeChecks:
             raise AdmissionError(
                 "lake requires complete, unmixed snapshot proof and offline sources"
             )
-        providers = {}
+
         registry = default_registry()
-        for cap, pin in self.pins.items():
+        used_names: set[str] = set()
+        for cap, pin in pins.items():
             if (
-                len(sources[cap]) != 1
-                or type(pin) is not LakePin
-                or not isinstance(pin.root, Path)
-                or not isinstance(pin.digest, str)
-                or not pin.scope
+                re.fullmatch(r"[0-9a-f]{64}", pin.digest) is None
                 or not isinstance(pin.scope, frozenset)
+                or not pin.scope
             ):
-                raise AdmissionError(f"invalid lake pin or ambiguous source for {cap}")
-            name = sources[cap][0]
-            spec = specs[name]
+                raise AdmissionError(f"invalid lake pin or scope for {cap}")
+            names = sources.get(cap, ())
+            if len(names) != 1:
+                raise AdmissionError(f"ambiguous source for snapshot pin on {cap}")
+            name = names[0]
+            if name in used_names or name not in request.providers:
+                raise AdmissionError(f"snapshot provider identity mismatch for {cap}")
+            used_names.add(name)
+            kind, registration, spec = provider_kind(name)
             if (
-                not isinstance(spec, RowProviderSpec)
-                or type(spec.fetch) is not LakeRows
-                or spec.fetch != LakeRows(pin.root.resolve(), pin.digest)
+                kind != "snapshot"
+                or not isinstance(spec, RowProviderSpec)
                 or spec.capability_id != cap
                 or spec.provider_id != name
-                or spec.transports != ("file",)
-                or request.providers[name].transports != ("file",)
-                or spec.source != f"{name}.{pin.digest}"
-                or name in providers
+                or tuple(spec.transports) != ("file",)
+                or tuple(registration.transports) != ("file",)
             ):
-                raise AdmissionError(f"lake reader identity mismatch for {cap}")
+                raise AdmissionError(
+                    f"snapshot reader identity or evidence_type mismatch for {cap}"
+                )
+            for locator in (
+                _locator_from_mapping(
+                    spec.evidence_ref if isinstance(spec, RowProviderSpec) else None
+                ),
+                _locator_from_mapping(
+                    provider_settings.get(name) if isinstance(provider_settings, Mapping) else None
+                ),
+            ):
+                if locator is not None:
+                    loc_root, loc_digest = locator
+                    if (
+                        loc_root is None
+                        or loc_digest is None
+                        or Path(loc_root).resolve() != pin.root.resolve()
+                        or loc_digest != pin.digest
+                    ):
+                        raise AdmissionError(f"snapshot pin identity mismatch for {cap}")
             try:
                 fields, interval = snapshot_layout(pin.root, pin.digest, cap)
-                if spec.fields != fields or any(
+                if tuple(spec.fields) != tuple(fields) or any(
                     c.capability_id != cap or c.interval != interval for c in pin.scope
                 ):
                     raise ValueError("layout or scope mismatch")
-                schema = registry.for_capability(cap)
-                # Reconstruct the reader without accepting provider callbacks or auth.
-                trusted = RowProviderSpec(
-                    provider_id=name,
-                    capability_id=cap,
-                    fields=fields,
-                    pit_fields=tuple(f for f in schema.pit_fields if f in fields),
-                    cell_key=partial(snapshot_cell, cap),
-                    fetch=LakeRows(pin.root.resolve(), pin.digest),
-                    source_identity=spec.source,
-                    transports=("file",),
-                    supported_intervals=(interval,) if interval is not None else (),
-                )
-                providers[name] = register_row_provider(trusted, registry=registry)
+                registry.for_capability(cap)
             except (ValueError, TypeError, KeyError, OSError) as exc:
                 raise AdmissionError(f"invalid lake snapshot {cap}: {exc}") from exc
+            pins[cap] = pin
             self.seen[cap] = set()
-        self.request = replace(
-            request, providers=providers, lake_snapshots=MappingProxyType(self.pins)
-        )
+
+        self.pins = pins
+        self._full_scope = full_scope
+        self.request = request
+
+    def provenance_for(self, cap: str) -> dict[str, Any]:
+        if cap not in self.pins:
+            return {}
+        return {"lake_snapshot": self.pins[cap].digest, "evidence_type": "snapshot"}
+
+    def _verify_empty_evidence(
+        self, item: Any, covered_empty: frozenset[CoverageCell], scope: frozenset[CoverageCell]
+    ) -> None:
+        from joseph_dal.partitioned import read_partition_manifest
+
+        manifest = read_partition_manifest(item.revision)
+        method = getattr(item.provider, "covered_empty", None)
+        if callable(method):
+            reported = method(item.revision)
+        else:
+            reported = manifest.empty_cells
+        if not isinstance(reported, frozenset):
+            raise TypeError("covered_empty proof must be a frozenset")
+        if not reported <= manifest.coverage.cells:
+            raise ValueError("covered_empty proof outside partition coverage")
+        if {c for c in reported if c in scope} != {c for c in covered_empty if c in scope}:
+            raise ValueError("covered_empty proof differs from snapshot empty_cells")
 
     def verify(
         self,
@@ -146,9 +288,13 @@ class LakeChecks:
         cutoff: datetime | None,
     ) -> None:
         from joseph_dal.admission import AdmissionError
-        from joseph_dal.lake_snapshot import _snapshot_inputs, catalog_clocks, snapshot_cell
+        from joseph_dal.lake_snapshot import (
+            _snapshot_inputs,
+            catalog_clocks,
+            snapshot_cell,
+        )
 
-        if not self.pins:
+        if not self.pins or cap not in self.pins:
             return
         pin = self.pins[cap]
         try:
@@ -180,21 +326,38 @@ class LakeChecks:
                     cached = catalog_clocks(item.revision)
                     if any(cached.get(c) != clocks.get(c) for c in item.scope):
                         raise ValueError("catalog completeness differs from selected lake receipts")
+                self._verify_empty_evidence(item, covered_empty, frozenset(cells) & pin.scope)
                 for cell, stamp, row in _decode_scoped(
                     item.provider, item.revision, cap, item.scope
                 ):
                     actual[(cell, stamp, _key(row))] += 1
-            if expected != actual or ({key[0] for key in actual} | covered_empty) != cells:
+            actual_cells = {key[0] for key in actual}
+            if actual_cells & covered_empty:
+                raise ValueError("covered_empty cell carries decoded rows")
+            if expected != actual or (actual_cells | covered_empty) != cells:
                 raise ValueError("decoded revisions disagree with snapshot")
-        except (ValueError, TypeError, KeyError, OSError) as exc:
+        except AdmissionError:
+            raise
+        except Exception as exc:
             raise AdmissionError(f"invalid lake snapshot {cap}: {exc}") from exc
         self.seen[cap].update(cells)
 
     def finish(self, derived: Mapping[str, frozenset[CoverageCell]]) -> None:
         from joseph_dal.admission import AdmissionError
 
-        if self.pins and (
-            any(self.seen[cap] != pin.scope for cap, pin in self.pins.items())
-            or any(not cells <= self.seen.get(cap, set()) for cap, cells in derived.items())
-        ):
+        if not self.pins:
+            return
+        explicit_mismatch = any(
+            cap in self._full_scope and self.seen[cap] != pin.scope
+            for cap, pin in self.pins.items()
+        )
+        inferred_missing = any(
+            cap not in self._full_scope and not self.seen.get(cap) for cap in self.pins
+        )
+        derived_missing = any(
+            not cells <= self.seen.get(cap, set())
+            for cap, cells in derived.items()
+            if cap in self.pins
+        )
+        if explicit_mismatch or inferred_missing or derived_missing:
             raise AdmissionError("lake snapshot scope differs from selected or derived demand")

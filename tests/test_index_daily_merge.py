@@ -30,7 +30,7 @@ def test_schema_optional_index_clocks_preserve_spot_v1():
         lambda cells: [],
     )
     assert registry.validate(spec) == spec
-    assert len(registry.schemas()) == 14
+    assert len(registry.schemas()) == 15
     assert (
         "index-constituents" in registry
         and "future-bar" in registry

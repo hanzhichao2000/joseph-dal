@@ -33,6 +33,8 @@ def _factory(capability: str) -> RowProviderFactory:
             supported_intervals=(interval,) if interval is not None else (),
             cell_key=key,
             fetch=LakeRows(path, pin),
+            evidence_type="snapshot",
+            evidence_ref={"root": str(path), "pin": pin},
         )
 
     return RowProviderFactory(name, capability, create)

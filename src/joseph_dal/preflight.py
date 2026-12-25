@@ -1013,6 +1013,7 @@ def _preflight(
         if field_schema is None or not target or not items:
             return scan
         missing_by_key: dict[tuple[CoverageCell, str], set[str]] = {}
+        schema_seen: set[CoverageCell] = set()
         empty_method = getattr(provider, "covered_empty", None)
         schema_field_names = set(field_schema.fields)
         for item in items:
@@ -1023,8 +1024,8 @@ def _preflight(
             if callable(empty_method):
                 try:
                     value = empty_method(item.revision)
-                except Exception:  # noqa: BLE001
-                    value = None
+                except Exception as exc:
+                    raise ValueError(f"covered_empty verification failed: {exc}") from exc
                 if isinstance(value, frozenset):
                     scan.empty_cells.update(cell for cell in value if cell in item_scope)
             events = _decode_scoped(provider, item.revision, spec.capability_id, item_scope)
@@ -1036,6 +1037,15 @@ def _preflight(
                 for cell, _stamp, row in events:
                     if cell not in item_scope or not isinstance(row, Mapping):
                         continue
+                    if field_schema.row_validator is not None:
+                        field_schema.row_validator(cell, row)
+                    if field_schema.explicit_field_clocks:
+                        from joseph_dal.row_provider import _schema_clocked_fields
+
+                        _schema_clocked_fields(spec.capability_id, dict(row), _stamp)
+                    if field_schema.unique_per_cell and cell in schema_seen:
+                        raise ValueError(f"{spec.capability_id}: duplicate row for {cell}")
+                    schema_seen.add(cell)
                     item_pit.add(revision_id, cell, row)
                     contract = row_contract_name(cell, row)
                     scan.contracts.setdefault(cell, set()).add(contract)
@@ -1065,6 +1075,8 @@ def _preflight(
                 if callable(close):
                     close()
             pit_tally.update(item_pit)
+        if field_schema.unique_per_cell and target - schema_seen:
+            raise ValueError(f"{spec.capability_id}: missing row for covered cell")
         for (cell, contract), names in sorted(
             missing_by_key.items(),
             key=lambda pair: (_supersession_sort_key(pair[0][0]), pair[0][1]),
@@ -1393,6 +1405,7 @@ def _preflight(
                 f"preflight reused={len(requested - remaining)} remaining={len(remaining)}",
                 file=sys.stderr,
             )
+        schema_pinned_scopes: list[Any] = []
         for index, row in enumerate(inputs):
             root = Path(row["root"])
             expected = (
@@ -1422,6 +1435,12 @@ def _preflight(
                 cell.capability_id != spec.capability_id for cell in value.cells
             ):
                 raise ValueError("coverage identity mismatch")
+            if (
+                value.supported
+                and field_schema is not None
+                and (field_schema.row_validator is not None or field_schema.unique_per_cell)
+            ):
+                schema_pinned_scopes.append(ScopedRevision(reader, value.cells, spec.provider))
             cells = value.cells & requested if value.supported else frozenset()
             if replay_rows is not None:
                 replay_scope = replay_scopes[index]
@@ -1543,10 +1562,35 @@ def _preflight(
                 if (
                     field_schema is not None
                     and not dispatch_partial
-                    and (row_spec_fields is not None or not explicit_pin)
+                    and (
+                        row_spec_fields is not None
+                        or not explicit_pin
+                        or field_schema.row_validator is not None
+                        or field_schema.unique_per_cell
+                    )
                 ):
                     covered_before = {cell for item in scoped for cell in item.scope} & requested
-                    initial_scan = scan_field_rows(scoped, covered_before)
+                    pinned_ids = {item.revision.record.revision_id for item in schema_pinned_scopes}
+                    scan_items = schema_pinned_scopes + [
+                        item
+                        for item in scoped
+                        if item.revision.record.revision_id not in pinned_ids
+                    ]
+                    scan_target = {cell for item in scan_items for cell in item.scope}
+                    initial_scan = scan_field_rows(scan_items, scan_target)
+                    initial_scan.entries = [
+                        entry
+                        for entry in initial_scan.entries
+                        if any(
+                            cell in covered_before
+                            and cell.capability_id == entry["capability_id"]
+                            and cell.day.isoformat() == entry["day"]
+                            and cell.symbol == entry["symbol"]
+                            and cell.interval == entry.get("interval")
+                            for cell in covered_before
+                        )
+                    ]
+                    initial_scan.gap_cells.intersection_update(covered_before)
                     initial_entries = list(initial_scan.entries)
                     initial_gap_cells = set(initial_scan.gap_cells)
                     declared_by_cell: dict[CoverageCell, frozenset[str]] = {}

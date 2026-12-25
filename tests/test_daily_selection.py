@@ -246,3 +246,31 @@ def test_activation(catalog):
 
     plugin = activate_filters(["futures"])["futures"]
     assert plugin.observation_demand(DAY, PREV, catalog, CUTOFF, "CFFEX.IF%1").items == {A, B}
+
+
+@pytest.mark.parametrize("rule", ["@1", "%1", "$1", "*1"])
+def test_selector_uses_only_previous_session_catalog_and_physical_bars(tmp_path, catalog, rule):
+    plugin = FuturesUniverseFilter()
+    selector = PRODUCT.symbol + rule
+    demand = plugin.observation_demand(DAY, PREV, catalog, CUTOFF, selector, config={})
+    assert all(cell.capability_id == "future-bar" and cell.day == PREV for cell in demand.items)
+    inputs = {"catalog": catalog, "cutoff": CUTOFF}
+    if demand.items:
+        requested = []
+
+        def admit(cells):
+            requested.extend(cells)
+            return result(tmp_path, "physical", [(c, bar(c)) for c in cells])
+
+        bars = DailyBars(catalog, CELL, CUTOFF, "test")
+        bars.prepare(demand, admit)
+        assert set(requested) == {A, B}
+        assert all(c.day == PREV and c.symbol in {A.symbol, B.symbol} for c in requested)
+        inputs["daily_bars"] = bars
+    selected = plugin.resolve(DAY, PREV, inputs, selector, "i", {})
+    assert isinstance(selected, Resolved)
+    assert selected.contract in {A.symbol, B.symbol}
+    assert selected.receipt.previous_day == PREV
+    assert {json.loads(i)["revision_id"] for i in selected.receipt.input_identities} == (
+        {"catalog", "physical"} if demand.items else {"catalog"}
+    )

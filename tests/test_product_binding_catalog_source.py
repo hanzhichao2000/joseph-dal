@@ -1421,3 +1421,79 @@ def test_day_only_costs_multi_product_catalog_products_sparse_and_exact_roster(t
         "execution-terms",
     )
     assert sorted(r["symbol"] for r in warm_rows) == list(expected_all)
+
+
+def test_empty_product_catalog_does_not_suppress_other_terms(tmp_path, monkeypatch):
+    from joseph_dal.batch import _BatchSource
+
+    dispatched = []
+    original_acquire = _BatchSource.acquire
+
+    def spy_acquire(source, demand):
+        dispatched.extend((source.registration.provider_id, cell.capability_id) for cell in demand)
+        yield from original_acquire(source, demand)
+
+    monkeypatch.setattr(_BatchSource, "acquire", spy_acquire)
+    stack = FixtureStack()
+    stack.catalog_data[(T1, "CFFEX.IM")] = []
+    stack.catalog_data[(T1, "CFFEX.IC")] = [("CFFEX.IC2403", date(2023, 12, 1))]
+    cell = CoverageCell("execution-terms", T1, None)
+    result = stack.admit(
+        tmp_path,
+        {"execution-terms": {cell}},
+        AdmissionContext(
+            session_days=frozenset({T1}),
+            selector="CFFEX.IF%1",
+            catalog_products=frozenset({"CFFEX.IF", "CFFEX.IC", "CFFEX.IM"}),
+        ),
+    )
+    binding = stack.cost_bindings[-1][0]
+    assert binding.for_product("CFFEX.IM", T1) == ()
+    assert {cap for _, cap in dispatched} == {"future-contract-catalog", "execution-terms"}
+    assert sum(cap == "contract-observation" for _, cap in dispatched) == 0
+    rows = _read_rows(
+        stack.providers["binding-costs-src"],
+        result.capability("execution-terms").result.revisions,
+        "execution-terms",
+    )
+    assert {r["symbol"] for r in rows} == set(OLD_CONTRACTS + (NEW_CONTRACT,)) | {"CFFEX.IC2403"}
+    assert all(
+        c.capability_id != "contract-observation"
+        for call in stack.catalog_calls + stack.cost_calls
+        for c in call
+    )
+
+
+def test_if_only_terms_match_three_product_terms(tmp_path):
+    stack = FixtureStack()
+    products = {PRODUCT, "CFFEX.IC", "CFFEX.IM"}
+    for product in products - {PRODUCT}:
+        stack.catalog_data[(T1, product)] = [(product + "2403", date(2023, 12, 1))]
+    cell = CoverageCell("execution-terms", T1, None)
+
+    def run(name, requested):
+        result = stack.admit(
+            tmp_path / name,
+            {"execution-terms": {cell}},
+            AdmissionContext(
+                session_days=frozenset({T1}),
+                selector=PRODUCT + "%1",
+                catalog_products=frozenset(requested),
+            ),
+        )
+        return _read_rows(
+            stack.providers["binding-costs-src"],
+            result.capability("execution-terms").result.revisions,
+            "execution-terms",
+        )
+
+    if_rows = run("if", {PRODUCT})
+    all_rows = run("all", products)
+    assert {row["symbol"] for row in all_rows} == set(OLD_CONTRACTS + (NEW_CONTRACT,)) | {
+        "CFFEX.IC2403",
+        "CFFEX.IM2403",
+    }
+    assert sorted(if_rows, key=lambda row: row["symbol"]) == sorted(
+        (row for row in all_rows if row["symbol"].startswith(PRODUCT)),
+        key=lambda row: row["symbol"],
+    )

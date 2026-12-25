@@ -214,7 +214,7 @@ def test_published_directory_matches_registry():
         "\n<!-- registry-directory:end -->", 1
     )[0]
     assert actual == render_directory()
-    assert len(default_registry().schemas()) == 14
+    assert len(default_registry().schemas()) == 15
 
 
 @pytest.mark.parametrize("cap", ["future-bar-minute", "spot-bar-minute"])

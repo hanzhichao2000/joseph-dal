@@ -19,7 +19,23 @@ SHARED = (
     "execution-terms",
     "future-bar-minute",
     "spot-bar-minute",
+    "security-status",
 )
+
+
+def test_security_status_descriptor():
+    from joseph_dal import SECURITY_STATUS
+    from joseph_dal.schemas import capability_descriptor
+
+    descriptor = capability_descriptor(SECURITY_STATUS)
+    assert descriptor.schema.schema_version == "1"
+    assert descriptor.schema.fields == ("listing_date", "listed", "tradable")
+    assert descriptor.schema.pit_fields == descriptor.schema.fields
+    assert descriptor.schema.row_validator is not None
+    assert descriptor.schema.unique_per_cell is True
+    assert descriptor.demand_shape.dimensions == ("day", "symbol")
+
+
 CATALOG = Path(__file__).parents[1] / "docs" / "provider-contracts" / "capability-schemas.md"
 
 

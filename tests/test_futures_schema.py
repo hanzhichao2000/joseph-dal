@@ -435,7 +435,17 @@ def test_securities_costs_with_explicit_kind_have_zero_catalog_binding(tmp_path,
     def forbidden_binding(*args, **kwargs):
         raise AssertionError("catalog binding must not run for securities costs")
 
-    monkeypatch.setattr("joseph_dal.admission._resolve_catalog_binding", forbidden_binding)
+    from joseph_dal import admission
+
+    select = admission.select_preflight
+    preflight_cells = []
+
+    def record_preflight(cells, *args, **kwargs):
+        preflight_cells.extend(cells)
+        return select(cells, *args, **kwargs)
+
+    monkeypatch.setattr(admission, "_resolve_catalog_binding", forbidden_binding)
+    monkeypatch.setattr(admission, "select_preflight", record_preflight)
     reg, cell, calls = _security_cost_reg()
     req = AdmissionRequest(
         demands={"execution-costs": {cell}},
@@ -447,7 +457,8 @@ def test_securities_costs_with_explicit_kind_have_zero_catalog_binding(tmp_path,
     )
     window = admit_capabilities(req).capability("execution-costs")
     assert cell in window.scope
-    assert all(b is None for b in calls)
+    assert calls and all(b is None for b in calls)
+    assert preflight_cells and all(c.capability_id == "execution-costs" for c in preflight_cells)
 
 
 @pytest.mark.parametrize("kind", [None, "futures"])
@@ -611,13 +622,23 @@ def test_binding_only_catalog_pin_excluded_only_when_pinned(tmp_path):
             "maturity_date": "2025-02-21",
             "multiplier": 300.0,
             "tick_size": 0.2,
+            "known_at": stamp.isoformat(),
         },
     )
     cat_provider = _file_provider("catalog", cat_cap, [cat_event])
     cat_root = tmp_path / "catalog"
     _event_revision(cat_root, cat_cap, [cat_event])
     bar_cell = CoverageCell("future-bar", day, "CFFEX.IF2502")
-    bar_event = (bar_cell, stamp, {"day": day.isoformat(), "symbol": "CFFEX.IF2502", "close": 3.0})
+    bar_event = (
+        bar_cell,
+        stamp,
+        {
+            "day": day.isoformat(),
+            "symbol": "CFFEX.IF2502",
+            "close": 3.0,
+            "known_at": stamp.isoformat(),
+        },
+    )
     bar_provider = _file_provider("future", "future-bar", [bar_event])
     bar_root = tmp_path / "future"
     _event_revision(bar_root, "future-bar", [bar_event])

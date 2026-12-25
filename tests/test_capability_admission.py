@@ -24,6 +24,7 @@ from joseph_dal import (
     FUTURE_MEMBER_POSITIONS,
     FUTURES_OPEN,
     INDEX_CONSTITUENTS,
+    SECURITY_STATUS,
     SPOT_BAR,
     SPOT_BAR_MINUTE,
     TRADING_CALENDAR,
@@ -330,7 +331,7 @@ def test_every_canonical_capability_has_descriptor() -> None:
     schemas = {schema.capability_id: schema for schema in default_registry().schemas()}
     descriptors = capability_descriptors()
     assert {item.capability_id for item in descriptors} == set(schemas)
-    assert len(descriptors) == 14
+    assert len(descriptors) == 15
     for descriptor in descriptors:
         assert descriptor.schema is not None
         assert descriptor.schema.capability_id == descriptor.capability_id
@@ -353,6 +354,7 @@ def test_canonical_constant_exports_match_descriptor_registry() -> None:
         EXECUTION_COSTS: "execution-costs",
         TRADING_CALENDAR: "trading-calendar",
         CORPORATE_ACTION: "corporate-action",
+        SECURITY_STATUS: "security-status",
         FUTURE_CONTRACT_AUTHORITY: "future-contract-authority",
         INDEX_CONSTITUENTS: "index-constituents",
         FUTURE_MEMBER_POSITIONS: "future-member-positions",

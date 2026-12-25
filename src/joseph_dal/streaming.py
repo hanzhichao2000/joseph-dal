@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Generic, Protocol, TypeVar
 
-from joseph_dal.contract_binding import current_contract_binding, row_contract_name
+from joseph_dal.contract_binding import ContractBinding, current_contract_binding, row_contract_name
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.verify import AdmittedRevision
 
@@ -119,12 +119,16 @@ class Stream(Generic[Revision, Event]):
         | ScopedStreamingProvider[Revision, Event]
         | None,
         cutoff: datetime | None = None,
+        isolate_binding: bool = False,
+        projection_binding: ContractBinding | None = None,
     ) -> None:
         if cutoff is not None and (not isinstance(cutoff, datetime) or cutoff.utcoffset() is None):
             raise ValueError("cutoff must be timezone-aware")
         if capability == "corporate-action" and cutoff is None:
             raise ValueError("corporate-action reads require an explicit cutoff")
         self._cutoff = cutoff
+        self._isolate_binding = isolate_binding
+        self._projection_binding = projection_binding
         self._source_revisions = revisions
         self._segments = _plan_segments(tuple(revisions))
         self._seg_index = 0
@@ -169,6 +173,10 @@ class Stream(Generic[Revision, Event]):
                 local_last = timestamp
                 if self._cutoff is not None and timestamp > self._cutoff:
                     continue
+                if self._cutoff is not None and isinstance(event, Mapping):
+                    from joseph_dal.row_provider import _schema_clocked_fields
+
+                    _schema_clocked_fields(self._capability, dict(event), self._cutoff)
                 if (
                     self._cutoff is not None
                     and isinstance(event, Mapping)
@@ -185,7 +193,11 @@ class Stream(Generic[Revision, Event]):
 
                     _clocked_fields(dict(event), self._cutoff, DAILY_BARS.pit_fields)
                 if isinstance(event, Mapping) and cell.day is not None:
-                    binding = current_contract_binding()
+                    binding = (
+                        self._projection_binding
+                        if self._isolate_binding
+                        else current_contract_binding()
+                    )
                     if binding is not None:
                         bound = binding.for_cell(cell)
                         if bound is not None and row_contract_name(cell, event) not in bound:
@@ -296,12 +308,21 @@ def open_stream(
     *,
     single_revision: bool = False,
     cutoff: datetime | None = None,
+    isolate_binding: bool = False,
+    projection_binding: ContractBinding | None = None,
 ) -> Stream[Revision, Event]:
     if single_revision:
         revisions = tuple(revisions)
         if len(revisions) > 1:
             raise ValueError("single revision policy requires at most one scoped revision")
-    return Stream(revisions, capability, provider, cutoff)
+    return Stream(
+        revisions,
+        capability,
+        provider,
+        cutoff,
+        isolate_binding=isolate_binding,
+        projection_binding=projection_binding,
+    )
 
 
 open = open_stream

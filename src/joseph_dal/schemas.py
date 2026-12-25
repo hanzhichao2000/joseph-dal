@@ -27,6 +27,7 @@ from joseph_dal.row_provider import (
     RowProviderError,
     SchemaBump,
     SchemaRegistry,
+    validate_security_status,
 )
 from joseph_dal.row_provider import (
     collect_capability_declarations as _collect_row_declarations,
@@ -54,6 +55,17 @@ DAILY_BARS = CapabilitySchema(
     optional_fields=("adj_close", "dividend", "split", "payment"),
 )
 
+
+SECURITY_STATUS = CapabilitySchema(
+    capability_id="security-status",
+    schema_version="1",
+    fields=("listing_date", "listed", "tradable"),
+    pit_fields=("listing_date", "listed", "tradable"),
+    row_validator=validate_security_status,
+    unique_per_cell=True,
+    require_field_clocks=True,
+    explicit_field_clocks=True,
+)
 
 CORPORATE_ACTION = CapabilitySchema(
     capability_id="corporate-action",
@@ -215,6 +227,7 @@ CONTRACT_DAY_V2 = replace(
         name for name in CONTRACT_DAY.pit_fields if name not in CONTRACT_DAY.optional_fields
     ),
     optional_fields=(),
+    require_field_clocks=True,
 )
 _CATALOG_FIELDS = (*CONTRACT_CATALOG.fields, "multiplier", "tick_size")
 CONTRACT_CATALOG_V2 = CapabilitySchema(
@@ -222,6 +235,7 @@ CONTRACT_CATALOG_V2 = CapabilitySchema(
     schema_version="2",
     fields=_CATALOG_FIELDS,
     pit_fields=_CATALOG_FIELDS,
+    require_field_clocks=True,
 )
 MARGIN_FIELDS = (
     "margin_rate_long",
@@ -241,6 +255,7 @@ EXECUTION_TERMS = CapabilitySchema(
     fields=_TERMS_FIELDS,
     pit_fields=_TERMS_FIELDS,
     optional_fields=MARGIN_FIELDS,
+    require_field_clocks=True,
 )
 FUTURES_V2_SCHEMAS = (CONTRACT_DAY_V2, CONTRACT_CATALOG_V2, EXECUTION_TERMS)
 
@@ -257,6 +272,7 @@ _BAR_FIELDS = ("bar_timestamp", "instrument", "open", "high", "low", "close", "v
 CONTRACT_BARS_5M = CapabilitySchema(
     capability_id="future-bar-minute",
     schema_version="1",
+    require_field_clocks=True,
     fields=_BAR_FIELDS,
     pit_fields=("open", "high", "low", "close", "volume"),
 )
@@ -264,6 +280,7 @@ CONTRACT_BARS_5M = CapabilitySchema(
 SPOT_BAR_MINUTE = CapabilitySchema(
     capability_id="spot-bar-minute",
     schema_version="1",
+    index_field_clocks=True,
     fields=_BAR_FIELDS,
     pit_fields=("open", "high", "low", "close", "volume"),
 )
@@ -463,6 +480,7 @@ _CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
     ),
     "customized-data": CapabilityPolicy(legacy_receipt_roles={"local-daily": "legacy_local"}),
     "corporate-action": CapabilityPolicy(),
+    "security-status": CapabilityPolicy(),
 }
 
 _CAPABILITY_INTERVALS: Mapping[str, IntervalRule] = {
@@ -494,6 +512,7 @@ _CAPABILITY_SHAPES: Mapping[str, DemandShape] = {
     "trading-calendar": _DAY_ONLY,
     "customized-data": _DAY_SYMBOL,
     "corporate-action": _DAY_SYMBOL_EVENT,
+    "security-status": _DAY_SYMBOL,
     "index-constituents": _DAY_SYMBOL_SNAPSHOT,
     "future-member-positions": _DAY_SYMBOL_SNAPSHOT,
     FUTURES_OPEN: _DAY_SYMBOL,
@@ -575,6 +594,7 @@ def default_registry() -> SchemaRegistry:
     for schema in (
         *FUTURES_V2_SCHEMAS,
         CORPORATE_ACTION,
+        SECURITY_STATUS,
         TRADING_CALENDAR,
         EXECUTION_COSTS,
         CONTRACT_BARS_5M,

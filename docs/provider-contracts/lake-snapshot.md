@@ -90,6 +90,26 @@ result = admit_capabilities(AdmissionRequest(
 ))
 ```
 
+Snapshot readers declare `evidence_type="snapshot"` on `RowProviderSpec`
+(the default is `"receipt"`) with opaque `evidence_ref={"root": ..., "pin": ...}`
+and `root`/`pin` provider settings. Admission selects snapshot proof from that
+declared evidence type rather than provider names, fetch classes or `source`
+strings, and keeps the registered provider spec without rebuilding its reader.
+When `lake_snapshots` is omitted, snapshot providers in the same request must
+all declare snapshot evidence with agreeing `root`/`pin` locators; mixed or
+ambiguous sources, non-file transports, pin mismatches and explicit authority
+or revision pins with lake proof are refused. Snapshot checks verify layout and
+field digests, manifest byte SHA-256 against the pin, exact rows, single-leaf
+source and cutover rules, disjoint `covered_empty`/`empty_cells` with zero rows,
+and catalog completeness clocks covering every demanded cell at or before
+cutoff. `covered_empty` verification errors fail admission.
+
+Use `joseph_dal.lake_snapshot.compare_deliveries` to compare two snapshot pins.
+It returns `DeliveryComparison` with `raw_digest_equal`, `business_equal` and
+`unit_semantics_equal` reported separately: normalized business rows exclude
+delivery provenance fields, units and key layouts must match for business
+equality, and business equivalence never replaces locked pin identity.
+
 Supply one pin per source capability. Scope is the exact physical cell union,
 including warm-up, catalog bindings and any derived selection cells. Include
 the selection and warm-up demands in the request. For governed minute indices

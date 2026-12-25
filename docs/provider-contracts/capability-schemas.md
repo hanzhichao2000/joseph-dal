@@ -22,10 +22,17 @@ exchange-qualified symbol as its instrument identity and adds no asset-type dime
 | `future-member-positions` | `1` | `observed_at` (known_at), `report_at` (known_at), `available_at` (known_at), `availability_evidence_sha256` (known_at), `evidence_sha256` (known_at), `long` (known_at), `short` (known_at) |
 | `futures_open` | `1` | `day` (with row), `subject` (with row), `symbol` (with row), `timestamp` (known_at), `known_at` (known_at), `session_open` (known_at), `tradable` (known_at), `capacity` (known_at), `price` (known_at) |
 | `index-constituents` | `1` | `provider_code` (with row), `membership` (known_at), `weights` (known_at) |
+| `security-status` | `1` | `listing_date` (known_at), `listed` (known_at), `tradable` (known_at) |
 | `spot-bar` | `1` | `open` (with row), `high` (with row), `low` (with row), `close` (known_at), `adj_close` (known_at), `volume` (with row), `amount` (known_at), `dividend` (with row), `split` (with row), `payment` (with row), `tradable` (with row), `asset_type` (with row) |
 | `spot-bar-minute` | `1` | `bar_timestamp` (with row), `instrument` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at) |
 | `trading-calendar` | `1` | `is_trading` (known_at) |
 <!-- registry-directory:end -->
+
+`security-status` covers each requested `(day, symbol)` with exactly one row. Its
+`listing_date` is a date and `listed` and `tradable` are booleans. Before listing,
+both flags must be false; an unlisted security cannot be tradable. Each field has
+its own timezone-aware `field_known_at` clock; row-level `known_at` cannot replace
+those field clocks. Missing status is not an unlisted status.
 
 `RETIRED_CAPABILITY_IDS` names retired vocabulary without a canonical replacement
 (`futures_bars`, `research-decision-clock`, `research-futures-day`). New configuration,
@@ -55,6 +62,13 @@ fields for `spot-bar`. Their explicit field availability or row `known_at` must 
 than the event time; ordinary spot v1 field rules remain unchanged. Index values and clocks
 are never inferred from a symbol or filled in when absent. Index rows must not carry
 schema fields that the provider did not declare; non-schema metadata remains available.
+
+For current futures bars, contract catalogs, execution terms, futures minute bars,
+and index minute rows, every supplied schema point-in-time field requires a
+timezone-aware `field_known_at`, `availability`, or row `known_at` clock. The provider's `pit_fields`
+declaration cannot disable this rule. A cutoff supplied to admission or reading
+is checked against those field clocks; row-level `known_at` remains available to
+schemas that allow it as a fallback.
 
 For the bar capabilities the row key `timestamp` is the availability time of the bar
 and `bar_timestamp` is the bar's own (bar-end) label; they are different values.
@@ -174,9 +188,80 @@ For replay of an externally pinned manifest, `AdmissionRequest(manifest=...)` an
 `replay_manifests`, `lake_snapshots` or `expected_records`; invalid shapes or
 such combinations raise `joseph_dal.ConfigError` (a `ValueError`) during config
 validation, before admission. Omitting `manifest` keeps the existing pinning
-rules. Executing `manifest` replay requires unified manifest support and fails
-closed until that reader is enabled; current admission never silently ignores
-a supplied `manifest`.
+rules. Manifest mode refuses `authority` receipts and the `live` read policy.
+
+A manifest bundle is a JSON object with exactly two top-level keys: `version`
+whose value is the integer `1` (booleans, strings and other integers are refused)
+and `roles` which must be a mapping; a bare top-level role map or unknown version
+is refused. Keys of `roles` are canonical capability role IDs (for example
+`future-bar`, `future-contract-catalog`, `execution-terms`, `spot-bar`,
+`trading-calendar`). Every role has exactly one configured source provider in
+`AdmissionRequest.sources` and exactly one of two mutually exclusive reference
+forms:
+
+- Receipt role: only a non-empty `revisions` list. Every item has `root`
+  (absolute path or a path relative to the manifest file directory),
+  `revision_id`, `content_digest` and `scope` (canonical coverage cell objects
+  with `day`, `symbol`, `capability_id`, and `interval` when applicable).
+- Snapshot pin role: exactly `pin` (64-char lowercase hex snapshot digest),
+  `root` (snapshot root, absolute or relative to the manifest file directory)
+  and `scope` (non-empty canonical coverage cells). A role containing both
+  `revisions` and snapshot pin keys, or missing any of the three keys, fails
+  before data access.
+
+A single bundle may mix receipt roles and snapshot pin roles under different
+capability role keys; each role is verified and replayed through its own pinned
+channel and each role keeps its own single source.
+
+Provider configuration requirements per role kind are checked before trading:
+
+- Receipt role: the single configured provider for that role capability declares
+  the pinned `capability_id`, `source` and `schema_version`, supplies coverage for
+  the pinned receipts and decodes those revisions normally. Legacy receipt pin
+  and authority rules do not override manifest receipt references.
+- Snapshot pin role: the single configured provider must be a file-only
+  `RowProviderSpec` provider declaring `evidence_type="snapshot"` and
+  `transports=("file",)` whose declared row fields match `snapshot_layout` for
+  `pin` and `root`. If the provider `evidence_ref` or `provider_settings` entry
+  carries `root`/`pin`, both must match the manifest snapshot role's `root` and
+  `pin` exactly; provider settings locate the pinned snapshot only and cannot
+  substitute a different pin. Each capability's snapshot proof, verification and
+  `lake_snapshot` provenance apply only to that capability's role; a snapshot pin
+  on one role never exempts or annotates receipt roles in the same request. Write one with
+`joseph_dal.write_bundle_manifest(path, roles)` and convert a successful
+preflight manifest with `joseph_dal.role_from_preflight_manifest(doc)`.
+
+Admission first checks the external `sha256` against the manifest file bytes,
+then independently admits every pinned revision receipt from its own `root`
+(verifying every recorded file digest and partition evidence), matches
+`revision_id`, `content_digest`, capability, source and schema version, and checks
+each declared fixed `scope` against verified receipt coverage. It never trusts a
+manifest to prove its own contents and never falls back to a cache revision,
+provider setting or newer local publication: inner preflights always run in
+`strict_local` mode with `cache_dir=None` and never dispatch or construct a live
+client. Role keys must match their revision capabilities; missing demanded
+roles, missing reference fields, out-of-scope requests or digest mismatches fail
+before data access or trading.
+
+For each request DAL verifies `requested` is within the role's fixed covered
+scope, then takes `scope & requested` on an in-memory copy of each entry. The
+bundle file and parent entries are never modified, so overlapping subrange
+requests read the same rows, identities and explicit empty evidence from the
+same pinned revisions. Fixed manifest roles skip product auto-binding and
+catalog-binding demand expansion; inner preflights run with ambient
+`ContextVar` `contract_binding` cleared and explicit row-trimming bindings
+dropped, and admitted windows and `open_export`/`open_revision`/`read_export`
+replay keep that isolation so an outer `IF`-only binding never trims stored
+multi-product scope. Non-fixed requests keep their existing binding and pin
+rules.
+
+Snapshot pin roles verify the pin against the snapshot manifest digest and leaf
+content through the existing snapshot proof path, so a provider's configured
+`root`/`pin` can only locate the matching pinned snapshot and cannot replace the
+manifest reference. Context `cutoff` is passed to snapshot admission checks
+(catalog completeness, event and field clocks must be no later than cutoff), and
+on manifest windows a caller-supplied read `cutoff` can only tighten the
+admission `context.cutoff` ceiling, never relax it.
 
 - `future-bar` v2 retains product, OHLC, volume, open interest, settlement, amount
   and the existing conditional amount evidence. It drops the eight optional v1 fields.

@@ -25,7 +25,7 @@ from joseph_dal.batch import (
 )
 from joseph_dal.cache_policy import resolve_cache_policy
 from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, TRADING_CALENDAR
-from joseph_dal.contract_binding import ContractBinding
+from joseph_dal.contract_binding import ContractBinding, contract_binding_scope
 from joseph_dal.counters import CounterSink
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError, ProviderDiscoveryError
@@ -493,7 +493,7 @@ def read_export(
     rows: list[Row] = []
     for chunk in doc.get("chunks", []):
         demand = _demand_from_json(chunk["demand"])
-        with _chunk_work_dir(work_dir) as replay_work:
+        with _chunk_work_dir(work_dir) as replay_work, contract_binding_scope(None):
             _, result = select_preflight(
                 demand,
                 [provider_id],
@@ -503,6 +503,7 @@ def read_export(
                 read_policy="strict_local",
                 persist_manifest=False,
                 provider_settings={provider_id: {"cache": True}},
+                contract_binding=None,
             )
         for item in result.revisions:
             for cell, _, row in _decode_scoped(

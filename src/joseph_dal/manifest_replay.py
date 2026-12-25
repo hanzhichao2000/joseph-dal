@@ -1,0 +1,511 @@
+"""External-sha256 manifest bundles with role-pinned receipts and subset replay."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+from hashlib import sha256
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from joseph_dal.batch import select_preflight
+from joseph_dal.contract_binding import ContractBinding, ManifestRef, contract_binding_scope
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.exceptions import DalHostError
+from joseph_dal.preflight import PreflightResult, _cells
+from joseph_dal.verify import admit_receipt_file
+
+if TYPE_CHECKING:
+    from joseph_dal.streaming import Stream
+
+_REQUIRED_REF_KEYS = ("root", "revision_id", "content_digest", "scope")
+
+
+def role_from_preflight_manifest(manifest: Mapping[str, Any] | str | Path) -> dict[str, Any]:
+    """Convert one successful preflight manifest into a manifest bundle role entry."""
+    doc = (
+        dict(json.loads(Path(manifest).read_text(encoding="utf-8")))
+        if isinstance(manifest, (str, Path))
+        else dict(manifest)
+    )
+    if (
+        doc.get("status") != "success"
+        or not isinstance(doc.get("revisions"), list)
+        or not doc["revisions"]
+    ):
+        raise ValueError("role conversion requires a successful preflight manifest with revisions")
+    refs = []
+    for item in doc["revisions"]:
+        record = item["record"]
+        refs.append(
+            {
+                "root": item["root"],
+                "revision_id": record["revision_id"],
+                "content_digest": record["content_digest"],
+                "scope": item["scope"],
+            }
+        )
+    return {"revisions": refs}
+
+
+def write_bundle_manifest(path: str | Path, roles: Mapping[str, Any]) -> ManifestRef:
+    """Write a read-only manifest bundle file and return its external sha256 pin."""
+    target = Path(path)
+    document = {"version": 1, "roles": dict(roles)}
+    raw = json.dumps(document, sort_keys=True, indent=2).encode("utf-8") + b"\n"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw)
+    return ManifestRef(path=target, sha256=sha256(raw).hexdigest())
+
+
+def declared_fixed(providers: Any, provider_ids: Any) -> bool:
+    ids = tuple(provider_ids)
+    return bool(ids) and all(
+        getattr(providers[pid].provider, "published_only", False) is True for pid in ids
+    )
+
+
+def fixed_preflight(*args: Any, **kwargs: Any) -> Any:
+    """Run inner source preflight with ambient and explicit row-trimming binding cleared."""
+    kwargs.pop("contract_binding", None)
+    with contract_binding_scope(None):
+        return select_preflight(*args, contract_binding=None, **kwargs)
+
+
+def _parse_scope(raw_scope: Any, capability: str) -> frozenset[CoverageCell]:
+    from joseph_dal.admission import AdmissionError
+
+    if not isinstance(raw_scope, list) or not raw_scope:
+        raise AdmissionError(f"manifest role {capability!r} requires a nonempty fixed scope")
+    cells: set[CoverageCell] = set()
+    for item in raw_scope:
+        if (
+            not isinstance(item, dict)
+            or set(item)
+            not in (
+                {"capability_id", "day", "symbol"},
+                {"capability_id", "day", "symbol", "interval"},
+            )
+            or item.get("capability_id") != capability
+            or (item["day"] is not None and not isinstance(item["day"], str))
+            or (item["symbol"] is not None and not isinstance(item["symbol"], str))
+            or ("interval" in item and not isinstance(item["interval"], int))
+        ):
+            raise AdmissionError(f"invalid fixed scope entry for manifest role {capability!r}")
+        try:
+            cells.add(
+                CoverageCell(
+                    capability,
+                    date.fromisoformat(item["day"]) if item["day"] else None,
+                    item["symbol"],
+                    item.get("interval"),
+                )
+            )
+        except ValueError as exc:
+            raise AdmissionError(
+                f"invalid fixed scope date for role {capability!r}: {exc}"
+            ) from None
+    if len(cells) != len(raw_scope):
+        raise AdmissionError(f"manifest role {capability!r} fixed scope has duplicate cells")
+    return frozenset(cells)
+
+
+@dataclass(frozen=True)
+class BundleRole:
+    capability: str
+    source: str
+    schema_version: str
+    entries: tuple[tuple[str, dict[str, Any], frozenset[CoverageCell]], ...]
+    covered: frozenset[CoverageCell]
+    kind: str = "receipt"
+    lake_pin: Any = None
+
+    def receipt_entry(self) -> dict[str, Any]:
+        return {
+            "revisions": [
+                {
+                    "root": root,
+                    "revision_id": rec["revision_id"],
+                    "content_digest": rec["content_digest"],
+                    "scope": _cells(scope),
+                }
+                for root, rec, scope in self.entries
+            ]
+        }
+
+    def preflight_manifest(self, requested: frozenset[CoverageCell]) -> dict[str, Any]:
+        from joseph_dal.admission import AdmissionError
+
+        missing = requested - self.covered
+        if missing:
+            sample = sorted((c.day.isoformat() if c.day else "", str(c.symbol)) for c in missing)[
+                :5
+            ]
+            raise AdmissionError(
+                f"manifest role {self.capability!r} fixed scope mismatch: "
+                f"{len(missing)} requested cells outside fixed scope (e.g. {sample})"
+            )
+        revisions = []
+        for root, record_json, scope in self.entries:
+            projected = scope & requested
+            if projected:
+                revisions.append(
+                    {"root": root, "record": dict(record_json), "scope": _cells(projected)}
+                )
+        return {
+            "status": "success",
+            "source": self.source,
+            "schema_version": self.schema_version,
+            "capability_id": self.capability,
+            "demand": _cells(requested),
+            "revisions": revisions,
+        }
+
+
+@dataclass(frozen=True)
+class BundleManifestPlan:
+    roles: Mapping[str, BundleRole]
+
+    def receipt_manifest(
+        self, capability: str, requested: frozenset[CoverageCell]
+    ) -> Mapping[str, Any] | None:
+        from joseph_dal.admission import AdmissionError
+
+        role = self.roles.get(capability)
+        if role is None:
+            raise AdmissionError(f"manifest has no fixed role for capability {capability!r}")
+        return role.preflight_manifest(requested) if role.kind == "receipt" else None
+
+
+def load_bundle_plan(
+    request: Any,
+    registry: Any,
+    validated_sources: Mapping[str, tuple[str, ...]],
+) -> BundleManifestPlan:
+    """Authenticate manifest bytes, then independently verify every role's receipts and scope."""
+    from joseph_dal.admission import AdmissionError
+
+    ref = request.manifest
+    if request.authority is not None:
+        raise AdmissionError(
+            "manifest replay uses independently pinned roles without an authority receipt"
+        )
+    if request.read_policy == "live":
+        raise AdmissionError("manifest replay refuses live read policy")
+    manifest_path = Path(ref.path).resolve()
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError as exc:
+        raise AdmissionError(f"manifest file unreadable: {exc}") from None
+    if sha256(raw).hexdigest() != ref.sha256.lower():
+        raise AdmissionError("manifest file sha256 mismatch")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise AdmissionError(f"manifest file is not valid JSON: {exc}") from None
+    if not isinstance(doc, dict):
+        raise AdmissionError("manifest bundle must be a JSON object")
+    if type(doc.get("version")) is not int or doc.get("version") != 1:
+        raise AdmissionError("manifest bundle version must be integer 1")
+    if set(doc) != {"version", "roles"} or not isinstance(doc.get("roles"), Mapping):
+        raise AdmissionError("manifest bundle requires exactly version and a roles mapping")
+    roles_doc = doc["roles"]
+    roles: dict[str, BundleRole] = {}
+    for role_key, entry in roles_doc.items():
+        try:
+            canonical = registry.validate(role_key)
+        except ValueError as exc:
+            raise AdmissionError(f"invalid manifest role key {role_key!r}: {exc}") from None
+        if canonical != role_key:
+            raise AdmissionError(
+                f"manifest role key must be canonical capability id, got {role_key!r}"
+            )
+        if not isinstance(entry, Mapping):
+            raise AdmissionError(f"manifest role {role_key!r} must be an object")
+        provider_ids = validated_sources.get(canonical)
+        if not provider_ids:
+            raise AdmissionError(f"manifest role {role_key!r} has no configured source")
+        if len(provider_ids) != 1:
+            raise AdmissionError(f"manifest role {role_key!r} requires exactly one source provider")
+        registration = request.providers[provider_ids[0]]
+        declaration = registration.capabilities.get(canonical)
+        if declaration is None:
+            raise AdmissionError(
+                f"manifest role provider {provider_ids[0]!r} lacks capability {canonical!r}"
+            )
+        source = declaration.source
+        schema_version = declaration.schema_version
+        receipt_name = getattr(registration.provider, "receipt_name", "receipt.json")
+
+        if any(k in entry for k in ("pin", "root", "scope")):
+            from joseph_dal.lake_admission import LakePin
+            from joseph_dal.lake_snapshot import snapshot_layout
+
+            if "revisions" in entry or set(entry) != {"pin", "root", "scope"}:
+                raise AdmissionError(
+                    f"manifest role {canonical!r} must use either receipt or snapshot pin reference, not both"
+                )
+            pin_hex = entry["pin"]
+            snap_root_value = entry["root"]
+            if not isinstance(pin_hex, str) or re.fullmatch(r"[0-9a-f]{64}", pin_hex) is None:
+                raise AdmissionError(
+                    f"manifest role {canonical!r} snapshot pin must be 64 hex chars"
+                )
+            if not isinstance(snap_root_value, str) or not snap_root_value.strip():
+                raise AdmissionError(f"manifest role {canonical!r} snapshot root must be nonempty")
+            scope = _parse_scope(entry["scope"], canonical)
+            snap_root = Path(snap_root_value)
+            if not snap_root.is_absolute():
+                snap_root = manifest_path.parent / snap_root
+            snap_root = snap_root.resolve()
+            try:
+                _, interval = snapshot_layout(snap_root, pin_hex, canonical)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                raise AdmissionError(
+                    f"manifest role {canonical!r} snapshot pin invalid: {exc}"
+                ) from None
+            if any(c.interval != interval for c in scope):
+                raise AdmissionError(f"manifest role {canonical!r} scope interval mismatch")
+            roles[canonical] = BundleRole(
+                canonical,
+                source,
+                schema_version,
+                (),
+                scope,
+                kind="snapshot",
+                lake_pin=LakePin(snap_root, pin_hex, scope),
+            )
+            continue
+        if (
+            set(entry) != {"revisions"}
+            or not isinstance(entry.get("revisions"), list)
+            or not entry["revisions"]
+        ):
+            raise AdmissionError(
+                f"manifest role {role_key!r} requires only a nonempty revisions list"
+            )
+        entries: list[tuple[str, dict[str, Any], frozenset[CoverageCell]]] = []
+        covered: set[CoverageCell] = set()
+        for item in entry["revisions"]:
+            if not isinstance(item, Mapping) or any(k not in item for k in _REQUIRED_REF_KEYS):
+                raise AdmissionError(
+                    f"manifest role {canonical!r} reference missing required fields"
+                )
+            root_value = item["root"]
+            if not isinstance(root_value, str) or not root_value.strip():
+                raise AdmissionError(f"manifest role {canonical!r} reference has invalid root")
+            if not isinstance(item["revision_id"], str) or not item["revision_id"]:
+                raise AdmissionError(f"manifest role {canonical!r} reference missing revision_id")
+            if not isinstance(item["content_digest"], str) or not item["content_digest"]:
+                raise AdmissionError(
+                    f"manifest role {canonical!r} reference missing content_digest"
+                )
+            scope = _parse_scope(item["scope"], canonical)
+            root_path = Path(root_value)
+            if not root_path.is_absolute():
+                root_path = manifest_path.parent / root_path
+            root_path = root_path.resolve()
+            try:
+                admitted = admit_receipt_file(root_path, receipt_name)
+            except (DalHostError, ValueError, OSError) as exc:
+                raise AdmissionError(
+                    f"manifest role {canonical!r} receipt verification failed: {exc}"
+                ) from None
+            record = admitted.record
+            if (
+                record.capability_id != canonical
+                or record.revision_id != item["revision_id"]
+                or record.content_digest != item["content_digest"]
+                or record.source != source
+                or record.schema_version != schema_version
+            ):
+                raise AdmissionError(
+                    f"manifest role {canonical!r} revision reference digest or identity mismatch"
+                )
+            try:
+                value = registration.provider.coverage(admitted)
+            except Exception as exc:
+                raise AdmissionError(
+                    f"manifest role {canonical!r} coverage check failed: {type(exc).__name__}"
+                ) from exc
+            if (
+                value.supported is not True
+                or (value.source, value.schema_version) != (source, schema_version)
+                or any(c.capability_id != canonical for c in value.cells)
+                or not scope <= value.cells
+            ):
+                raise AdmissionError(
+                    f"manifest role {canonical!r} scope is not covered by pinned receipt"
+                )
+            entries.append((str(root_path), json.loads(record.to_json()), scope))
+            covered.update(scope)
+        roles[canonical] = BundleRole(
+            canonical, source, schema_version, tuple(entries), frozenset(covered)
+        )
+    for raw_capability, raw_cells in request.demands.items():
+        demanded = registry.validate(raw_capability) if isinstance(raw_capability, str) else None
+        if demanded not in roles:
+            raise AdmissionError(
+                f"manifest has no fixed role for demanded capability {raw_capability!r}"
+            )
+        cells = frozenset(raw_cells)
+        if cells and not cells <= roles[demanded].covered:
+            raise AdmissionError(
+                f"manifest role {demanded!r} fixed scope mismatch: demand outside fixed scope"
+            )
+    return BundleManifestPlan(roles)
+
+
+def _without_binding(ctx: Any) -> Any:
+    return replace(ctx, contract_binding=None)
+
+
+def window_stream_for(
+    window: Any, result: PreflightResult, cutoff: datetime | None
+) -> Stream[Any, Any]:
+    """Open one fixed manifest window stream with real cutoff ceiling and binding isolation."""
+    from joseph_dal.streaming import open_stream
+
+    ctx = window.context
+    ceiling = ctx.cutoff if (window.isolate_binding and ctx is not None) else None
+    if ceiling is not None and (
+        cutoff is None or (cutoff.utcoffset() is not None and cutoff > ceiling)
+    ):
+        cutoff = ceiling
+    return open_stream(
+        result.revisions,
+        window.capability_id,
+        cutoff=cutoff,
+        isolate_binding=window.isolate_binding,
+        projection_binding=(
+            ctx.contract_binding
+            if window.isolate_binding and window.capability_id == "execution-terms" and ctx
+            else None
+        ),
+    )
+
+
+def bundle_lake_checks(
+    request: Any, bundle: Any, registry: Any, validated_sources: Any, cls: Any
+) -> Any:
+    """Construct LakeChecks once for manifest snapshot roles or legacy passthrough."""
+    if bundle is None:
+        return cls(request, validated_sources)
+    from joseph_dal.lake_admission import LakePin
+
+    pins: dict[str, Any] = {}
+    for role_key, role in bundle.roles.items():
+        if role.kind != "snapshot":
+            continue
+        cells = next(
+            (
+                frozenset(v)
+                for k, v in request.demands.items()
+                if isinstance(k, str) and registry.validate(k) == role_key
+            ),
+            frozenset(),
+        )
+        if cells:
+            pins[role_key] = LakePin(role.lake_pin.root, role.lake_pin.digest, cells)
+    lake_req = replace(
+        request,
+        context=_without_binding(request.context),
+        capability_contexts={
+            k: _without_binding(v) for k, v in request.capability_contexts.items()
+        },
+        allow_partial=False,
+    )
+    sources = {c: validated_sources[c] for c in pins}
+    return cls(lake_req, sources, snapshot_pins=pins)
+
+
+def _verified_empty_catalog_cell(
+    cat_window: Any, cell: CoverageCell, product: str, day: Any, cutoff: Any
+) -> None:
+    """Prove one zero-row catalog cell via true empty_cells plus complete clock evidence <= cutoff."""
+    from joseph_dal.admission import AdmissionError
+    from joseph_dal.universe_filter import admitted_catalog
+
+    if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
+        raise AdmissionError(
+            f"manifest empty catalog roster for {product} on {day} requires timezone-aware cutoff"
+        )
+    covering = [scoped for scoped in cat_window.result.revisions if cell in scoped.scope]
+    if len(covering) != 1:
+        raise AdmissionError(
+            f"manifest empty catalog cell {product} on {day} has {len(covering)} covering revisions"
+        )
+    scoped = covering[0]
+    cb = getattr(scoped.provider, "covered_empty", None)
+    if not callable(cb):
+        raise AdmissionError(f"manifest catalog cell {cell} has no empty coverage verifier")
+    try:
+        empty_cells = cb(scoped.revision)
+    except Exception as exc:
+        raise AdmissionError(f"manifest catalog empty proof failed: {exc}") from exc
+    if not isinstance(empty_cells, frozenset) or cell not in empty_cells:
+        raise AdmissionError(
+            f"manifest zero-row catalog cell for {product} on {day} lacks true empty_cells proof"
+        )
+    try:
+        rows, _ = admitted_catalog(cat_window.result, cell, cutoff)
+    except (ValueError, TypeError) as exc:
+        raise AdmissionError(f"invalid empty catalog proof for {product} on {day}: {exc}") from exc
+    if rows:
+        raise AdmissionError(f"manifest empty catalog cell for {product} on {day} carries rows")
+
+
+def AdmissionError(*args: Any) -> Exception:
+    from joseph_dal.admission import AdmissionError
+
+    return AdmissionError(*args)
+
+
+def manifest_terms_context(
+    context: Any,
+    original_context: Any,
+    cat_window: Any,
+    requested: frozenset[CoverageCell],
+    cat_cap: str,
+) -> Any:
+    """Projection binding for fixed manifest TERMS: caller binding or verified catalog roster."""
+    from joseph_dal.admission import AdmissionError
+
+    if original_context.contract_binding is not None:
+        return replace(context, contract_binding=original_context.contract_binding)
+    products = set(original_context.catalog_products or ())
+    if not products:
+        return context
+    days = {c.day for c in requested if c.day is not None}
+    if not days or cat_window is None:
+        raise AdmissionError(
+            "manifest catalog_products for execution-terms requires admitted catalog roster coverage"
+        )
+
+    grouped: dict[tuple[str, Any], set[str]] = {}
+    for product in products:
+        for day in days:
+            if CoverageCell(cat_cap, day, product) not in cat_window.scope:
+                raise AdmissionError(
+                    f"manifest catalog role has no verified coverage for {product} on {day}"
+                )
+            grouped[(product, day)] = set()
+    for row in cat_window.events():
+        rday = row.get("day")
+        if isinstance(rday, str):
+            rday = date.fromisoformat(rday)
+        key = (row.get("product"), rday)
+        symbol = row.get("symbol")
+        if key in grouped and isinstance(symbol, str) and symbol:
+            grouped[key].add(symbol)
+    cutoff = context.cutoff if context.cutoff is not None else original_context.cutoff
+    for (product, day), symbols in grouped.items():
+        if not symbols:
+            _verified_empty_catalog_cell(
+                cat_window, CoverageCell(cat_cap, day, product), product, day, cutoff
+            )
+    binding = ContractBinding({key: tuple(sorted(values)) for key, values in grouped.items()})
+    return replace(context, contract_binding=binding)

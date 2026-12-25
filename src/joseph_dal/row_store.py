@@ -162,8 +162,12 @@ def write_rows(
         check_missing(spec, cell, row, conditional_fields=conditional_fields)
         _timestamp(cell, row)
         ordinals[cell] = ordinals.get(cell, 0) + 1
+        if spec.capability_id == "security-status" and ordinals[cell] > 1:
+            raise RowProviderError("duplicate security-status coverage cell")
         by_partition.setdefault(_partition_path(_cell_day(cell)), []).append((cell, row))
     for cell in empty_cells:
+        if spec.capability_id == "security-status":
+            raise RowProviderError("security-status requires a row for every covered cell")
         if cell.capability_id != spec.capability_id or cell in ordinals:
             raise RowProviderError("invalid covered empty cells")
         by_partition.setdefault(_partition_path(_cell_day(cell)), [])
@@ -388,6 +392,7 @@ def coverage_from_manifest(
     revision: AdmittedRevision | None = None,
 ) -> Coverage:
     cells = frozenset(cell for part in manifest.partitions for cell in part.cells)
+    is_catalog = spec.capability_id == "future-contract-catalog"
     if revision is None or not any(f.path == COMPLETENESS_PATH for f in revision.record.files):
         return Coverage(spec.source, schema_version, cells, True)
     evidence = tuple(
@@ -401,6 +406,15 @@ def coverage_from_manifest(
     )
     # Partial evidence keeps the revision incomplete and unadmittable as a catalog.
     complete = {item.cell for item in evidence} == cells
+    if is_catalog and manifest.empty_cells:
+        clock_cells = {
+            item.cell
+            for item in evidence
+            if isinstance(item.known_at, datetime) and item.known_at.utcoffset() is not None
+        }
+        complete = clock_cells == (cells | manifest.empty_cells) and len(evidence) == len(
+            clock_cells
+        )
     return Coverage(
         spec.source,
         schema_version,
@@ -469,7 +483,7 @@ def iter_rows(
             _utc_timestamp(row, stamp)
             if missing_names:
                 row[MISSING_KEY] = missing_names
-            yield cell, stamp, row
+            yield cell, stamp, normalize_row(spec, row)
         return
     if (
         cells is not None
@@ -503,7 +517,7 @@ def iter_rows(
         named = missing.get((cell, ordinal))
         if named:
             row[MISSING_KEY] = list(named)
-        yield cell, stamp, row
+        yield cell, stamp, normalize_row(spec, row)
 
 
 def read_missing(

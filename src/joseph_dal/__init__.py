@@ -36,6 +36,7 @@ from joseph_dal.capability_ids import (
     FUTURES_OPEN,
     INDEX_CONSTITUENTS,
     RETIRED_CAPABILITY_IDS,
+    SECURITY_STATUS,
     SPOT_BAR,
     SPOT_BAR_MINUTE,
     TRADING_CALENDAR,
@@ -60,6 +61,10 @@ from joseph_dal.exceptions import (
 )
 from joseph_dal.function_source import LocalResult, LocalSource, local, replay_local
 from joseph_dal.host import admit, discover_providers, locate
+from joseph_dal.manifest_replay import (
+    role_from_preflight_manifest,
+    write_bundle_manifest,
+)
 from joseph_dal.memory_batch import (
     MEMORY_MODE,
     MemoryPreflight,
@@ -121,6 +126,7 @@ __all__ = [
     "MEMORY_MODE",
     "PROVIDER_ENTRY_POINT_GROUP",
     "RETIRED_CAPABILITY_IDS",
+    "SECURITY_STATUS",
     "SPOT_BAR",
     "SPOT_BAR_MINUTE",
     "TRADING_CALENDAR",
@@ -204,9 +210,11 @@ __all__ = [
     "resolve_capability_id",
     "resolve_expected_record",
     "revision_identity",
+    "role_from_preflight_manifest",
     "select_preflight",
     "validate_admission_config",
     "validate_capability_id",
     "validate_capability_keys",
     "verify_revision",
+    "write_bundle_manifest",
 ]

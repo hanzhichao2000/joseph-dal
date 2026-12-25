@@ -24,7 +24,7 @@ from joseph_dal.export import _demand_from_json
 from joseph_dal.file_reader import _document, open_export
 from joseph_dal.partitioned import read_partition_manifest
 from joseph_dal.preflight import _cells
-from joseph_dal.row_store import COMPLETENESS_PATH
+from joseph_dal.row_store import COMPLETENESS_PATH, _pack
 from joseph_dal.schemas import capability_descriptor, default_registry
 from joseph_dal.verify import AdmittedRevision, admit_receipt_file
 
@@ -286,6 +286,9 @@ def _rows(
             if any(k in row and row[k] != v for k, v in meta.items()):
                 raise ValueError(f"conflicting provenance {cell}")
             yield cell, event, {**row, **meta}
+        if local_empty & seen:
+            overlap = sorted(local_empty & seen, key=lambda c: (str(c.day), str(c.symbol)))
+            raise ValueError(f"empty catalog cell carries rows {overlap[:3]}")
         if set(revisions) - local_empty != seen:
             raise ValueError(f"export gap {set(revisions) - local_empty - seen}")
     finally:
@@ -470,3 +473,81 @@ def publish_snapshot(
             pointer.write_text(pin)
             os.replace(pointer, root / "CURRENT")
         return pin
+
+
+@dataclass(frozen=True)
+class DeliveryComparison:
+    """Independent raw-digest and normalized business comparison of two deliveries."""
+
+    raw_digest_equal: bool
+    business_equal: bool
+    unit_semantics_equal: bool
+    detail: str = ""
+
+
+def _business_row_key(row: Mapping[str, Any]) -> str:
+    business = {key: value for key, value in row.items() if key not in _PROVENANCE}
+    return json.dumps(_pack(business), sort_keys=True)
+
+
+def _delivery_units(doc: Mapping[str, Any]) -> set[tuple[Any, ...]]:
+    return {
+        (
+            batch["units"],
+            batch.get("source_units"),
+            batch["symbol_mapping"],
+            batch["transform"],
+            chunk["schema_version"],
+            chunk.get("interval", batch["manifest"].get("interval")),
+        )
+        for batch in doc["batches"]
+        for chunk in batch["manifest"]["chunks"]
+    }
+
+
+def compare_deliveries(
+    root: Path,
+    left_pin: str,
+    right_pin: str,
+    demand: Iterable[CoverageCell],
+    *,
+    other_root: Path | None = None,
+) -> DeliveryComparison:
+    """Report raw digest equality separately from normalized business equivalence.
+
+    Both manifests and referenced files are verified before comparison. Business
+    equivalence never substitutes for locked pin identity.
+    """
+    left_root = root.resolve()
+    right_root = other_root.resolve() if other_root is not None else left_root
+    left_doc = _load(left_root, left_pin)
+    right_doc = _load(right_root, right_pin)
+    left_raw = _inside(left_root, left_root / f"{_pin(left_pin)}.json").read_bytes()
+    right_raw = _inside(right_root, right_root / f"{_pin(right_pin)}.json").read_bytes()
+    raw_equal = _digest(left_raw) == _digest(right_raw)
+    requested = frozenset(demand)
+    try:
+        left_layout = _layout(left_root, left_doc)
+        right_layout = _layout(right_root, right_doc)
+        unit_equal = (
+            left_layout == right_layout
+            and _delivery_units(left_doc) == _delivery_units(right_doc)
+            and left_doc["cutover"]["capability_id"] == right_doc["cutover"]["capability_id"]
+            and left_doc["cutover"]["interval"] == right_doc["cutover"]["interval"]
+        )
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        unit_equal = False
+        detail = f"unit/layout check failed: {exc}"
+    else:
+        detail = "compared" if unit_equal else "unit, schema or key layout differs"
+    rows_a, _clocks_a, empty_a = _snapshot_inputs(left_root, left_pin, requested)
+    rows_b, _clocks_b, empty_b = _snapshot_inputs(right_root, right_pin, requested)
+    biz_a = sorted(_business_row_key(row) for row in rows_a)
+    biz_b = sorted(_business_row_key(row) for row in rows_b)
+    business_equal = bool(unit_equal and empty_a == empty_b and biz_a == biz_b)
+    return DeliveryComparison(
+        raw_digest_equal=raw_equal,
+        business_equal=business_equal,
+        unit_semantics_equal=unit_equal,
+        detail=detail,
+    )

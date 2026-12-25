@@ -7,7 +7,7 @@ from test_v2_export import snapshot
 
 from joseph_dal import AdmissionContext, AdmissionError, AdmissionRequest, admit_capabilities
 from joseph_dal.batch import discover_batch_providers
-from joseph_dal.lake_admission import LakePin
+from joseph_dal.lake_admission import LakeChecks, LakePin
 from joseph_dal.schemas import default_registry
 
 
@@ -39,8 +39,10 @@ def test_governed_window(tmp_path, monkeypatch):
     cap = "future-bar"
     pin, cell = snapshot(root, cap)
     req = request_for(tmp_path, monkeypatch, root, pin, cell)
-    with pytest.raises(AdmissionError, match="lake"):
-        admit_capabilities(replace(req, lake_snapshots={}))
+    by_declared_pin = admit_capabilities(
+        replace(req, lake_snapshots={}, work_dir=tmp_path / "declared-pin")
+    )
+    assert by_declared_pin.provenance[cap]["lake_snapshot"] == pin
     window = admit_capabilities(req)
     assert window.provenance[cap]["lake_snapshot"] == pin
     warm = replace(req, work_dir=tmp_path / "warm")
@@ -48,6 +50,15 @@ def test_governed_window(tmp_path, monkeypatch):
     (root / f"{pin}.json").write_text("{}")
     with pytest.raises(AdmissionError, match="lake"):
         admit_capabilities(warm)
+    with pytest.raises(AdmissionError, match="lake|snapshot"):
+        admit_capabilities(
+            replace(
+                req,
+                lake_snapshots={},
+                work_dir=tmp_path / "tampered-declared-pin",
+                cache_dir=tmp_path / "tampered-cache",
+            )
+        )
 
 
 def test_index_clock_and_replay(tmp_path, monkeypatch):
@@ -119,6 +130,7 @@ def test_index_clock_and_replay(tmp_path, monkeypatch):
 
 
 def test_no_spoof_or_mix(tmp_path, monkeypatch):
+    from joseph_dal.row_provider import RowFetchResult
     from joseph_dal.row_registration import register_row_provider
 
     root = tmp_path / "lake"
@@ -127,10 +139,31 @@ def test_no_spoof_or_mix(tmp_path, monkeypatch):
     req = request_for(tmp_path, monkeypatch, root, pin, cell)
     name = req.sources[cap][0]
     reg = req.providers[name]
-    spoof = replace(reg.provider.row_spec, fetch=lambda cells: pytest.fail("unexpected fallback"))
+    base_fetch = reg.provider.row_spec.fetch
+
+    def wrong_rows(cells):
+        out = base_fetch(cells)
+        rows = [{**row, "close": 999999.0} for row in out.rows]
+        return RowFetchResult(rows, covered_empty=out.covered_empty, completeness=out.completeness)
+
+    spoof = replace(reg.provider.row_spec, fetch=wrong_rows)
     plain = register_row_provider(spoof, registry=default_registry())
+    with pytest.raises(AdmissionError, match="decoded revisions|lake snapshot"):
+        admit_capabilities(
+            replace(
+                req,
+                providers={name: plain},
+                cache_dir=tmp_path / "spoof-cache",
+                work_dir=tmp_path / "spoof-work",
+            )
+        )
+    wrong_pin_ref = replace(
+        reg.provider.row_spec,
+        evidence_ref={"root": str(root), "pin": "0" * 64},
+    )
+    wrong_ref_reg = register_row_provider(wrong_pin_ref, registry=default_registry())
     with pytest.raises(AdmissionError, match="identity"):
-        admit_capabilities(replace(req, providers={name: plain}))
+        admit_capabilities(replace(req, providers={name: wrong_ref_reg}))
     with pytest.raises(AdmissionError, match="unmixed"):
         admit_capabilities(replace(req, expected_records={cap: "ordinary.json"}))
     with pytest.raises(AdmissionError, match="ambiguous"):
@@ -158,15 +191,15 @@ def test_derived_and_warm_mismatch(tmp_path, monkeypatch):
     context = replace(base.context, project_catalog_to_future_bar=True)
     req = replace(base, context=context, demands={CAT: {CELL}})
     assert admit_capabilities(req).derived_demands == {CAP: {A, B}}
-    with pytest.raises(AdmissionError, match="derived"):
-        admit_capabilities(
-            replace(
-                req,
-                sources={CAT: req.sources[CAT]},
-                lake_snapshots={CAT: req.lake_snapshots[CAT]},
-                work_dir=tmp_path / "incomplete",
-            )
+    declared_only = admit_capabilities(
+        replace(
+            req,
+            sources={CAT: req.sources[CAT]},
+            lake_snapshots={CAT: req.lake_snapshots[CAT]},
+            work_dir=tmp_path / "incomplete",
         )
+    )
+    assert declared_only.derived_demands == {CAP: {A, B}}
     decode = lake_admission._decode_scoped
 
     def wrong(*args):
@@ -478,3 +511,231 @@ def test_lake_covered_empty_catalog_cutoff_and_tamper_guards(tmp_path, monkeypat
         admit_capabilities(
             replace(warm, work_dir=tmp_path / "tamper-cold", cache_dir=tmp_path / "tamper-cache")
         )
+
+
+def _business_projection(admitted, cap, cells):
+    rows = list(admitted.capability(cap).events(set(cells)))
+    return sorted(
+        (
+            r.get("symbol"),
+            str(r.get("day")),
+            r.get("close"),
+            r.get("volume"),
+            r.get("data_provider"),
+        )
+        for r in rows
+    )
+
+
+def test_snapshot_evidence_wrapper_matches_direct_without_name_or_fetch_type(tmp_path, monkeypatch):
+    from joseph_dal.row_provider import RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+
+    root = tmp_path / "lake"
+    cap = "future-bar"
+    pin, cell = snapshot(root, cap)
+    direct_req = request_for(tmp_path, monkeypatch, root, pin, cell)
+    direct = admit_capabilities(direct_req)
+    direct_rows = _business_projection(direct, cap, {cell})
+
+    direct_name = direct_req.sources[cap][0]
+    base_spec = direct_req.providers[direct_name].provider.row_spec
+
+    def custom_fetch(cells):
+        return base_spec.fetch(cells)
+
+    assert type(custom_fetch).__name__ == "function"
+    wrapper_name = "custom_snapshot_bridge"
+    wrapper_spec = RowProviderSpec(
+        provider_id=wrapper_name,
+        capability_id=cap,
+        fields=base_spec.fields,
+        pit_fields=base_spec.pit_fields,
+        cell_key=base_spec.cell_key,
+        fetch=custom_fetch,
+        source_identity="opaque.snapshot.delivery",
+        transports=("file",),
+        supported_intervals=base_spec.supported_intervals,
+        evidence_type="snapshot",
+        evidence_ref={"root": str(root), "pin": pin},
+    )
+    wrapper_reg = register_row_provider(
+        wrapper_spec, registry=default_registry(), transports=("file",)
+    )
+    wrapper_req = replace(
+        direct_req,
+        providers={wrapper_name: wrapper_reg},
+        sources={cap: [wrapper_name]},
+        lake_snapshots={cap: LakePin(root, pin, frozenset({cell}))},
+        work_dir=tmp_path / "wrapper-work",
+        cache_dir=tmp_path / "wrapper-cache",
+    )
+    wrapped = admit_capabilities(wrapper_req)
+    assert wrapped.provenance[cap]["lake_snapshot"] == pin
+    assert wrapped.capability(cap).provider_id == wrapper_name
+    assert _business_projection(wrapped, cap, {cell}) == direct_rows
+    assert wrapper_reg.provider.row_spec is wrapper_spec
+    assert direct_req.providers[direct_name].provider.row_spec is base_spec
+
+    no_ref_spec = replace(wrapper_spec, evidence_ref={})
+    no_ref_reg = register_row_provider(
+        no_ref_spec, registry=default_registry(), transports=("file",)
+    )
+    via_settings = replace(
+        wrapper_req,
+        providers={wrapper_name: no_ref_reg},
+        lake_snapshots={},
+        provider_settings={wrapper_name: {"root": str(root), "pin": pin}},
+        work_dir=tmp_path / "settings-work",
+        cache_dir=tmp_path / "settings-cache",
+    )
+    settings_admitted = admit_capabilities(via_settings)
+    assert settings_admitted.provenance[cap]["lake_snapshot"] == pin
+    assert _business_projection(settings_admitted, cap, {cell}) == direct_rows
+
+    bad_settings = replace(
+        via_settings,
+        providers={wrapper_name: wrapper_reg},
+        provider_settings={wrapper_name: {"root": str(root), "pin": "0" * 64}},
+        work_dir=tmp_path / "bad-settings-work",
+        cache_dir=tmp_path / "bad-settings-cache",
+    )
+    with pytest.raises(AdmissionError, match="identity"):
+        admit_capabilities(bad_settings)
+
+    with pytest.raises(ValueError, match="evidence_type"):
+        replace(wrapper_spec, evidence_type="magic")
+
+
+def test_lake_prefixed_non_snapshot_provider_gets_no_snapshot_exemption(tmp_path, monkeypatch):
+    from joseph_dal.row_registration import register_row_provider
+
+    root = tmp_path / "lake"
+    cap = "future-bar"
+    pin, cell = snapshot(root, cap)
+    req = request_for(tmp_path, monkeypatch, root, pin, cell)
+    name = req.sources[cap][0]
+    base_spec = req.providers[name].provider.row_spec
+
+    fake_name = "lake_looks_like_snapshot"
+    fake_spec = replace(
+        base_spec,
+        provider_id=fake_name,
+        fetch=base_spec.fetch,
+        evidence_type="receipt",
+        evidence_ref={},
+    )
+    fake_reg = register_row_provider(fake_spec, registry=default_registry(), transports=("file",))
+
+    with pytest.raises(AdmissionError, match="evidence_type"):
+        admit_capabilities(
+            replace(
+                req,
+                providers={fake_name: fake_reg},
+                sources={cap: [fake_name]},
+            )
+        )
+
+    with pytest.raises(AdmissionError, match="authority"):
+        admit_capabilities(
+            replace(
+                req,
+                providers={fake_name: fake_reg},
+                sources={cap: [fake_name]},
+                lake_snapshots={},
+                provider_settings={fake_name: {"root": str(root), "pin": pin}},
+                work_dir=tmp_path / "no-exemption-work",
+                cache_dir=tmp_path / "no-exemption-cache",
+            )
+        )
+
+
+def test_covered_empty_and_catalog_completeness_fail_closed(tmp_path, monkeypatch):
+    from joseph_dal.lake_snapshot import _snapshot_inputs
+
+    req, c1, c2, _pin = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    cat = "future-contract-catalog"
+    cells = frozenset({c1, c2})
+    admitted = admit_capabilities(req)
+    pref_result = admitted.capability(cat).result
+    item = pref_result.revisions[0]
+    cutoff = req.context.cutoff
+
+    owner = item.provider if isinstance(item.provider, type) else type(item.provider)
+    original_ce = owner.covered_empty
+
+    def exploding_ce(*args):
+        raise RuntimeError("covered_empty exploded")
+
+    fresh = LakeChecks(req, req.sources)
+    fresh.verify(cat, pref_result, cells, cutoff)
+
+    monkeypatch.setattr(owner, "covered_empty", exploding_ce)
+    with pytest.raises(AdmissionError, match="covered_empty exploded"):
+        LakeChecks(req, req.sources).verify(cat, pref_result, cells, cutoff)
+
+    def dict_ce(*args):
+        return {}
+
+    monkeypatch.setattr(owner, "covered_empty", dict_ce)
+    with pytest.raises(AdmissionError, match="covered_empty|frozenset"):
+        LakeChecks(req, req.sources).verify(cat, pref_result, cells, cutoff)
+    monkeypatch.setattr(owner, "covered_empty", original_ce)
+
+    parent = tmp_path / "second"
+    parent.mkdir()
+    req2, c1b, c2b, _ = _covered_empty_catalog_request(parent, monkeypatch)
+    cells2 = frozenset({c1b, c2b})
+    pref2 = admit_capabilities(req2).capability(cat).result
+
+    original_inputs = _snapshot_inputs
+
+    def empty_clocks(root, pin, demand):
+        rows, _clocks, empty = original_inputs(root, pin, demand)
+        return rows, {}, empty
+
+    monkeypatch.setattr("joseph_dal.lake_snapshot._snapshot_inputs", empty_clocks)
+    with pytest.raises(AdmissionError, match="completeness"):
+        LakeChecks(req2, req2.sources).verify(cat, pref2, cells2, cutoff)
+
+    def late_clocks(root, pin, demand):
+        rows, _clocks, empty = original_inputs(root, pin, demand)
+        return rows, {c: cutoff + timedelta(seconds=1) for c in cells2}, empty
+
+    monkeypatch.setattr("joseph_dal.lake_snapshot._snapshot_inputs", late_clocks)
+    with pytest.raises(AdmissionError, match="completeness"):
+        LakeChecks(req2, req2.sources).verify(cat, pref2, cells2, cutoff)
+
+
+def test_snapshot_manifest_raw_sha256_and_pin_settings_mismatch(tmp_path, monkeypatch):
+    root = tmp_path / "lake"
+    cap = "future-bar"
+    pin, cell = snapshot(root, cap)
+    req = request_for(tmp_path, monkeypatch, root, pin, cell)
+    manifest_path = root / f"{pin}.json"
+    manifest_path.write_bytes(manifest_path.read_bytes() + b" ")
+
+    import json
+
+    assert json.loads(manifest_path.read_text())["version"] == 1
+    with pytest.raises(AdmissionError, match="digest|lake"):
+        admit_capabilities(
+            replace(
+                req,
+                work_dir=tmp_path / "raw-tamper-work",
+                cache_dir=tmp_path / "raw-tamper-cache",
+            )
+        )
+
+    root2 = tmp_path / "lake2"
+    pin2, cell2 = snapshot(root2, cap)
+    req2 = request_for(tmp_path, monkeypatch, root2, pin2, cell2)
+    name2 = req2.sources[cap][0]
+    conflicting_settings = replace(
+        req2,
+        provider_settings={name2: {"root": str(root), "pin": pin}},
+        work_dir=tmp_path / "conflict-settings-work",
+        cache_dir=tmp_path / "conflict-settings-cache",
+    )
+    with pytest.raises(AdmissionError, match="identity"):
+        admit_capabilities(conflicting_settings)

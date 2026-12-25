@@ -11,6 +11,7 @@ from typing import Any
 from joseph_api import RevisionRecord
 
 from joseph_dal.batch import BatchProviderRegistration, select_preflight
+from joseph_dal.contract_binding import contract_binding_scope
 from joseph_dal.export import _chunk_work_dir, _demand_from_json
 from joseph_dal.partitioned import read_partition_manifest
 from joseph_dal.row_provider import RowProviderSpec
@@ -121,7 +122,7 @@ def open_export(
     revisions: list[Any] = []
     for chunk in doc["chunks"]:
         demand = _demand_from_json(chunk["demand"])
-        with _chunk_work_dir(work_dir) as replay_work:
+        with _chunk_work_dir(work_dir) as replay_work, contract_binding_scope(None):
             _, result = select_preflight(
                 demand,
                 [provider_id],
@@ -130,9 +131,10 @@ def open_export(
                 manifest=chunk,
                 read_policy="strict_local",
                 persist_manifest=False,
+                contract_binding=None,
             )
         revisions.extend(result.revisions)
-    return open_stream(revisions, doc["capability"])
+    return open_stream(revisions, doc["capability"], isolate_binding=True)
 
 
 def _revision_registration(
@@ -159,7 +161,7 @@ def open_revision(
     record = admitted.record
     if record.capability_id == "corporate-action" and cutoff is None:
         raise ValueError("corporate-action local reads require an explicit cutoff")
-    with _chunk_work_dir(work_dir) as replay_work:
+    with _chunk_work_dir(work_dir) as replay_work, contract_binding_scope(None):
         _, result = select_preflight(
             cells,
             [provider_id],
@@ -168,8 +170,9 @@ def open_revision(
             revisions=(revision_root,),
             expected_record=record,
             persist_manifest=False,
+            contract_binding=None,
         )
-    return open_stream(result.revisions, record.capability_id, cutoff=cutoff)
+    return open_stream(result.revisions, record.capability_id, cutoff=cutoff, isolate_binding=True)
 
 
 def load_local_readers(
