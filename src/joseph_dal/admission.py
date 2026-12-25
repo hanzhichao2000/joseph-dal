@@ -51,6 +51,13 @@ from joseph_dal.futures_schema import (
     validate_request,
 )
 from joseph_dal.lake_admission import LakeChecks, LakePin
+from joseph_dal.physical_member import (
+    PhysicalMemberDemand,
+    PhysicalMemberProof,
+    prepare_member_proofs,
+    validate_member_request,
+    verify_member_terms,
+)
 from joseph_dal.preflight import (
     GapError,
     LegacyIntervalError,
@@ -219,6 +226,7 @@ class AdmissionRequest:
     persist_manifest: bool = False
     manifest: ManifestRef | None = None
     lake_snapshots: Mapping[str, LakePin] = field(default_factory=dict)
+    physical_member_demands: tuple[PhysicalMemberDemand, ...] = ()
 
     def __post_init__(self) -> None:
         if self.manifest is not None:
@@ -765,8 +773,14 @@ class AdmissionResult:
     windows: Mapping[str, AdmittedWindow]
     derived_demands: Mapping[str, frozenset[CoverageCell]] = field(default_factory=dict)
     authority: AuthorityContext | None = None
+    physical_member_proofs: Mapping[tuple[date, str, str, datetime], PhysicalMemberProof] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "physical_member_proofs", MappingProxyType(dict(self.physical_member_proofs))
+        )
         object.__setattr__(self, "capabilities", MappingProxyType(dict(self.capabilities)))
         object.__setattr__(self, "windows", MappingProxyType(dict(self.windows)))
         object.__setattr__(self, "derived_demands", MappingProxyType(dict(self.derived_demands)))
@@ -2066,8 +2080,10 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 )
         validated_sources[canonical] = ids
 
+    validate_member_request(request)
     original_request = request
     bundle = m.load_bundle_plan(request, registry, validated_sources) if request.manifest else None
+    member_proofs, member_binding = prepare_member_proofs(request, bundle, validated_sources)
     lake = m.bundle_lake_checks(request, bundle, registry, validated_sources, LakeChecks)
     request = lake.request
     revision_raw: dict[str, Any] = {}
@@ -2902,7 +2918,9 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             source=source_name,
             schema_version=schema_version,
             context=(
-                m.manifest_terms_context(
+                replace(context, contract_binding=member_binding)
+                if member_binding is not None and capability == "execution-terms"
+                else m.manifest_terms_context(
                     context,
                     _context_for(original_request, capability),
                     windows.get(_BINDING_CATALOG_CAPABILITY),
@@ -2915,6 +2933,9 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             catalog_binding=binding_info,
             lake_snapshot=lake.provenance_for(capability).get("lake_snapshot"),
             isolate_binding=bundle is not None,
+        )
+        verify_member_terms(
+            window, request.physical_member_demands if capability == "execution-terms" else ()
         )
         if context.scope is not None:
             if any(cell.capability_id != capability for cell in context.scope):
@@ -2975,4 +2996,5 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         windows=windows,
         derived_demands=derived_demands,
         authority=authority,
+        physical_member_proofs=member_proofs,
     )

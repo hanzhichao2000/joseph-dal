@@ -72,6 +72,7 @@ from joseph_dal.memory_batch import (
     MemorySource,
     admit_memory,
 )
+from joseph_dal.physical_member import PhysicalMemberDemand, PhysicalMemberProof
 from joseph_dal.protocols import (
     PROVIDER_ENTRY_POINT_GROUP,
     AuthDeclaring,
@@ -166,6 +167,8 @@ __all__ = [
     "MemoryPreflight",
     "MemoryRevision",
     "MemorySource",
+    "PhysicalMemberDemand",
+    "PhysicalMemberProof",
     "PolicyPredicate",
     "PolicyRule",
     "Preflight",

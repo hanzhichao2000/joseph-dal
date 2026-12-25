@@ -90,6 +90,7 @@ src/joseph_dal/legacy_adapter.py
 src/joseph_dal/manifest_replay.py
 src/joseph_dal/memory_batch.py
 src/joseph_dal/partitioned.py
+src/joseph_dal/physical_member.py
 src/joseph_dal/pit_availability.py
 src/joseph_dal/preflight.py
 src/joseph_dal/preflight_cache.py
@@ -198,6 +199,7 @@ tests/test_manifest_replay.py
 tests/test_memory_batch.py
 tests/test_minute_interval_declaration.py
 tests/test_partitioned.py
+tests/test_physical_member.py
 tests/test_pit_clock_preserve.py
 tests/test_pit_cutoff_policy.py
 tests/test_pit_markers_carried.py

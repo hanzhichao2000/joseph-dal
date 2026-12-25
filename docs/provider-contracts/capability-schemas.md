@@ -287,3 +287,13 @@ admission `context.cutoff` ceiling, never relax it.
 Use `AdmissionContext(instrument_kind="futures")` for futures. Securities using
 daily `execution-costs` v1 declare `tradable_spot`, `etf` or `index` on that
 capability to avoid a futures catalog request. This does not alter securities fees.
+
+Fixed manifest requests may supply `PhysicalMemberDemand(day, product, symbol, cutoff)`
+in `AdmissionRequest.physical_member_demands` together with `execution-terms`. DAL
+verifies the existing catalog role's complete fixed storage before projecting only
+requested members into `AdmissionResult.physical_member_proofs` and terms. A proof
+is not a complete or empty product roster. Each member's cutoff applies to its
+source field clocks and its catalog `multiplier` and `tick_size`. The proof's
+`known_at` is the original timezone-aware catalog row clock; it must be present
+and no later than the cutoff. No new pin or caller-supplied binding can substitute
+for this evidence.

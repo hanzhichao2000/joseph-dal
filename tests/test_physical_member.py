@@ -1,0 +1,424 @@
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import joseph_dal_lake
+import pytest
+from test_futures_schema import DAY, STAMP
+from test_v2_export import snapshot
+
+from joseph_dal import (
+    AdmissionContext,
+    AdmissionError,
+    AdmissionRequest,
+    ContractBinding,
+    CoverageCell,
+    PhysicalMemberDemand,
+    admit_capabilities,
+    contract_binding_scope,
+    write_bundle_manifest,
+)
+from joseph_dal.batch import discover_batch_providers
+from joseph_dal.preflight import _cells
+from joseph_dal.schemas import default_registry
+
+
+def _clocked_catalog_row():
+    from test_futures_schema import catalog_row
+
+    row = catalog_row()
+    row["field_known_at"] = dict.fromkeys(
+        ("product", "symbol", "listing_date", "maturity_date", "multiplier", "tick_size"), STAMP
+    )
+    return row
+
+
+def _request(tmp_path: Path):
+    roles = {}
+    settings = {}
+    sources = {}
+    for cap in ("future-contract-catalog", "execution-terms"):
+        root = tmp_path / cap
+        with patch("test_v2_export.catalog_row", _clocked_catalog_row):
+            pin, cell = snapshot(root, cap)
+        provider = "lake_" + cap.replace("-", "_")
+        roles[cap] = {"root": str(root), "pin": pin, "scope": _cells({cell})}
+        settings[provider] = {"root": str(root), "pin": pin}
+        sources[cap] = [provider]
+    providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids=set(settings),
+        schemas=default_registry(),
+        provider_settings=settings,
+    )
+    ref = write_bundle_manifest(tmp_path / "bundle.json", roles)
+    cutoff = STAMP + timedelta(hours=1)
+    demand = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", cutoff)
+    req = AdmissionRequest(
+        demands={"execution-terms": {CoverageCell("execution-terms", DAY, None)}},
+        sources=sources,
+        providers=providers,
+        provider_settings=settings,
+        work_dir=tmp_path / "admit",
+        cache_dir=tmp_path / "cache",
+        manifest=ref,
+        context=AdmissionContext(instrument_kind="futures"),
+        physical_member_demands=(demand,),
+    )
+    return req, demand
+
+
+def test_member_proof_and_terms_projection(tmp_path):
+    req, member = _request(tmp_path)
+    outer = ContractBinding({("CFFEX.IC", DAY): ("CFFEX.IC2401",)})
+    with contract_binding_scope(outer):
+        result = admit_capabilities(req)
+        rows = list(result.events("execution-terms"))
+    proof = result.physical_member_proofs[
+        (member.day, member.product, member.symbol, member.cutoff)
+    ]
+    assert (proof.symbol, proof.multiplier, proof.tick_size) == (member.symbol, 300.0, 0.2)
+    assert set(proof.field_clocks) == {
+        "symbol",
+        "product",
+        "listing_date",
+        "maturity_date",
+        "multiplier",
+        "tick_size",
+    }
+    assert all(value <= member.cutoff for value in proof.field_clocks.values())
+    assert [row["symbol"] for row in rows] == [member.symbol]
+    assert "future-contract-catalog" not in result.capabilities
+    assert result.derived_demands == {}
+
+
+def test_invalid_member_requests_fail_closed(tmp_path):
+    req, member = _request(tmp_path)
+    with pytest.raises(AdmissionError, match="duplicate physical member"):
+        admit_capabilities(replace(req, physical_member_demands=(member, member)))
+    with pytest.raises(AdmissionError, match="requires manifest"):
+        admit_capabilities(replace(req, manifest=None))
+    with pytest.raises(AdmissionError, match="caller contract_binding"):
+        admit_capabilities(
+            replace(
+                req,
+                context=AdmissionContext(
+                    contract_binding=ContractBinding({("CFFEX.IF", DAY): (member.symbol,)})
+                ),
+            )
+        )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", datetime(2024, 1, 3, 9))
+    with pytest.raises(ValueError, match="canonical contract"):
+        PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IC2401", STAMP)
+
+
+def test_member_cutoff_does_not_relax_context(tmp_path):
+    req, member = _request(tmp_path)
+    with pytest.raises(AdmissionError, match="cannot exceed admission cutoff"):
+        admit_capabilities(
+            replace(req, context=AdmissionContext(cutoff=member.cutoff - timedelta(seconds=1)))
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("multiplier", None),
+        ("multiplier", 0),
+        ("multiplier", True),
+        ("tick_size", -1),
+        ("tick_size", float("nan")),
+        ("tick_size", False),
+    ],
+)
+def test_catalog_economic_fields_are_required_positive_and_finite(field, bad):
+    from test_futures_schema import catalog_row
+
+    from joseph_dal.physical_member import _proof
+
+    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", STAMP)
+    row = catalog_row()
+    row[field] = bad
+    with pytest.raises(ValueError, match=field):
+        _proof(member, row, "fixture", "r1", "digest")
+
+
+@pytest.mark.parametrize(
+    "field", ["product", "symbol", "listing_date", "maturity_date", "multiplier", "tick_size"]
+)
+def test_member_requires_timely_source_clock_for_every_field(field):
+    from test_futures_schema import catalog_row
+
+    from joseph_dal.physical_member import _proof
+
+    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", STAMP)
+    row = catalog_row()
+    row["field_known_at"] = dict.fromkeys(
+        ("product", "symbol", "listing_date", "maturity_date", "multiplier", "tick_size"), STAMP
+    )
+    row["field_known_at"][field] = STAMP + timedelta(seconds=1)
+    with pytest.raises(ValueError, match="unavailable|late"):
+        _proof(member, row, "fixture", "r1", "digest")
+    del row["field_known_at"][field]
+    row.pop("known_at")
+    with pytest.raises(ValueError, match="explicit|missing"):
+        _proof(member, row, "fixture", "r1", "digest")
+
+
+def _with_multiple_terms(tmp_path, req, late_selected=False):
+    import json
+
+    from test_futures_schema import terms_row
+    from test_manifest_replay import _seed_revision
+
+    from joseph_dal import role_from_preflight_manifest
+
+    first = terms_row()
+    second = terms_row() | {"symbol": "CFFEX.IC2401"}
+    if late_selected:
+        first["known_at"] = first["timestamp"] = STAMP + timedelta(hours=2)
+    reg, terms_manifest = _seed_revision(
+        tmp_path,
+        "physical-terms",
+        "execution-terms",
+        [first, second],
+        {CoverageCell("execution-terms", DAY, None)},
+    )
+    roles = json.loads(Path(req.manifest.path).read_text())["roles"]
+    roles["execution-terms"] = role_from_preflight_manifest(terms_manifest)
+    ref = write_bundle_manifest(tmp_path / "bundle-multi.json", roles)
+    sources = dict(req.sources) | {"execution-terms": [reg.provider_id]}
+    providers = dict(req.providers) | {reg.provider_id: reg}
+    return replace(req, manifest=ref, sources=sources, providers=providers)
+
+
+def test_member_terms_do_not_disclose_unrequested_contract(tmp_path):
+    req, member = _request(tmp_path)
+    result = admit_capabilities(_with_multiple_terms(tmp_path, req))
+    assert [row["symbol"] for row in result.events("execution-terms")] == [member.symbol]
+    assert len(result.physical_member_proofs) == 1
+    assert [row["symbol"] for _, row in result.iter_events("execution-terms")] == [member.symbol]
+    stream = result.stream("execution-terms")
+    try:
+        assert stream.next()["symbol"] == member.symbol
+        assert stream.peek() is None
+    finally:
+        stream.close()
+    with pytest.raises(TypeError):
+        result.physical_member_proofs[
+            (member.day, member.product, member.symbol, member.cutoff)
+        ] = None
+    proof = next(iter(result.physical_member_proofs.values()))
+    with pytest.raises(TypeError):
+        proof.field_clocks["symbol"] = member.cutoff
+
+
+def test_selected_member_rejects_terms_after_its_cutoff(tmp_path):
+    req, _ = _request(tmp_path)
+    with pytest.raises(AdmissionError, match="terms verification failed.*late"):
+        admit_capabilities(_with_multiple_terms(tmp_path, req, late_selected=True))
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "out_of_scope"])
+def test_catalog_member_must_be_unique_and_in_fixed_role_scope(tmp_path, monkeypatch, fault):
+    from joseph_dal import lake_snapshot
+
+    req, member = _request(tmp_path)
+    original = lake_snapshot._snapshot_inputs
+
+    def alter(root, pin, scope):
+        rows, clocks, empty = original(root, pin, scope)
+        if root.name == "future-contract-catalog":
+            if fault == "missing":
+                rows = []
+            elif fault == "duplicate":
+                rows = rows + [dict(rows[0])]
+        return rows, clocks, empty
+
+    if fault == "out_of_scope":
+        from datetime import date
+
+        member = PhysicalMemberDemand(
+            date(2024, 1, 4), member.product, member.symbol, member.cutoff
+        )
+        req = replace(req, physical_member_demands=(member,))
+    else:
+        monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", alter)
+    with pytest.raises(AdmissionError, match="missing or duplicated|outside manifest scope"):
+        admit_capabilities(req)
+
+
+def _with_receipt_catalog(tmp_path, req):
+    import json
+
+    from test_futures_schema import provider
+
+    from joseph_dal import role_from_preflight_manifest
+    from joseph_dal.batch import select_preflight
+
+    cap = "future-contract-catalog"
+    cell = CoverageCell(cap, DAY, "CFFEX.IF")
+    reg = provider(
+        default_registry().for_capability(cap), cell, lambda cells: [_clocked_catalog_row()]
+    )
+    _, admitted = select_preflight(
+        {cell},
+        [reg.provider_id],
+        {reg.provider_id: reg},
+        work_dir=tmp_path / "receipt-cat-work",
+        cache_dir=tmp_path / "receipt-cat-cache",
+        persist_manifest=True,
+    )
+    roles = json.loads(Path(req.manifest.path).read_text())["roles"]
+    roles[cap] = role_from_preflight_manifest(admitted.manifest)
+    ref = write_bundle_manifest(tmp_path / "bundle-receipt.json", roles)
+    sources = dict(req.sources) | {cap: [reg.provider_id]}
+    providers = dict(req.providers) | {reg.provider_id: reg}
+    return replace(req, manifest=ref, sources=sources, providers=providers), admitted
+
+
+def test_fixed_receipt_catalog_member_proof(tmp_path):
+    req, member = _request(tmp_path)
+    request, _ = _with_receipt_catalog(tmp_path, req)
+    result = admit_capabilities(request)
+    proof = result.physical_member_proofs[
+        (member.day, member.product, member.symbol, member.cutoff)
+    ]
+    assert proof.symbol == member.symbol and proof.multiplier == 300.0 and proof.tick_size == 0.2
+    assert [row["symbol"] for row in result.events("execution-terms")] == [member.symbol]
+
+
+def test_fixed_receipt_rejects_corrupted_content(tmp_path):
+    req, _ = _request(tmp_path)
+    request, admitted = _with_receipt_catalog(tmp_path, req)
+    revision = admitted.revisions[0].revision
+    target = Path(admitted.manifest["revisions"][0]["root"]) / revision.record.files[0].path
+    target.write_bytes(target.read_bytes() + b"tampered")
+    with pytest.raises((AdmissionError, ValueError), match="digest|mismatch|verification|corrupt"):
+        admit_capabilities(request)
+
+
+def test_unrequested_fixed_catalog_revision_is_still_digest_checked(tmp_path):
+    import json
+
+    from joseph_dal import role_from_preflight_manifest
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.row_provider import RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+
+    req, member = _request(tmp_path)
+    cap = "future-contract-catalog"
+    schema = default_registry().for_capability(cap)
+    if_cell = CoverageCell(cap, DAY, "CFFEX.IF")
+    ic_cell = CoverageCell(cap, DAY, "CFFEX.IC")
+    catalog = {
+        "CFFEX.IF": _clocked_catalog_row(),
+        "CFFEX.IC": _clocked_catalog_row() | {"product": "CFFEX.IC", "symbol": "CFFEX.IC2401"},
+    }
+    spec = RowProviderSpec(
+        "catalog-pinned",
+        cap,
+        schema.fields,
+        schema.pit_fields,
+        lambda row: CoverageCell(cap, DAY, row["product"]),
+        lambda cells: [catalog[cell.symbol] for cell in cells],
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    manifests = []
+    for index, cell in enumerate((if_cell, ic_cell)):
+        _, pre = select_preflight(
+            {cell},
+            [reg.provider_id],
+            {reg.provider_id: reg},
+            work_dir=tmp_path / f"catalog-work-{index}",
+            cache_dir=tmp_path / f"catalog-cache-{index}",
+            persist_manifest=True,
+        )
+        manifests.append(pre.manifest)
+    roles = json.loads(Path(req.manifest.path).read_text())["roles"]
+    roles[cap] = {
+        "revisions": [
+            item for doc in manifests for item in role_from_preflight_manifest(doc)["revisions"]
+        ]
+    }
+    request = replace(
+        req,
+        manifest=write_bundle_manifest(tmp_path / "two-catalogs.json", roles),
+        sources=dict(req.sources) | {cap: [reg.provider_id]},
+        providers=dict(req.providers) | {reg.provider_id: reg},
+    )
+    result = admit_capabilities(request)
+    assert len(result.physical_member_proofs) == 1
+    assert next(iter(result.physical_member_proofs.values())).symbol == member.symbol
+    bad = manifests[1]["revisions"][0]
+    target = Path(bad["root"]) / bad["record"]["files"][0]["path"]
+    target.write_bytes(target.read_bytes() + b"tampered")
+    with pytest.raises((AdmissionError, ValueError), match="digest|mismatch|verification|corrupt"):
+        admit_capabilities(request)
+
+
+def test_unproved_terms_day_fails_before_any_window_read():
+    from datetime import date
+    from types import SimpleNamespace
+
+    from joseph_dal.physical_member import verify_member_terms
+
+    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", STAMP)
+    window = SimpleNamespace(
+        demand={
+            CoverageCell("execution-terms", DAY, None),
+            CoverageCell("execution-terms", date(2024, 1, 4), None),
+        },
+        events=lambda: pytest.fail("unproved terms scope must not be read"),
+    )
+    with pytest.raises(AdmissionError, match="terms days must match"):
+        verify_member_terms(window, (member,))
+
+
+def test_member_terms_reject_late_row_even_with_timely_row():
+    from types import SimpleNamespace
+
+    from test_futures_schema import terms_row
+
+    from joseph_dal.physical_member import verify_member_terms
+
+    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", STAMP)
+    late = terms_row() | {"known_at": STAMP + timedelta(hours=1)}
+    window = SimpleNamespace(
+        demand={CoverageCell("execution-terms", DAY, None)},
+        events=lambda: iter([terms_row(), late]),
+    )
+    with pytest.raises(AdmissionError, match="missing, ambiguous or late"):
+        verify_member_terms(window, (member,))
+
+
+def test_member_proof_requires_original_timely_row_clock():
+    from test_futures_schema import catalog_row
+
+    from joseph_dal.physical_member import _proof
+
+    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", STAMP)
+    row = catalog_row()
+    row["field_known_at"] = dict.fromkeys(
+        ("product", "symbol", "listing_date", "maturity_date", "multiplier", "tick_size"),
+        STAMP - timedelta(minutes=1),
+    )
+    assert _proof(member, row, "fixture", "r1", "digest").known_at == STAMP
+    for invalid in (None, STAMP.replace(tzinfo=None), STAMP + timedelta(seconds=1)):
+        row["known_at"] = invalid
+        with pytest.raises(ValueError, match="known_at clock missing, naive or late"):
+            _proof(member, row, "fixture", "r1", "digest")
+
+
+def test_member_field_clock_cannot_fall_back_to_row_clock():
+    from test_futures_schema import catalog_row
+
+    from joseph_dal.physical_member import _proof
+
+    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", STAMP)
+    row = catalog_row()
+    row["field_known_at"] = {"symbol": STAMP}
+    with pytest.raises(ValueError, match="clock missing"):
+        _proof(member, row, "fixture", "r1", "digest")
