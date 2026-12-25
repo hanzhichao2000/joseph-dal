@@ -1,0 +1,112 @@
+# Pinned local snapshots
+
+Use one existing directory per market, capability and interval. Run
+`export_window` into separate subdirectories for each source and batch.
+Supply complete returned manifests, the exact required session cells and
+the acquisition log from each producer. Source names below are receipt
+source identities. The log maps revision IDs to actual UTC datetimes.
+
+```python
+from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot, read_snapshot
+
+pin = publish_snapshot(
+    root,
+    [
+        LakeExport(history, first_fetch, "UTC", "USD", "v1", "identity"),
+        LakeExport(increment, next_fetch, "UTC", "USD", "v1", "identity"),
+    ],
+    cells,
+    cutover=Cutover("example", "spot-bar", None, last_history_day, "early", "late"),
+    parent=None,
+)
+rows = read_snapshot(root, pin, cells)
+```
+
+All batches must declare identical canonical output `units`, `symbol_mapping`,
+schema version and fields, even on disjoint days. Supply the original
+`source_units` when the producer converted inputs, otherwise the declared
+output units also describe the input. Record the conversion in `transform`.
+The publisher performs no conversion.
+
+History includes the cutover day. Overlapping batches from different
+sources must agree on coordinates, values and availability. Ambiguous,
+missing and duplicate rows fail validation. For completed minute bars
+supply a local `session_open` such as `"09:30"` and explicit timezone-aware
+`bar_timestamp` values on the interval grid. This single-open policy does
+not certify exchange breaks, complete intraday grids or overnight sessions.
+
+The v1 manifest records the scope, cutover, parent digest, transformations,
+relative object paths and export receipts. The publisher copies whole verified
+revision files into `objects/` independently of cache retention. Only stage
+revisions authorized for storage in full. Publication uses a cooperative POSIX
+lock and atomic pointer replacement. Failed attempts may leave unreferenced
+objects. Use `current_snapshot(root)` when planning a complete successor,
+pass that digest as parent and replan on a stale parent error. Preserve the
+returned SHA-256 pin externally. Reuse an earlier pin for rollback.
+
+Reads validate the entire pinned snapshot in memory through the offline
+export reader and return only requested cells in event order. Reader schema
+support follows `file_reader.open_export`. Each row carries `data_provider`,
+`source_revision` and UTC `fetched_at` alongside original availability.
+Split inputs when a revision has multiple acquisition times. Acquisition
+metadata comes from the producer and cannot establish historical visibility.
+Trading calendar clocks are provenance only. Consumers still apply their
+decision cutoff, field and authority checks. An ordinary file or a digest
+alone cannot grant an authority exemption.
+
+## Governed admission
+
+For v2 futures bars and catalogs or v1 execution terms, pass `futures_v2=True`
+to `discover_export_providers`, `export_window` and the offline readers
+`open_export`, `open_revision` and `load_local_readers`. The export CLI accepts
+`--futures-v2` and `--instrument-kind`. When a provider needs a session roster,
+pass its admitted `contract_binding` to the Python export function. Use separate
+roots for incompatible export versions.
+
+Configure the file-only lake provider with the root, fixed digest and registry
+selection. Bind the same inputs independently at admission. For example, given
+a discovered registration, an externally saved pin and a physical bar demand:
+
+```python
+from joseph_dal import AdmissionContext, AdmissionRequest, admit_capabilities
+from joseph_dal.lake_admission import LakePin
+
+scope = frozenset(cells)
+result = admit_capabilities(AdmissionRequest(
+    demands={"future-bar": scope},
+    sources={"future-bar": [registration.provider_id]},
+    providers={registration.provider_id: registration},
+    work_dir=work_dir,
+    cache_dir=cache_dir,
+    context=AdmissionContext(authority_binding="futures", cutoff=cutoff),
+    futures_v2=True,
+    lake_snapshots={"future-bar": LakePin(root, pin, scope)},
+))
+```
+
+Supply one pin per source capability. Scope is the exact physical cell union,
+including warm-up, catalog bindings and any derived selection cells. Include
+the selection and warm-up demands in the request. For governed minute indices
+set `instrument_kind="index"` in the capability context. The default local-first
+policy fills a separate cache from verified files only. Strict-local replay uses
+existing cache or replay manifests and still requires the original pinned files.
+Keep work and cache directories outside the lake.
+
+DAL revalidates snapshot receipts, decoded rows, clocks and scope even on cache
+hits. The returned capability provenance carries `lake_snapshot`. Calendar
+`known_at` is provenance only. Mixed authority proofs, caller-supplied bindings,
+partial windows, fallback sources and ordinary file registrations cannot use
+this path. Without lake inputs, ordinary authority and expected-record checks
+remain in force.
+
+### Catalog completeness
+
+A catalog producer supplies an aware enumeration timestamp for each product
+and session via `RowFetchResult.completeness`. The export receipt binds the
+resulting `catalog-completeness.json`. The lake reader copies each timestamp
+from the revision selected by the cutover, independently of row availability
+and acquisition time. Each product and session needs one catalog revision
+per source. A receipt without enumeration evidence can be inspected offline
+but cannot establish a complete roster for governed admission or selection.
+Cache hits and strict replay must retain the same evidence. Rebuild stale
+derived caches from the pinned snapshot if their evidence is missing.

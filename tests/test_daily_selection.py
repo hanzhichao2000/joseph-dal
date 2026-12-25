@@ -1,0 +1,248 @@
+import hashlib
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
+
+import pytest
+from joseph_api import RevisionFile, RevisionRecord
+from test_futures_universe_admitted_catalog import CELL, CUTOFF, DAY, PREV
+
+from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
+from joseph_dal.daily_selection import DailyBars
+from joseph_dal.futures_universe import FuturesUniverseFilter
+from joseph_dal.preflight import PreflightResult
+from joseph_dal.streaming import ScopedRevision
+from joseph_dal.universe_filter import DataDemand, DataError, Resolved
+from joseph_dal.verify import admit_revision
+
+PRODUCT, A, B = (
+    CoverageCell("future-bar", PREV, s) for s in ("CFFEX.IF", "CFFEX.IF2401", "CFFEX.IF2402")
+)
+
+
+def catalog_row(cell, listing=PREV):
+    return {
+        "symbol": cell.symbol,
+        "product": PRODUCT.symbol,
+        "listing_date": listing,
+        "maturity_date": date(2024, 1 if cell == A else 2, 15),
+        "multiplier": 300,
+        "tick_size": 0.2,
+    }
+
+
+def bar(cell):
+    return {
+        "symbol": cell.symbol,
+        "product": PRODUCT.symbol,
+        "day": cell.day,
+        "open": 2,
+        "high": 3,
+        "low": 1,
+        "close": 2,
+        "volume": 1 if cell == A else 2,
+        "open_interest": 5,
+        "amount": 15,
+        "amount_basis": "vendor_reported",
+        "settle": 2,
+        "missing": [],
+    }
+
+
+def result(path, name, events, version="2", source="test"):
+    root = path / name
+    root.mkdir()
+    data = repr(events).encode()
+    (root / "data").write_bytes(data)
+    files = (RevisionFile(path="data", size=len(data), digest=hashlib.sha256(data).hexdigest()),)
+    cap = events[0][0].capability_id
+    record = RevisionRecord(
+        capability_id=cap,
+        schema_version=version,
+        source=source,
+        revision_id=name,
+        content_digest=RevisionRecord.compute_content_digest(cap, version, source, files),
+        files=files,
+    )
+    rev = admit_revision(root, record.to_json(), record)
+    scope = frozenset(cell for cell, _ in events)
+
+    class Provider:
+        def coverage(self, revision):
+            return Coverage(
+                source,
+                version,
+                scope,
+                True,
+                complete=True,
+                catalog_completeness=(
+                    CatalogCompleteness(CELL, name, record.content_digest, CUTOFF),
+                ),
+            )
+
+        def iter_events(self, revision, capability):
+            assert revision.read_bytes("data") == data
+            for cell, row in events:
+                yield (
+                    cell,
+                    CUTOFF,
+                    dict(
+                        row,
+                        known_at=CUTOFF,
+                        field_known_at={
+                            **dict.fromkeys(row, CUTOFF),
+                            **row.get("field_known_at", {}),
+                        },
+                    ),
+                )
+
+    return PreflightResult((ScopedRevision(rev, scope, Provider()),), [], {})
+
+
+@pytest.fixture
+def catalog(tmp_path):
+    return result(
+        tmp_path,
+        "catalog",
+        [
+            (CELL, catalog_row(B)),
+            (CELL, catalog_row(A)),
+            (CELL, catalog_row(CoverageCell("future-bar", DAY, "CFFEX.IF2403"), DAY)),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("selector", "config", "winner"),
+    [
+        ("@1", {}, A),
+        ("%1", {}, A),
+        ("$1", {}, B),
+        ("*1", {}, B),
+        ("@1", {"min_volume": 2}, B),
+        ("%1", {"min_days_before_expiry": 13}, B),
+    ],
+)
+def test_select(tmp_path, catalog, selector, config, winner):
+    plugin = FuturesUniverseFilter(futures_v2=True)
+    selector = PRODUCT.symbol + selector
+    demand = plugin.observation_demand(DAY, PREV, catalog, CUTOFF, selector, config=config)
+    inputs = {"catalog": catalog, "cutoff": CUTOFF}
+    if selector.endswith("@1") and not config:
+        assert not demand.items
+    else:
+        assert demand.items == {A, B}
+        bars = DailyBars(catalog, CELL, CUTOFF, "test")
+        future = CoverageCell("future-bar", DAY, A.symbol)
+        bars.prepare(
+            demand,
+            lambda cells: result(
+                tmp_path,
+                "bars",
+                [(c, bar(c)) for c in cells] + [(future, dict(bar(future), volume=999))],
+            ),
+        )
+        inputs["daily_bars"] = bars
+    chosen = plugin.resolve(DAY, PREV, inputs, selector, "i", config)
+    assert isinstance(chosen, Resolved)
+    assert chosen.contract == winner.symbol
+    assert {json.loads(item)["revision_id"] for item in chosen.receipt.input_identities} == (
+        {"catalog", "bars"} if demand.items else {"catalog"}
+    )
+
+
+def test_concurrent_views(tmp_path, catalog):
+    bars = DailyBars(catalog, CELL, CUTOFF, "test")
+    fetched = []
+
+    def prepare(cell):
+        def admit(cells):
+            fetched.extend(cells)
+            return result(tmp_path, str(len(fetched)), [(c, bar(c)) for c in cells])
+
+        return bars.prepare(DataDemand(frozenset({cell})), admit)
+
+    with ThreadPoolExecutor(2) as pool:
+        product, physical = pool.map(prepare, [PRODUCT, A])
+    assert len(fetched) == 2 and set(fetched) == {A, B}
+    assert product.rows[PRODUCT][0] == physical.rows[A][0]
+    assert product.rows[PRODUCT][0].row["field_known_at"]["volume"] == CUTOFF
+    assert product.rows[PRODUCT][0].row["missing"] == []
+    assert product.rows[PRODUCT][0].catalog_identity == physical.rows[A][0].catalog_identity
+
+
+def test_retry(tmp_path, catalog):
+    bars = DailyBars(catalog, CELL, CUTOFF, "test")
+    demand = DataDemand(frozenset({PRODUCT, A}))
+    first = bars.prepare(demand, lambda cells: result(tmp_path, "one", [(A, bar(A))]))
+    assert set(first.rows) == {A} and first.gaps == {PRODUCT: {B}}
+
+    def retry(cells):
+        assert cells == {B}
+        return result(tmp_path, "two", [(B, bar(B))])
+
+    assert not bars.prepare(demand, retry).gaps
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"missing": ["volume"]}, {"field_known_at": {"volume": CUTOFF + timedelta(seconds=1)}}],
+)
+def test_field_cutoff(tmp_path, catalog, change):
+    bars = DailyBars(catalog, CELL, CUTOFF, "test")
+    view = bars.prepare(
+        DataDemand(frozenset({PRODUCT})),
+        lambda cells: result(tmp_path, "bars", [(A, dict(bar(A), **change)), (B, bar(B))]),
+        cutoff=CUTOFF + timedelta(days=1),
+    )
+    assert bool(view.gaps) == ("missing" in change)
+    plugin = FuturesUniverseFilter(futures_v2=True)
+    value = plugin.resolve(
+        DAY, PREV, {"catalog": catalog, "cutoff": CUTOFF, "daily_bars": bars}, "CFFEX.IF$1", "i", {}
+    )
+    assert isinstance(value, DataError)
+
+
+def test_product_batch_projects_without_refetch(catalog, tmp_path):
+    bars = DailyBars(catalog, CELL, CUTOFF, "test")
+    batch = result(
+        tmp_path, "batch", [(PRODUCT, dict(bar(c), subject=PRODUCT.symbol)) for c in (A, B)]
+    )
+    views = bars.prepare(DataDemand(frozenset({PRODUCT, A})), lambda cells: batch)
+    assert not views.gaps
+    assert views.rows[A][0].cell == A
+    assert views.rows[A][0].row["subject"] == PRODUCT.symbol
+    assert json.loads(views.rows[A][0].source_identity)["revision_id"] == "batch"
+    views.rows[A][0].row["volume"] = 300
+    assert not bars.prepare(DataDemand(frozenset({B})), lambda cells: pytest.fail("refetch")).gaps
+    plugin = FuturesUniverseFilter(futures_v2=True)
+    inputs = {"catalog": catalog, "daily_bars": bars, "cutoff": CUTOFF}
+    assert plugin.resolve(DAY, PREV, inputs, "CFFEX.IF$1", "i", {}).contract == B.symbol
+    inputs["catalog"] = result(tmp_path, "other", [(CELL, catalog_row(c)) for c in (A, B)])
+    assert isinstance(plugin.resolve(DAY, PREV, inputs, "CFFEX.IF$1", "i", {}), DataError)
+
+
+@pytest.mark.parametrize(
+    ("events", "options"),
+    [
+        ([(A, bar(A))], {"source": "other"}),
+        ([(A, bar(A))], {"version": "1"}),
+        ([(A, bar(B))], {}),
+        ([(PRODUCT, dict(bar(A), subject=B.symbol))], {}),
+        ([(A, bar(A)), (A, bar(A))], {}),
+        ([(A, dict(bar(A), product="CFFEX.IH"))], {}),
+    ],
+)
+def test_incompatible_rows(catalog, tmp_path, events, options):
+    bars = DailyBars(catalog, CELL, CUTOFF, "test")
+    with pytest.raises(ValueError):
+        bars.prepare(
+            DataDemand(frozenset({A})), lambda _: result(tmp_path, "bad", events, **options)
+        )
+
+
+def test_activation(catalog):
+    from joseph_dal.universe_filter import activate_filters
+
+    plugin = activate_filters(["futures"], futures_v2=True)["futures"]
+    assert plugin.observation_demand(DAY, PREV, catalog, CUTOFF, "CFFEX.IF%1").items == {A, B}

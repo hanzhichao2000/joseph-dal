@@ -20,6 +20,7 @@ resolution-markers = [
 members = [
     "joseph-dal",
     "joseph-dal-cnequity",
+    "joseph-dal-lake",
     "joseph-dal-tiingo",
 ]
 
@@ -225,6 +226,17 @@ requires-dist = [
     { name = "joseph-dal", editable = "." },
     { name = "pyarrow", specifier = ">=17" },
 ]
+
+[[package]]
+name = "joseph-dal-lake"
+version = "0.1.0"
+source = { editable = "providers/lake" }
+dependencies = [
+    { name = "joseph-dal", extra = ["parquet"] },
+]
+
+[package.metadata]
+requires-dist = [{ name = "joseph-dal", extras = ["parquet"], editable = "." }]
 
 [[package]]
 name = "joseph-dal-tiingo"

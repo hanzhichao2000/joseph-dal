@@ -22,6 +22,7 @@ from joseph_dal._selection import (
     rank_candidates,
 )
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.daily_selection import DailyBars, _metadata_clocks_valid, daily_catalog
 from joseph_dal.ranked_futures import PointInTimeWindow, point_in_time_window
 from joseph_dal.universe_filter import (
     DataDemand,
@@ -37,17 +38,6 @@ from joseph_dal.universe_filter import (
 def _consumer_symbol(symbol: str) -> str:
     match = re.fullmatch(r"([A-Z]{1,3}[0-9]{4})\.CFE", symbol)
     return f"CFFEX.{match.group(1)}" if match else symbol
-
-
-def _metadata_clocks_valid(row: dict[str, Any], cutoff: datetime) -> bool:
-    clocks = row.get("field_known_at")
-    if not isinstance(clocks, dict):
-        return False
-    for field in ("symbol", "product", "listing_date", "maturity_date"):
-        clock = clocks.get(field)
-        if not isinstance(clock, datetime) or clock.utcoffset() is None or clock > cutoff:
-            return False
-    return True
 
 
 def _valid_config(config: dict[str, Any]) -> bool:
@@ -200,8 +190,23 @@ def _candidate_records(day: date, trace: _Trace) -> list[CandidateExplanation]:
     return records
 
 
+def _required_fields(marker: str, config: dict[str, Any]) -> set[str]:
+    required = set()
+    if marker in "%*" or "min_open_interest" in config:
+        required.add("open_interest")
+    if "min_volume" in config:
+        required.add("volume")
+    if marker in "$*":
+        required.update(("volume", "close"))
+    return required
+
+
 class FuturesUniverseFilter:
     selectors = ("%1", "@1", "$1", "*1")
+
+    def __init__(self, *, futures_v2: bool = False) -> None:
+        self._daily = futures_v2
+        self._catalog = daily_catalog if futures_v2 else admitted_catalog
 
     def ranked_window(
         self,
@@ -255,12 +260,21 @@ class FuturesUniverseFilter:
         )
 
     def observation_demand(
-        self, day: date, previous_day: date, catalog: Any, cutoff: datetime, selector: str
+        self,
+        day: date,
+        previous_day: date,
+        catalog: Any,
+        cutoff: datetime,
+        selector: str,
+        *,
+        config: dict[str, Any] | None = None,
     ) -> DataDemand:
         if not is_selector(selector) or previous_day >= day or cutoff.utcoffset() is None:
             raise ValueError("invalid observation demand")
-        product = parse_selector(selector)[0]
-        rows, _ = admitted_catalog(
+        product, marker, _ = parse_selector(selector)
+        if self._daily and not _valid_config(config or {}):
+            raise ValueError("invalid filter configuration")
+        rows, _ = self._catalog(
             catalog, CoverageCell("future-contract-catalog", previous_day, product), cutoff
         )
         seen: dict[str, dict[str, Any]] = {}
@@ -289,7 +303,15 @@ class FuturesUniverseFilter:
                 raise ValueError("conflicting contract metadata")
             seen[physical] = row
             if active(listing, maturity, previous_day, day):
-                cells.add(CoverageCell("contract-observation", previous_day, symbol))
+                cells.add(
+                    CoverageCell(
+                        "future-bar" if self._daily else "contract-observation",
+                        previous_day,
+                        symbol,
+                    )
+                )
+        if self._daily and not _required_fields(marker, config or {}):
+            return DataDemand(frozenset())
         return DataDemand(frozenset(cells))
 
     def resolve(
@@ -352,20 +374,14 @@ class FuturesUniverseFilter:
         if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None or previous_day >= day:
             return error("incomplete admitted evidence")
         try:
-            rows, identities = admitted_catalog(
-                admitted_inputs.get("catalog"),
+            rows, identities = self._catalog(
+                admitted_inputs["catalog"],
                 CoverageCell("future-contract-catalog", previous_day, product),
                 cutoff,
             )
         except Exception:  # noqa: BLE001 - provider errors must not leak sensitive details
             return error("incomplete admitted evidence")
-        required = set()
-        if marker in "%*" or "min_open_interest" in config:
-            required.add("open_interest")
-        if "min_volume" in config:
-            required.add("volume")
-        if marker in "$*":
-            required.update(("volume", "close"))
+        required = _required_fields(marker, config)
         if any(
             not isinstance(row, dict)
             or row.get("product") != product
@@ -397,14 +413,23 @@ class FuturesUniverseFilter:
             else:
                 trace.inactive.append(row)
         cells = frozenset(
-            CoverageCell("contract-observation", previous_day, row["symbol"]) for row in candidates
+            CoverageCell(
+                "future-bar" if self._daily else "contract-observation", previous_day, row["symbol"]
+            )
+            for row in candidates
         )
         observations = {}
         if cells and required:
             try:
-                obs_rows, obs_identities = admitted_observations(
-                    admitted_inputs.get("observations"), cells
-                )
+                if self._daily:
+                    bars = admitted_inputs.get("daily_bars")
+                    if not isinstance(bars, DailyBars):
+                        return error("missing admitted daily bars")
+                    obs_rows, obs_identities = bars.observations(cells, identities)
+                else:
+                    obs_rows, obs_identities = admitted_observations(
+                        admitted_inputs.get("observations"), cells
+                    )
                 identities += obs_identities
                 for obs in obs_rows:
                     symbol = obs["symbol"]
