@@ -184,6 +184,7 @@ def _rows(
     policy: Cutover,
     scope: frozenset[CoverageCell],
     evidence: dict[tuple[str, CoverageCell], datetime | None],
+    empty: dict[CoverageCell, set[str]],
 ) -> Iterable[tuple[CoverageCell, datetime, dict[str, Any]]]:
     doc = copy.deepcopy(batch["manifest"])
     zone = ZoneInfo(batch["timezone"])
@@ -196,6 +197,7 @@ def _rows(
     ):
         raise ValueError("export dataset or interval mismatch")
     revisions = {}
+    local_empty: set[CoverageCell] = set()
     for chunk in doc["chunks"]:
         if (
             chunk["gaps"]
@@ -224,11 +226,20 @@ def _rows(
             ):
                 raise ValueError("invalid or changed fetched_at")
             clocks = {}
+            revision_obj = None
             if policy.capability_id == "future-contract-catalog":
-                clocks = catalog_clocks(
-                    admit_receipt_file(path, "receipt.json", RevisionRecord.model_validate(record))
+                revision_obj = admit_receipt_file(
+                    path, "receipt.json", RevisionRecord.model_validate(record)
                 )
-            for cell in _demand_from_json(rev["scope"]):
+                clocks = catalog_clocks(revision_obj)
+            rev_scope = frozenset(_demand_from_json(rev["scope"]))
+            if revision_obj is not None:
+                for empty_cell in read_partition_manifest(revision_obj).empty_cells:
+                    if empty_cell not in clocks or empty_cell not in rev_scope:
+                        raise ValueError(f"empty catalog cell lacks completeness {empty_cell}")
+                    local_empty.add(empty_cell)
+                    empty.setdefault(empty_cell, set()).add(chunk["source"])
+            for cell in rev_scope:
                 if cell in revisions or cell not in scope:
                     raise ValueError(f"duplicate or unexpected scope {cell}")
                 revisions[cell] = (rid, when)
@@ -284,15 +295,15 @@ def _rows(
             if any(k in row and row[k] != v for k, v in meta.items()):
                 raise ValueError(f"conflicting provenance {cell}")
             yield cell, event, {**row, **meta}
-        if seen != set(revisions):
-            raise ValueError(f"export gap {set(revisions) - seen}")
+        if set(revisions) - local_empty != seen:
+            raise ValueError(f"export gap {set(revisions) - local_empty - seen}")
     finally:
         stream.close()
 
 
 def _select(
     root: Path, doc: dict[str, Any], requested: frozenset[CoverageCell]
-) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime]]:
+) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     evidence: dict[tuple[str, CoverageCell], datetime | None] = {}
     completeness: dict[CoverageCell, datetime] = {}
     policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
@@ -306,11 +317,13 @@ def _select(
         raise ValueError("invalid cutover scope")
     _layout(root, doc)
     candidates: dict[CoverageCell, dict[str, dict[tuple[datetime, str], dict[str, Any]]]] = {}
+    empty: dict[CoverageCell, set[str]] = {}
+    selected_empty: set[CoverageCell] = set()
     daily = set()
     for batch in doc["batches"]:
         chunks = batch["manifest"]["chunks"]
         source = chunks[0]["source"]
-        for cell, event, row in _rows(root, batch, policy, scope, evidence):
+        for cell, event, row in _rows(root, batch, policy, scope, evidence, empty):
             coords = candidates.setdefault(cell, {}).setdefault(source, {})
             # A second daily publication for a symbol is not a second bar.
             key = (event, str(row.get("symbol")))
@@ -322,6 +335,9 @@ def _select(
             if key in coords:
                 raise ValueError(f"duplicate coordinate {cell}")
             coords[key] = row
+    for empty_cell, sources in empty.items():
+        for source in sources:
+            candidates.setdefault(empty_cell, {}).setdefault(source, {})
     result: list[tuple[tuple[datetime, str], dict[str, Any]]] = []
     for cell in sorted(scope, key=lambda c: (str(c.day), str(c.symbol))):
         assert cell.day is not None
@@ -342,10 +358,12 @@ def _select(
         if cell in requested:
             if (clock := evidence.get((source, cell))) is not None:
                 completeness[cell] = clock
+            if not selected:
+                selected_empty.add(cell)
             result.extend(selected.items())
-    return [row for _, row in sorted(result, key=lambda pair: pair[0])], {
-        cell: stamp for cell, stamp in completeness.items() if cell in requested
-    }
+    rows_out = [row for _, row in sorted(result, key=lambda pair: pair[0])]
+    clocks_out = {cell: stamp for cell, stamp in completeness.items() if cell in requested}
+    return rows_out, clocks_out, frozenset(selected_empty)
 
 
 def _load(root: Path, pin: str) -> dict[str, Any]:
@@ -406,16 +424,23 @@ def read_snapshot(root: Path, pin: str, demand: Iterable[CoverageCell]) -> list[
     return snapshot_inputs(root, pin, demand)[0]
 
 
-def snapshot_inputs(
+def _snapshot_inputs(
     root: Path, pin: str, demand: Iterable[CoverageCell]
-) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime]]:
-    """Return selected rows and their original receipt-bound catalog clocks."""
+) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     root = root.resolve()
     requested = frozenset(demand)
     try:
         return _select(root, _load(root, pin), requested)
     except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise ValueError(f"invalid snapshot {pin} for {_cells(requested)[:3]}: {exc}") from exc
+
+
+def snapshot_inputs(
+    root: Path, pin: str, demand: Iterable[CoverageCell]
+) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime]]:
+    """Return selected rows and their original receipt-bound catalog clocks."""
+    rows, clocks, _ = _snapshot_inputs(root, pin, demand)
+    return rows, clocks
 
 
 def publish_snapshot(
