@@ -1,6 +1,7 @@
 """File-only batch factories over a caller-supplied immutable snapshot pin."""
 
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.lake_admission import LakeRows
@@ -59,3 +60,54 @@ DAL_PROVIDERS = {
         lake_trading_calendar,
     )
 }
+
+
+if TYPE_CHECKING:
+    from joseph_dal_lake.library import (
+        ACQUISITION_ORIGINS,
+        LEGACY_IMPORT,
+        NATIVE_DOWNLOAD,
+        LakeLibrary,
+        LakeLockError,
+        Registration,
+        leaf_relative_path,
+    )
+
+_LAZY = frozenset(
+    {
+        "ACQUISITION_ORIGINS",
+        "LEGACY_IMPORT",
+        "NATIVE_DOWNLOAD",
+        "LakeLibrary",
+        "LakeLockError",
+        "Registration",
+        "leaf_relative_path",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY:
+        from joseph_dal_lake import library
+
+        return getattr(library, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "ACQUISITION_ORIGINS",
+    "DAL_PROVIDERS",
+    "LEGACY_IMPORT",
+    "NATIVE_DOWNLOAD",
+    "LakeLibrary",
+    "LakeLockError",
+    "Registration",
+    "lake_execution_terms",
+    "lake_future_bar",
+    "lake_future_bar_minute",
+    "lake_future_contract_catalog",
+    "lake_spot_bar",
+    "lake_spot_bar_minute",
+    "lake_trading_calendar",
+    "leaf_relative_path",
+]

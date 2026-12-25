@@ -10,6 +10,9 @@ requires-python = ">=3.11"
 dependencies = ["joseph-dal[parquet]"]
 license = { text = "Proprietary - license to be decided by the owner" }
 
+[project.scripts]
+joseph-dal-lake = "joseph_dal_lake.library:main"
+
 [project.entry-points."joseph_dal.providers"]
 lake_spot_bar = "joseph_dal_lake:lake_spot_bar"
 lake_spot_bar_minute = "joseph_dal_lake:lake_spot_bar_minute"
