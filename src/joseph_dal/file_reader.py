@@ -52,10 +52,14 @@ def _registration(
     record: RevisionRecord,
     admitted: Any,
     demand: list[Any],
+    *,
+    futures_v2: bool = False,
 ) -> BatchProviderRegistration:
+    if type(futures_v2) is not bool:
+        raise ValueError("futures_v2 must be a boolean")
     fields = json.loads(admitted.read_bytes("row-fields.json"))
     intervals = tuple(sorted({cell.interval for cell in demand if cell.interval is not None}))
-    registry = default_registry()
+    registry = default_registry(futures_v2=True) if futures_v2 else default_registry()
     schema = registry.for_capability(record.capability_id)
 
     def refuse(_: Any) -> list[Any]:
@@ -85,7 +89,7 @@ def _registration(
 
 
 def _export_registration(
-    doc: Mapping[str, Any], provider_id: str | None = None
+    doc: Mapping[str, Any], provider_id: str | None = None, *, futures_v2: bool = False
 ) -> BatchProviderRegistration:
     chunks = doc["chunks"]
     identities = {
@@ -107,14 +111,19 @@ def _export_registration(
         raise ValueError("export chunk identity does not match its receipt")
     admitted = admit_receipt_file(Path(first["root"]), "receipt.json", record)
     demand = [cell for chunk in chunks for cell in _demand_from_json(chunk["demand"])]
-    return _registration(provider_id or doc["provider"], record, admitted, demand)
+    return _registration(
+        provider_id or doc["provider"], record, admitted, demand, futures_v2=futures_v2
+    )
 
 
 def open_export(
-    manifest: Mapping[str, Any] | str | Path, *, work_dir: Path | None = None
+    manifest: Mapping[str, Any] | str | Path,
+    *,
+    work_dir: Path | None = None,
+    futures_v2: bool = False,
 ) -> Stream[Any, Any]:
     doc = _document(manifest)
-    registration = _export_registration(doc)
+    registration = _export_registration(doc, futures_v2=futures_v2)
     provider_id = registration.provider_id
     revisions: list[Any] = []
     for chunk in doc["chunks"]:
@@ -134,12 +143,14 @@ def open_export(
 
 
 def _revision_registration(
-    root: str | Path, provider_id: str
+    root: str | Path, provider_id: str, *, futures_v2: bool = False
 ) -> tuple[BatchProviderRegistration, Any, list[Any]]:
     revision_root = Path(root)
     admitted = admit_receipt_file(revision_root, "receipt.json")
     cells = list(read_partition_manifest(admitted).coverage.cells)
-    registration = _registration(provider_id, admitted.record, admitted, cells)
+    registration = _registration(
+        provider_id, admitted.record, admitted, cells, futures_v2=futures_v2
+    )
     return registration, admitted, cells
 
 
@@ -149,11 +160,14 @@ def open_revision(
     provider_id: str,
     cutoff: datetime | None = None,
     work_dir: Path | None = None,
+    futures_v2: bool = False,
 ) -> Stream[Any, Any]:
     if cutoff is not None and (not isinstance(cutoff, datetime) or cutoff.utcoffset() is None):
         raise ValueError("local reader cutoff must be timezone-aware")
     revision_root = Path(root)
-    registration, admitted, cells = _revision_registration(revision_root, provider_id)
+    registration, admitted, cells = _revision_registration(
+        revision_root, provider_id, futures_v2=futures_v2
+    )
     record = admitted.record
     if record.capability_id == "corporate-action" and cutoff is None:
         raise ValueError("corporate-action local reads require an explicit cutoff")
@@ -174,6 +188,7 @@ def load_local_readers(
     inputs: Mapping[str, Mapping[str, Any] | str | Path],
     *,
     provider_order: Sequence[str] | None = None,
+    futures_v2: bool = False,
 ) -> dict[str, BatchProviderRegistration]:
     if provider_order is None:
         ordered = sorted(inputs)
@@ -185,9 +200,9 @@ def load_local_readers(
     for provider_id in ordered:
         source = inputs[provider_id]
         if isinstance(source, (str, Path)) and Path(source).is_dir():
-            registration, _, _ = _revision_registration(source, provider_id)
+            registration, _, _ = _revision_registration(source, provider_id, futures_v2=futures_v2)
         else:
             doc = _document(source)
-            registration = _export_registration(doc, provider_id)
+            registration = _export_registration(doc, provider_id, futures_v2=futures_v2)
         readers[provider_id] = registration
     return readers

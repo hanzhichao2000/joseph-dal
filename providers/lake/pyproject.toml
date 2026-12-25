@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "joseph-dal-lake"
+version = "0.1.0"
+description = "Offline readers for pinned DAL lake snapshots"
+requires-python = ">=3.11"
+dependencies = ["joseph-dal[parquet]"]
+license = { text = "Proprietary - license to be decided by the owner" }
+
+[project.entry-points."joseph_dal.providers"]
+lake_spot_bar = "joseph_dal_lake:lake_spot_bar"
+lake_spot_bar_minute = "joseph_dal_lake:lake_spot_bar_minute"
+lake_future_bar = "joseph_dal_lake:lake_future_bar"
+lake_future_bar_minute = "joseph_dal_lake:lake_future_bar_minute"
+lake_future_contract_catalog = "joseph_dal_lake:lake_future_contract_catalog"
+lake_execution_terms = "joseph_dal_lake:lake_execution_terms"
+lake_trading_calendar = "joseph_dal_lake:lake_trading_calendar"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv.sources]
+joseph-dal = { workspace = true }

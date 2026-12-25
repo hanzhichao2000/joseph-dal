@@ -141,3 +141,37 @@ hides events whose availability is later. In-memory admission currently fails cl
 its reader has no cutoff interface. `spot-bar` remains an independent capability; adjusted
 close and its availability must be supplied by the provider when known, and consumers must
 not apply the same adjustment twice.
+
+## Opt-in futures schemas
+
+Use `default_registry(futures_v2=True)` for row registration and pass
+`futures_v2=True` to `default_capability_registry`, `installed_support`,
+`validate_admission_config` and `AdmissionRequest` for the same run. The table above
+describes the default registry. Keep the original registry, reader, source and fixed
+manifest together for legacy replay. A v1 bar or catalog revision cannot fill a v2
+cache gap. Coverage keys remain capability, day, symbol and interval.
+
+- `future-bar` v2 retains product, OHLC, volume, open interest, settlement, amount
+  and the existing conditional amount evidence. It drops the eight optional v1 fields.
+  Both catalog projection flags target physical `future-bar` cells. Use the previous
+  session for selection. No separate `contract-observation` request is needed.
+- `future-contract-catalog` v2 adds positive `multiplier` and `tick_size` to product,
+  listing and maturity dates. Each physical symbol uses the values effective for that
+  day. Preserve historical values when a multiplier changes.
+- `execution-terms` v1 uses day-only demand and the day's catalog binding. Supply
+  `session_days` and the products via `catalog_products` or catalog demand. Each
+  physical symbol has inclusive dates `effective_from` and `effective_to`. Supply
+  `rate` and `fixed_per_lot` for opening, plus the same fields prefixed by `close_`
+  and `close_today_`. Fixed amounts are currency per lot. Rates are fractions from
+  zero to one. Keep source units with the publication. Record actual zero fees explicitly.
+- Use `joseph_dal.futures_schema.trading_inputs` with admitted catalog and terms rows,
+  physical `symbol`, `day`, timezone-aware `cutoff` and `account`. It requires
+  `margin_rate_long` and `margin_rate_short` for `speculative` or their `hedge_`
+  counterparts for `hedge`. These columns are optional for storage. Unknown values
+  cannot supply either required direction. The lookup checks field clocks and
+  refuses ambiguous eligible rows. Repeat it for each held contract, including old
+  positions after a roll. Price-only consumers need no terms demand.
+
+Use `AdmissionContext(instrument_kind="futures")` for futures. Securities using
+daily `execution-costs` v1 declare `tradable_spot`, `etf` or `index` on that
+capability to avoid a futures catalog request. This does not alter securities fees.

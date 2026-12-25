@@ -1,0 +1,458 @@
+"""Immutable local snapshots over complete, independently staged DAL exports."""
+
+from __future__ import annotations
+
+import copy
+import fcntl
+import json
+import os
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from joseph_api import RevisionRecord
+
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.exceptions import DalHostError
+from joseph_dal.export import _demand_from_json
+from joseph_dal.file_reader import _document, open_export
+from joseph_dal.partitioned import read_partition_manifest
+from joseph_dal.preflight import _cells
+from joseph_dal.row_store import COMPLETENESS_PATH
+from joseph_dal.schemas import FUTURES_V2_SCHEMAS, capability_descriptor, default_registry
+from joseph_dal.verify import AdmittedRevision, admit_receipt_file
+
+_PROVENANCE = {"data_provider", "source_revision", "fetched_at"}
+
+
+@dataclass(frozen=True)
+class Cutover:
+    market: str
+    capability_id: str
+    interval: int | None
+    day: date
+    history: str
+    increment: str
+
+
+@dataclass(frozen=True)
+class LakeExport:
+    manifest: Mapping[str, Any]
+    fetched_at: Mapping[str, datetime]
+    timezone: str
+    units: str
+    transform: str
+    symbol_mapping: str
+    # Required local session opens for minute data (completed bars only).
+    session_open: str | None = None
+    source_units: str | None = None
+
+
+def _digest(data: bytes) -> str:
+    return sha256(data).hexdigest()
+
+
+def _json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _pin(value: str) -> str:
+    if not re.fullmatch("[0-9a-f]{64}", value):
+        raise ValueError("invalid snapshot digest")
+    return value
+
+
+def _inside(root: Path, path: Path) -> Path:
+    if ".." in path.parts or path.resolve() != path or not path.is_relative_to(root):
+        raise ValueError(f"unsafe lake path {path}")
+    return path
+
+
+def current_snapshot(root: Path) -> str | None:
+    root = root.resolve()
+    pointer = _inside(root, root / "CURRENT")
+    try:
+        return _pin(pointer.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def _object(record: dict[str, Any]) -> str:
+    return "objects/" + _digest(_json(record))
+
+
+def _stage(root: Path, item: LakeExport, scope: frozenset[CoverageCell]) -> dict[str, Any]:
+    doc = copy.deepcopy(_document(item.manifest))
+    out = {
+        k: doc[k]
+        for k in (
+            "version",
+            "status",
+            "provider",
+            "capability",
+            "expected_chunks",
+            "chunks",
+            "interval",
+        )
+    }
+    base = _inside(root, Path(doc["effective_location"]))
+    if "futures_v2" in doc:
+        out["futures_v2"] = doc["futures_v2"]
+    times = {}
+    objects = _inside(root, root / "objects")
+    objects.mkdir(exist_ok=True)
+    for chunk in out["chunks"]:
+        if not _demand_from_json(chunk["demand"]) <= scope:
+            raise ValueError("export outside publication scope")
+        chunk.pop("effective_location", None)
+        for rev in chunk["revisions"]:
+            record = RevisionRecord.model_validate(rev["record"])
+            when = item.fetched_at.get(record.revision_id)
+            if when is None or when.utcoffset() != timedelta(0):
+                raise ValueError(f"missing or non-UTC fetched_at for {record.revision_id}")
+            times[record.revision_id] = when.isoformat()
+            if not _demand_from_json(rev["scope"]) <= scope:
+                raise ValueError("revision outside publication scope")
+            source = _inside(base, Path(rev["root"]))
+            admitted = admit_receipt_file(source, "receipt.json", record)
+            rev["root"] = _object(rev["record"])
+            dest = _inside(root, root / rev["root"])
+            if not dest.exists():
+                with TemporaryDirectory(dir=objects) as tmp:
+                    for f in record.files:
+                        path = Path(tmp) / f.path
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(admitted.read_bytes(f.path))
+                    (Path(tmp) / "receipt.json").write_text(record.model_dump_json())
+                    (Path(tmp) / "acquisition.txt").write_text(when.isoformat())
+                    Path(tmp).rename(dest)
+    return {
+        "manifest": out,
+        "fetched_at": times,
+        "timezone": item.timezone,
+        "units": item.units,
+        "source_units": item.source_units if item.source_units is not None else item.units,
+        "transform": item.transform,
+        "symbol_mapping": item.symbol_mapping,
+        "session_open": item.session_open,
+    }
+
+
+def snapshot_cell(
+    capability_id: str, row: dict[str, Any], *, futures_v2: bool = False
+) -> CoverageCell:
+    """Recover the scope key without replacing a physical contract symbol."""
+    shape = capability_descriptor(capability_id, futures_v2=futures_v2).demand_shape
+    symbol = None
+    if shape.symbol_scoped:
+        symbol = (
+            row.get("product")
+            if capability_id == "future-contract-catalog"
+            else row.get("subject") or row.get("symbol")
+        )
+    return CoverageCell(capability_id, row["day"], symbol, row.get("interval"))
+
+
+def catalog_clocks(revision: AdmittedRevision) -> dict[CoverageCell, datetime]:
+    """Validate only evidence carried by this exact physical receipt."""
+    record = revision.record
+    if record.capability_id != "future-contract-catalog" or not any(
+        f.path == COMPLETENESS_PATH for f in record.files
+    ):
+        return {}
+    result = {}
+    for day, symbol, stamp in json.loads(revision.read_bytes(COMPLETENESS_PATH)):
+        cell = CoverageCell(record.capability_id, date.fromisoformat(day), symbol)
+        at = datetime.fromisoformat(stamp)
+        if cell in result or at.utcoffset() is None:
+            raise ValueError(f"invalid catalog completeness evidence {cell}")
+        result[cell] = at
+    if set(result) != read_partition_manifest(revision).coverage.cells:
+        raise ValueError("catalog completeness differs from revision coverage")
+    return result
+
+
+def _rows(
+    root: Path,
+    batch: dict[str, Any],
+    policy: Cutover,
+    scope: frozenset[CoverageCell],
+    evidence: dict[tuple[str, CoverageCell], datetime | None],
+) -> Iterable[tuple[CoverageCell, datetime, dict[str, Any]]]:
+    doc = copy.deepcopy(batch["manifest"])
+    zone = ZoneInfo(batch["timezone"])
+    if any(not batch[k].strip() for k in ("units", "source_units", "transform", "symbol_mapping")):
+        raise ValueError("incomplete transformation metadata")
+    if (
+        doc["version"] != 1
+        or doc["capability"] != policy.capability_id
+        or doc["interval"] != policy.interval
+    ):
+        raise ValueError("export dataset or interval mismatch")
+    revisions = {}
+    for chunk in doc["chunks"]:
+        if (
+            chunk["gaps"]
+            or chunk["field_gaps"]
+            or chunk["source"] not in (policy.history, policy.increment)
+        ):
+            raise ValueError("export gaps or unknown source")
+        for rev in chunk["revisions"]:
+            record = rev["record"]
+            if (record["source"], record["schema_version"], record["capability_id"]) != (
+                chunk["source"],
+                chunk["schema_version"],
+                policy.capability_id,
+            ):
+                raise ValueError("incompatible receipt identity")
+            if rev["root"] != _object(record):
+                raise ValueError("unexpected revision path")
+            path = _inside(root, root / rev["root"])
+            rev["root"] = str(path)
+            rid = record["revision_id"]
+            stamp = batch["fetched_at"][rid]
+            when = datetime.fromisoformat(stamp)
+            if (
+                when.utcoffset() != timedelta(0)
+                or _inside(root, path / "acquisition.txt").read_text() != stamp
+            ):
+                raise ValueError("invalid or changed fetched_at")
+            clocks = {}
+            if policy.capability_id == "future-contract-catalog":
+                clocks = catalog_clocks(
+                    admit_receipt_file(path, "receipt.json", RevisionRecord.model_validate(record))
+                )
+            for cell in _demand_from_json(rev["scope"]):
+                if cell in revisions or cell not in scope:
+                    raise ValueError(f"duplicate or unexpected scope {cell}")
+                revisions[cell] = (rid, when)
+                if policy.capability_id == "future-contract-catalog":
+                    key = (chunk["source"], cell)
+                    if key in evidence:
+                        raise ValueError(f"duplicate catalog scope {cell}")
+                    evidence[key] = clocks.get(cell)
+    if set(revisions) != {c for chunk in doc["chunks"] for c in _demand_from_json(chunk["demand"])}:
+        raise ValueError("revision scope mismatch")
+    version = doc["chunks"][0]["schema_version"]
+    futures_v2 = any(
+        (s.capability_id, s.schema_version) == (policy.capability_id, version)
+        for s in FUTURES_V2_SCHEMAS
+    )
+    stream = open_export(doc, futures_v2=futures_v2)
+    seen = set()
+    try:
+        while (event := stream.peek()) is not None:
+            row = stream.next()
+            cell = snapshot_cell(policy.capability_id, row, futures_v2=futures_v2)
+            if cell not in revisions:
+                raise ValueError(f"row outside scope {cell}")
+            if policy.interval:
+                if not row.get("bar_timestamp"):
+                    raise ValueError("minute bars require explicit bar_timestamp")
+                bar = datetime.fromisoformat(str(row["bar_timestamp"]))
+                if bar.utcoffset() is None or bar > event:
+                    raise ValueError("invalid bar_timestamp")
+                local = bar.astimezone(zone)
+                start = batch["session_open"]
+                if not start:
+                    raise ValueError("minute bars require a local session open")
+                opening = datetime.combine(
+                    local.date(), datetime.strptime(start, "%H:%M").time(), zone
+                )
+                if local <= opening or (local - opening) % timedelta(minutes=policy.interval):
+                    raise ValueError("ambiguous minute opening observation")
+                event = bar.astimezone(UTC)
+            if policy.capability_id != "trading-calendar" and (
+                row.get("availability_basis") == "assumed"
+                or not row.get("known_at")
+                or datetime.fromisoformat(str(row["known_at"])).utcoffset() is None
+            ):
+                raise ValueError(f"unproven known_at {cell}")
+            seen.add(cell)
+            rid, when = revisions[cell]
+            meta = {
+                "data_provider": doc["chunks"][0]["source"],
+                "source_revision": rid,
+                "fetched_at": when,
+            }
+            if any(k in row and row[k] != v for k, v in meta.items()):
+                raise ValueError(f"conflicting provenance {cell}")
+            yield cell, event, {**row, **meta}
+        if seen != set(revisions):
+            raise ValueError(f"export gap {set(revisions) - seen}")
+    finally:
+        stream.close()
+
+
+def _select(
+    root: Path, doc: dict[str, Any], requested: frozenset[CoverageCell]
+) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime]]:
+    evidence: dict[tuple[str, CoverageCell], datetime | None] = {}
+    completeness: dict[CoverageCell, datetime] = {}
+    policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
+    scope = _demand_from_json(doc["scope"])
+    if doc["version"] != 1 or not requested or not requested <= scope:
+        raise ValueError("unsupported snapshot or request outside scope")
+    if not all(v.strip() for v in (policy.market, policy.history, policy.increment)) or any(
+        c.day is None or c.capability_id != policy.capability_id or c.interval != policy.interval
+        for c in scope
+    ):
+        raise ValueError("invalid cutover scope")
+    _layout(root, doc)
+    candidates: dict[CoverageCell, dict[str, dict[tuple[datetime, str], dict[str, Any]]]] = {}
+    daily = set()
+    for batch in doc["batches"]:
+        chunks = batch["manifest"]["chunks"]
+        source = chunks[0]["source"]
+        for cell, event, row in _rows(root, batch, policy, scope, evidence):
+            coords = candidates.setdefault(cell, {}).setdefault(source, {})
+            # A second daily publication for a symbol is not a second bar.
+            key = (event, str(row.get("symbol")))
+            if not policy.interval:
+                daily_key = (cell, source, key[1])
+                if daily_key in daily:
+                    raise ValueError(f"duplicate daily coordinate {cell}")
+                daily.add(daily_key)
+            if key in coords:
+                raise ValueError(f"duplicate coordinate {cell}")
+            coords[key] = row
+    result: list[tuple[tuple[datetime, str], dict[str, Any]]] = []
+    for cell in sorted(scope, key=lambda c: (str(c.day), str(c.symbol))):
+        assert cell.day is not None
+        source = policy.history if cell.day <= policy.day else policy.increment
+        options = candidates.get(cell, {})
+        if source not in options:
+            raise ValueError(f"coverage gap {cell} source {source}")
+        selected = options[source]
+        for name, values in options.items():
+            if name == source:
+                continue
+            if values.keys() != selected.keys() or any(
+                {k: v for k, v in row.items() if k not in _PROVENANCE}
+                != {k: v for k, v in selected[key].items() if k not in _PROVENANCE}
+                for key, row in values.items()
+            ):
+                raise ValueError(f"conflict at {cell} between {name} and {source}")
+        if cell in requested:
+            if (clock := evidence.get((source, cell))) is not None:
+                completeness[cell] = clock
+            result.extend(selected.items())
+    return [row for _, row in sorted(result, key=lambda pair: pair[0])], {
+        cell: stamp for cell, stamp in completeness.items() if cell in requested
+    }
+
+
+def _load(root: Path, pin: str) -> dict[str, Any]:
+    raw = _inside(root, root / f"{_pin(pin)}.json").read_bytes()
+    if _digest(raw) != pin:
+        raise ValueError("snapshot digest mismatch")
+    doc = json.loads(raw)
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        raise ValueError("unsupported snapshot version")
+    return doc
+
+
+def snapshot_layout(
+    root: Path, pin: str, capability_id: str, *, futures_v2: bool = False
+) -> tuple[tuple[str, ...], int | None]:
+    """Discover the pinned row declaration. Full admission occurs on every read."""
+    root = root.resolve()
+    doc = _load(root, pin)
+    policy = doc["cutover"]
+    if policy["capability_id"] != capability_id:
+        raise ValueError("snapshot capability mismatch")
+    expected = default_registry(futures_v2=futures_v2).for_capability(capability_id)
+    if any(
+        chunk["schema_version"] != expected.schema_version
+        for batch in doc["batches"]
+        for chunk in batch["manifest"]["chunks"]
+    ):
+        raise ValueError("snapshot schema version does not match requested registry")
+    return _layout(root, doc), policy["interval"]
+
+
+def _layout(root: Path, doc: dict[str, Any]) -> tuple[str, ...]:
+    identities = {
+        (batch["units"], batch["symbol_mapping"], chunk["schema_version"])
+        for batch in doc["batches"]
+        for chunk in batch["manifest"]["chunks"]
+    }
+    if len(identities) != 1:
+        raise ValueError("incompatible snapshot units, symbol mapping or schema version")
+    layouts: set[tuple[str, ...]] = set()
+    for batch in doc["batches"]:
+        for chunk in batch["manifest"]["chunks"]:
+            for revision in chunk["revisions"]:
+                record = revision["record"]
+                path = _inside(root, root / _object(record) / "row-fields.json")
+                raw = path.read_bytes()
+                if [f["digest"] for f in record["files"] if f["path"] == "row-fields.json"] != [
+                    _digest(raw)
+                ]:
+                    raise ValueError("snapshot field digest mismatch")
+                layouts.add(tuple(json.loads(raw)))
+    if len(layouts) != 1:
+        raise ValueError("inconsistent snapshot fields")
+    return layouts.pop()
+
+
+def read_snapshot(root: Path, pin: str, demand: Iterable[CoverageCell]) -> list[dict[str, Any]]:
+    return snapshot_inputs(root, pin, demand)[0]
+
+
+def snapshot_inputs(
+    root: Path, pin: str, demand: Iterable[CoverageCell]
+) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime]]:
+    """Return selected rows and their original receipt-bound catalog clocks."""
+    root = root.resolve()
+    requested = frozenset(demand)
+    try:
+        return _select(root, _load(root, pin), requested)
+    except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError) as exc:
+        raise ValueError(f"invalid snapshot {pin} for {_cells(requested)[:3]}: {exc}") from exc
+
+
+def publish_snapshot(
+    root: Path,
+    exports: Iterable[LakeExport],
+    demand: Iterable[CoverageCell],
+    *,
+    cutover: Cutover,
+    parent: str | None,
+) -> str:
+    root = root.resolve(strict=True)
+    scope = frozenset(demand)
+    with _inside(root, root / ".publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if current_snapshot(root) != parent:
+            raise ValueError("stale parent snapshot, replan publication")
+        doc = {
+            "version": 1,
+            "parent": parent,
+            "cutover": {**asdict(cutover), "day": cutover.day.isoformat()},
+            "scope": _cells(scope),
+            "batches": [_stage(root, item, scope) for item in exports],
+        }
+        _select(root, doc, scope)
+        raw = _json(doc)
+        pin = _digest(raw)
+        path = _inside(root, root / f"{pin}.json")
+        if path.exists():
+            if path.read_bytes() != raw:
+                raise ValueError("immutable snapshot digest mismatch")
+        else:
+            with NamedTemporaryFile(dir=root) as manifest:
+                manifest.write(raw)
+                manifest.flush()
+                os.link(manifest.name, path)
+        with TemporaryDirectory(dir=root) as tmp:
+            pointer = Path(tmp) / "CURRENT"
+            pointer.write_text(pin)
+            os.replace(pointer, root / "CURRENT")
+        return pin

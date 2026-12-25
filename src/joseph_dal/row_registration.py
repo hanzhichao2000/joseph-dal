@@ -115,6 +115,16 @@ def _fetch(
     else:
         rows, empty = result, frozenset()
     pairs = list(iter_cells(spec, rows))
+    from joseph_dal.schemas import CONTRACT_DAY, CONTRACT_DAY_V2, FUTURES_V2_SCHEMAS
+
+    current = next(
+        (
+            schema
+            for schema in FUTURES_V2_SCHEMAS
+            if schema.capability_id == spec.capability_id and schema.fields == schema_fields
+        ),
+        None,
+    )
     optional_enabled = bool(set(spec.pit_fields) & set(optional_pit_fields))
     checked = []
     for cell, row in pairs:
@@ -135,6 +145,14 @@ def _fetch(
         fields = (
             set(spec.pit_fields) if optional_enabled or spec.capability_id == "spot-bar" else set()
         )
+        if current is not None:
+            fields.update(set(current.pit_fields) & set(spec.fields))
+            if current is CONTRACT_DAY_V2:
+                misplaced = set(CONTRACT_DAY.optional_fields).intersection(row)
+                if misplaced:
+                    raise RowProviderError(
+                        f"future-bar v2 rejects legacy fields {sorted(misplaced)}"
+                    )
         if is_index:
             fields.update(set(spec.fields) - {"asset_type", "tradable"})
         if fields:

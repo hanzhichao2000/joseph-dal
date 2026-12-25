@@ -90,6 +90,20 @@ class DataError:
     cause: str
 
 
+def revision_identity(record: Any) -> str:
+    return json.dumps(
+        {
+            "capability_id": record.capability_id,
+            "source": record.source,
+            "schema_version": record.schema_version,
+            "revision_id": record.revision_id,
+            "content_digest": record.content_digest,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def admitted_catalog(result: Any, cell: Any, cutoff: datetime) -> tuple[list[Any], tuple[str, ...]]:
     from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
     from joseph_dal.preflight import PreflightResult
@@ -140,19 +154,7 @@ def admitted_catalog(result: Any, cell: Any, cutoff: datetime) -> tuple[list[Any
             raise ValueError("invalid catalog completeness evidence")
         if selected:
             raise ValueError("overlapping catalog revisions")
-        identities.append(
-            json.dumps(
-                {
-                    "capability_id": record.capability_id,
-                    "source": record.source,
-                    "schema_version": record.schema_version,
-                    "revision_id": record.revision_id,
-                    "content_digest": record.content_digest,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-        )
+        identities.append(revision_identity(record))
         selected.append(ScopedRevision(revision, frozenset({cell}), scoped.provider))
     if not selected:
         raise ValueError("missing admitted catalog")
@@ -202,19 +204,7 @@ def admitted_observations(result: Any, cells: frozenset[Any]) -> tuple[list[Any]
             scoped.revision._verify_files()
             continue
         selected.append(ScopedRevision(scoped.revision, frozenset(scope), scoped.provider))
-        identities.append(
-            json.dumps(
-                {
-                    "capability_id": record.capability_id,
-                    "source": record.source,
-                    "schema_version": record.schema_version,
-                    "revision_id": record.revision_id,
-                    "content_digest": record.content_digest,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-        )
+        identities.append(revision_identity(record))
     if remaining:
         raise ValueError("missing observation coverage")
     from joseph_dal.schemas import CONTRACT_OBSERVATION
@@ -269,7 +259,7 @@ def admitted_observations(result: Any, cells: frozenset[Any]) -> tuple[list[Any]
     return rows, tuple(sorted(identities))
 
 
-def activate_filters(names: list[str]) -> dict[str, Any]:
+def activate_filters(names: list[str], *, futures_v2: bool = False) -> dict[str, Any]:
     entries = list(entry_points(group=ENTRY_POINT_GROUP))
     if len(set(names)) != len(names):
         raise ValueError("duplicate Universe plugin activation")
@@ -282,12 +272,12 @@ def activate_filters(names: list[str]) -> dict[str, Any]:
 
             if matches:
                 raise ValueError(f"Universe plugin {name!r} missing or duplicated")
-            factory = FuturesUniverseFilter
+            plugin = FuturesUniverseFilter(futures_v2=futures_v2)
         else:
             if len(matches) != 1:
                 raise ValueError(f"Universe plugin {name!r} missing or duplicated")
             factory = matches[0].load()
-        plugin = factory() if isinstance(factory, type) else factory
+            plugin = factory() if isinstance(factory, type) else factory
         for selector in plugin.selectors:
             if selector in owners:
                 raise ValueError(f"duplicate selector ownership {selector!r}")

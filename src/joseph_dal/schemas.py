@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -203,6 +204,46 @@ EXECUTION_COSTS = CapabilitySchema(
         "close_today_fixed_per_lot",
     ),
 )
+
+# Opt-in schemas are independently registered. The legacy registry remains the
+# reader for v1 pins. They cannot satisfy current coverage via an N-1 reader.
+CONTRACT_DAY_V2 = replace(
+    CONTRACT_DAY,
+    schema_version="2",
+    fields=tuple(name for name in CONTRACT_DAY.fields if name not in CONTRACT_DAY.optional_fields),
+    pit_fields=tuple(
+        name for name in CONTRACT_DAY.pit_fields if name not in CONTRACT_DAY.optional_fields
+    ),
+    optional_fields=(),
+)
+_CATALOG_FIELDS = (*CONTRACT_CATALOG.fields, "multiplier", "tick_size")
+CONTRACT_CATALOG_V2 = CapabilitySchema(
+    capability_id="future-contract-catalog",
+    schema_version="2",
+    fields=_CATALOG_FIELDS,
+    pit_fields=_CATALOG_FIELDS,
+)
+MARGIN_FIELDS = (
+    "margin_rate_long",
+    "margin_rate_short",
+    "hedge_margin_rate_long",
+    "hedge_margin_rate_short",
+)
+_TERMS_FIELDS = (
+    "effective_from",
+    "effective_to",
+    *(name for name in EXECUTION_COSTS.fields if name != "multiplier"),
+    *MARGIN_FIELDS,
+)
+EXECUTION_TERMS = CapabilitySchema(
+    capability_id="execution-terms",
+    schema_version="1",
+    fields=_TERMS_FIELDS,
+    pit_fields=_TERMS_FIELDS,
+    optional_fields=MARGIN_FIELDS,
+)
+FUTURES_V2_SCHEMAS = (CONTRACT_DAY_V2, CONTRACT_CATALOG_V2, EXECUTION_TERMS)
+
 
 CONTRACT_OBSERVATION = CapabilitySchema(
     capability_id="contract-observation",
@@ -473,12 +514,36 @@ def _legacy_ids_for(capability_id: str) -> tuple[str, ...]:
     )
 
 
-def _build_capability_registry() -> CapabilityDescriptorRegistry:
-    schemas = {schema.capability_id: schema for schema in default_registry().schemas()}
+def _build_capability_registry(futures_v2: bool) -> CapabilityDescriptorRegistry:
+    schemas = {
+        schema.capability_id: schema for schema in default_registry(futures_v2=futures_v2).schemas()
+    }
+    policies = dict(_CAPABILITY_POLICY)
+    shapes = dict(_CAPABILITY_SHAPES)
+    derived = dict(_CAPABILITY_DERIVED_FROM)
+    if futures_v2:
+        for table in (policies, shapes, derived):
+            table.pop("contract-observation")
+        policies["future-contract-catalog"] = CapabilityPolicy(
+            authority_governed=True,
+            derived_demands=(
+                DerivedDemandRule("future-bar"),
+                DerivedDemandRule("future-bar", relation="catalog_to_future_bar"),
+            ),
+        )
+        policies["execution-terms"] = CapabilityPolicy(
+            authority_governed=True,
+            provider_flags=ProviderPolicyFlags(requires_published_revision=True),
+            policy_rules=(
+                PolicyRule(PolicyPredicate(instrument_kind="futures"), role="futures_terms"),
+            ),
+        )
+        shapes["execution-terms"] = _DAY_ONLY
+        derived["future-bar"] = ("future-contract-catalog",)
     expected = set(schemas)
     for name, table in (
-        ("policy", _CAPABILITY_POLICY),
-        ("shape", _CAPABILITY_SHAPES),
+        ("policy", policies),
+        ("shape", shapes),
     ):
         if set(table) != expected:
             missing = sorted(expected - set(table))
@@ -486,11 +551,11 @@ def _build_capability_registry() -> CapabilityDescriptorRegistry:
             raise RowProviderError(
                 f"capability descriptor {name} table mismatch: missing={missing}, extra={extra}"
             )
-    if set(_CAPABILITY_INTERVALS) - expected or set(_CAPABILITY_DERIVED_FROM) - expected:
+    if set(_CAPABILITY_INTERVALS) - expected or set(derived) - expected:
         raise RowProviderError("capability descriptor names an unknown capability")
     descriptors = {}
     for capability_id, schema in schemas.items():
-        policy = _CAPABILITY_POLICY[capability_id]
+        policy = policies[capability_id]
         interval = _CAPABILITY_INTERVALS.get(capability_id, _NON_MINUTE)
         if policy.minute != interval.minute:
             raise RowProviderError(
@@ -500,26 +565,28 @@ def _build_capability_registry() -> CapabilityDescriptorRegistry:
             capability_id=capability_id,
             schema=schema,
             interval_rule=interval,
-            demand_shape=_CAPABILITY_SHAPES[capability_id],
+            demand_shape=shapes[capability_id],
             policy=policy,
             legacy_capability_ids=_legacy_ids_for(capability_id),
-            derived_from=_CAPABILITY_DERIVED_FROM.get(capability_id, ()),
+            derived_from=derived.get(capability_id, ()),
         )
     return CapabilityDescriptorRegistry(descriptors)
 
 
-def default_registry() -> SchemaRegistry:
+def default_registry(*, futures_v2: bool = False) -> SchemaRegistry:
     """The registry DAL supplies: one schema per capability id it owns."""
     registry = SchemaRegistry()
     registry.register(DAILY_BARS)
     registry.register(LOCAL_DAILY)
     for schema in (
-        CONTRACT_DAY,
+        *(
+            FUTURES_V2_SCHEMAS
+            if futures_v2
+            else (CONTRACT_DAY, CONTRACT_CATALOG, CONTRACT_OBSERVATION)
+        ),
         CORPORATE_ACTION,
-        CONTRACT_CATALOG,
         TRADING_CALENDAR,
         EXECUTION_COSTS,
-        CONTRACT_OBSERVATION,
         CONTRACT_BARS_5M,
         SPOT_BAR_MINUTE,
         CONTRACT_AUTHORITY,
@@ -536,9 +603,10 @@ def default_registry() -> SchemaRegistry:
                 field_pit={
                     name: (
                         "required when amount is present; otherwise not applicable"
-                        if schema is CONTRACT_DAY and name == "amount_basis"
+                        if schema.capability_id == "future-bar" and name == "amount_basis"
                         else "required for estimated amount; otherwise not applicable"
-                        if schema is CONTRACT_DAY and name in CONTRACT_DAY.conditional_fields
+                        if schema.capability_id == "future-bar"
+                        and name in CONTRACT_DAY.conditional_fields
                         else "known_at: actual provider-evidenced availability of this event field"
                         if schema is CORPORATE_ACTION and name in schema.pit_fields
                         else "known_at: provider publication time for this observation"
@@ -553,25 +621,27 @@ def default_registry() -> SchemaRegistry:
 
 
 @cache
-def _capability_registry() -> CapabilityDescriptorRegistry:
-    return _build_capability_registry()
+def _capability_registry(futures_v2: bool) -> CapabilityDescriptorRegistry:
+    return _build_capability_registry(futures_v2)
 
 
 def default_capability_registry(
-    *, declared: Mapping[str, Any] | Any | None = None
+    *, declared: Mapping[str, Any] | Any | None = None, futures_v2: bool = False
 ) -> CapabilityDescriptorRegistry:
     """The public descriptor registry: built-ins plus optional provider declarations."""
-    registry = _capability_registry()
+    registry = _capability_registry(futures_v2)
     if declared is None:
         return registry
     return registry.with_declarations(declared)
 
 
 def capability_descriptor(
-    capability_id: str, *, declared: Mapping[str, Any] | Any | None = None
+    capability_id: str, *, futures_v2: bool = False, declared: Mapping[str, Any] | Any | None = None
 ) -> CapabilityDescriptor:
     """Look up one capability descriptor; reject retired and undeclared unknown IDs."""
-    return default_capability_registry(declared=declared).for_capability(capability_id)
+    return default_capability_registry(declared=declared, futures_v2=futures_v2).for_capability(
+        capability_id
+    )
 
 
 def capability_descriptor_for_receipt(
@@ -643,10 +713,12 @@ def render_directory() -> str:
 
 def installed_support(
     registrations: Mapping[str, BatchProviderRegistration],
+    *,
+    futures_v2: bool = False,
 ) -> dict[str, list[dict[str, object]]]:
     """Describe only capability declarations in the supplied discovery result."""
     result: dict[str, list[dict[str, object]]] = {
-        schema.capability_id: [] for schema in default_registry().schemas()
+        schema.capability_id: [] for schema in default_registry(futures_v2=futures_v2).schemas()
     }
     for name, registration in sorted(registrations.items()):
         if getattr(registration.provider, "legacy_adapter", None):
@@ -654,6 +726,12 @@ def installed_support(
         row_spec = getattr(registration.provider, "row_spec", None)
         for capability in registration.capabilities:
             if capability not in result:
+                continue
+            if futures_v2 and any(
+                schema.capability_id == capability
+                and schema.schema_version != registration.capabilities[capability].schema_version
+                for schema in FUTURES_V2_SCHEMAS
+            ):
                 continue
             item: dict[str, object] = {"provider": name}
             intervals = getattr(row_spec, "supported_intervals", None)

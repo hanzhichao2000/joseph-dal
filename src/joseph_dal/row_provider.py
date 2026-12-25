@@ -1147,6 +1147,12 @@ def check_missing(
     """
     row = normalize_row(spec, row)
     owner = f"row provider {spec.provider_id!r} row for {cell}"
+    if spec.capability_id == "execution-terms" or (
+        spec.capability_id == "future-contract-catalog" and "tick_size" in spec.fields
+    ):
+        from joseph_dal.futures_schema import validate_trading_row
+
+        validate_trading_row(row, cell.day, terms=spec.capability_id == "execution-terms")
     if spec.capability_id == "corporate-action":
         for name in ("event_id", "event_type"):
             if not isinstance(row.get(name), str) or not row[name].strip():
