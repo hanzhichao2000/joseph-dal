@@ -2,6 +2,13 @@
 
 Use one existing directory per market, capability and interval. Run
 `export_window` into separate subdirectories for each source and batch.
+For `future-contract-catalog` only, a scope cell may be explicitly empty
+when its receipt-bound partition manifest records it in `empty_cells`
+with zero rows and `catalog-completeness.json` records an enumeration clock
+for it. Such a cell is selected as zero rows (never backfilled or synthesized)
+and still returns its original completeness clock through `snapshot_inputs`.
+All other capabilities and catalog cells without both proofs still require
+at least one decoded row per requested cell.
 Supply complete returned manifests, the exact required session cells and
 the acquisition log from each producer. Source names below are receipt
 source identities. The log maps revision IDs to actual UTC datetimes.

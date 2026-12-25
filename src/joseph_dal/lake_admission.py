@@ -39,10 +39,10 @@ class LakeRows:
     pin: str
 
     def __call__(self, cells: frozenset[CoverageCell]) -> RowFetchResult:
-        from joseph_dal.lake_snapshot import snapshot_inputs
+        from joseph_dal.lake_snapshot import _snapshot_inputs
 
-        rows, clocks = snapshot_inputs(self.root, self.pin, cells)
-        return RowFetchResult(rows, completeness=clocks)
+        rows, clocks, covered_empty = _snapshot_inputs(self.root, self.pin, cells)
+        return RowFetchResult(rows, covered_empty=covered_empty, completeness=clocks)
 
 
 def _key(row: Row) -> str:
@@ -148,7 +148,7 @@ class LakeChecks:
         cutoff: datetime | None,
     ) -> None:
         from joseph_dal.admission import AdmissionError
-        from joseph_dal.lake_snapshot import catalog_clocks, snapshot_cell, snapshot_inputs
+        from joseph_dal.lake_snapshot import _snapshot_inputs, catalog_clocks, snapshot_cell
 
         if not self.pins:
             return
@@ -157,7 +157,7 @@ class LakeChecks:
             if result.gaps or not cells or not cells <= pin.scope:
                 raise ValueError("scope mismatch")
             expected: Counter[tuple[CoverageCell, datetime, str]] = Counter()
-            rows, clocks = snapshot_inputs(pin.root, pin.digest, cells)
+            rows, clocks, covered_empty = _snapshot_inputs(pin.root, pin.digest, cells)
             if cap == "future-contract-catalog" and (
                 set(clocks) != cells
                 or (cutoff is not None and any(at > cutoff for at in clocks.values()))
@@ -186,7 +186,7 @@ class LakeChecks:
                     item.provider, item.revision, cap, item.scope
                 ):
                     actual[(cell, stamp, _key(row))] += 1
-            if expected != actual or {key[0] for key in actual} != cells:
+            if expected != actual or ({key[0] for key in actual} | covered_empty) != cells:
                 raise ValueError("decoded revisions disagree with snapshot")
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise AdmissionError(f"invalid lake snapshot {cap}: {exc}") from exc

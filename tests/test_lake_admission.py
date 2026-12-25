@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -360,3 +361,129 @@ def test_cached_completeness_must_match_source(tmp_path, monkeypatch):
     )
     with pytest.raises(AdmissionError, match="completeness differs"):
         admit_capabilities(req)
+
+
+CAT_EMPTY_CUT = datetime(2024, 2, 1, 10, 0, tzinfo=UTC)
+
+
+def _covered_empty_catalog_request(tmp_path, monkeypatch):
+    from test_daily_selection_admission import CAT
+    from test_lake_snapshot import (
+        CAT_C1,
+        CAT_C2,
+        CAT_D2,
+        make_catalog_lake_export,
+    )
+
+    from joseph_dal.lake_snapshot import Cutover, publish_snapshot
+
+    root = tmp_path / "lake-cat"
+    root.mkdir()
+    item = make_catalog_lake_export(root, "src-a", CAT_C1.day, CAT_D2, {CAT_D2}, {CAT_C1.day})
+    pin = publish_snapshot(
+        root,
+        [item],
+        [CAT_C1, CAT_C2],
+        cutover=Cutover("CN", "future-contract-catalog", None, CAT_D2, "src-a", "src-a"),
+        parent=None,
+    )
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "providers/lake/src"))
+    import joseph_dal_lake
+
+    name = "lake_future_contract_catalog"
+    providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids={name},
+        schemas=default_registry(futures_v2=True),
+        provider_settings={name: {"root": str(root), "pin": pin, "futures_v2": True}},
+    )
+    scope = frozenset({CAT_C1, CAT_C2})
+    req = AdmissionRequest(
+        demands={CAT: {CAT_C1, CAT_C2}},
+        providers=providers,
+        sources={CAT: [name]},
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+        futures_v2=True,
+        context=AdmissionContext(authority_binding="futures", cutoff=CAT_EMPTY_CUT),
+        lake_snapshots={CAT: LakePin(root, pin, scope)},
+    )
+    return req, CAT_C1, CAT_C2, pin
+
+
+def test_lake_covered_empty_catalog_admission_and_selection(tmp_path, monkeypatch):
+    from test_daily_selection_admission import CAT
+
+    from joseph_dal.daily_selection import daily_catalog
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+    from joseph_dal.universe_filter import NormalNull
+
+    req, c1, c2, pin = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    assert req.sources[CAT] == ["lake_future_contract_catalog"]
+    admitted = admit_capabilities(req)
+    cat = admitted.capability(CAT)
+    assert cat.result.gaps == set() and cat.scope == {c1, c2}
+    assert daily_catalog(cat.result, c1, CAT_EMPTY_CUT)[0] == []
+    assert len(daily_catalog(cat.result, c2, CAT_EMPTY_CUT)[0]) == 1
+    result = FuturesUniverseFilter(futures_v2=True).resolve(
+        c1.day + timedelta(days=1),
+        c1.day,
+        {"catalog": cat.result, "cutoff": CAT_EMPTY_CUT},
+        "CFFEX.ZZ$1",
+        "inst",
+        {},
+    )
+    assert isinstance(result, NormalNull) and result.reason == "no eligible contracts"
+
+    warm = admit_capabilities(replace(req, work_dir=tmp_path / "warm"))
+    assert warm.capability(CAT).scope == {c1, c2}
+    manifest = cat.candidates[0].result.manifest
+    replay = admit_capabilities(
+        replace(
+            req,
+            work_dir=tmp_path / "replay",
+            cache_dir=None,
+            read_policy="strict_local",
+            replay_manifests={CAT: manifest},
+        )
+    )
+    assert replay.provenance[CAT]["lake_snapshot"] == pin
+
+
+def test_lake_covered_empty_catalog_cutoff_and_tamper_guards(tmp_path, monkeypatch):
+    from test_daily_selection_admission import CAT
+    from test_lake_snapshot import CAT_CLOCK1
+
+    req, c1, c2, _ = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    with pytest.raises(AdmissionError, match="completeness"):
+        admit_capabilities(
+            replace(
+                req,
+                work_dir=tmp_path / "late-work",
+                context=AdmissionContext(
+                    authority_binding="futures",
+                    cutoff=CAT_CLOCK1 - timedelta(seconds=1),
+                ),
+            )
+        )
+
+    narrow = replace(
+        req,
+        work_dir=tmp_path / "narrow-work",
+        demands={CAT: {c1}},
+        lake_snapshots={
+            CAT: LakePin(
+                req.lake_snapshots[CAT].root, req.lake_snapshots[CAT].digest, frozenset({c2})
+            )
+        },
+    )
+    with pytest.raises(AdmissionError):
+        admit_capabilities(narrow)
+
+    warm = replace(req, work_dir=tmp_path / "warm-tamper")
+    assert admit_capabilities(warm).capability(CAT).scope == {c1, c2}
+    next((req.lake_snapshots[CAT].root / "objects").rglob("*.parquet")).write_bytes(b"tampered")
+    with pytest.raises(AdmissionError, match="lake|snapshot"):
+        admit_capabilities(
+            replace(warm, work_dir=tmp_path / "tamper-cold", cache_dir=tmp_path / "tamper-cache")
+        )

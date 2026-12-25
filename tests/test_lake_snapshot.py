@@ -210,3 +210,224 @@ def test_incompatible_disjoint_batches_leave_current_unchanged(tmp_path, inputs,
         publish(tmp_path, [inputs[0], other], pin)
     assert current_snapshot(tmp_path) == pin
     assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
+
+
+CAT_D1, CAT_D2 = date(2024, 1, 30), date(2024, 1, 31)
+CAT_C1 = CoverageCell("future-contract-catalog", CAT_D1, "CFFEX.ZZ")
+CAT_C2 = CoverageCell("future-contract-catalog", CAT_D2, "CFFEX.ZZ")
+CAT_CLOCK1 = datetime(2024, 1, 30, 9, 0, tzinfo=UTC)
+CAT_CLOCK2 = datetime(2024, 1, 31, 9, 0, tzinfo=UTC)
+CAT_FETCH_AT = datetime(2024, 1, 31, 12, 0, tzinfo=UTC)
+
+
+def make_catalog_lake_export(
+    lake_root,
+    source,
+    start_day,
+    end_day,
+    row_days,
+    empty_days,
+    *,
+    completeness_mode="all",
+    stage_name=None,
+):
+    from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    registry = default_registry(futures_v2=True)
+    schema = registry.for_capability("future-contract-catalog")
+    clocks = {CAT_D1: CAT_CLOCK1, CAT_D2: CAT_CLOCK2}
+
+    def fetch(cells):
+        rows = []
+        for cell in sorted(cells, key=lambda c: (c.day, c.symbol or "")):
+            if cell.day not in row_days:
+                continue
+            base_row = {
+                "symbol": f"CFFEX.ZZ{cell.day.strftime('%y%m')}",
+                "product": cell.symbol,
+                "listing_date": cell.day,
+                "maturity_date": date(2024, 6, 21),
+                "multiplier": 300.0,
+                "tick_size": 0.2,
+            }
+            at = clocks[cell.day]
+            rows.append(
+                base_row
+                | {
+                    "day": cell.day.isoformat(),
+                    "timestamp": at,
+                    "known_at": at,
+                    "field_known_at": dict.fromkeys(base_row, at),
+                }
+            )
+        covered = frozenset(c for c in cells if c.day in empty_days and c.day not in row_days)
+        if completeness_mode == "none":
+            completeness = {}
+        elif completeness_mode == "non_empty":
+            completeness = {c: clocks[c.day] for c in cells if c not in covered}
+        else:
+            completeness = {c: clocks[c.day] for c in cells}
+        return RowFetchResult(rows=rows, covered_empty=covered, completeness=completeness)
+
+    spec = RowProviderSpec(
+        provider_id=source,
+        capability_id="future-contract-catalog",
+        fields=schema.fields,
+        pit_fields=schema.pit_fields,
+        cell_key=lambda row: CoverageCell(
+            "future-contract-catalog", date.fromisoformat(row["day"]), row["product"]
+        ),
+        fetch=fetch,
+        source_identity=source,
+        transports=("file",),
+    )
+    reg = register_row_provider(spec, registry=registry, transports=("file",))
+    doc = export_window(
+        source,
+        "future-contract-catalog",
+        start=start_day,
+        end=end_day,
+        symbols=["CFFEX.ZZ"],
+        providers=providers_map(calendar_provider()) | {source: reg},
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=lake_root / "_staging" / (stage_name or source),
+        futures_v2=True,
+    )
+    rids = {rev["record"]["revision_id"] for ch in doc["chunks"] for rev in ch["revisions"]}
+    return LakeExport(doc, {r: CAT_FETCH_AT for r in rids}, "UTC", "fraction", "v1", "identity")
+
+
+def test_catalog_covered_empty_roundtrip(tmp_path):
+    from joseph_dal.lake_snapshot import snapshot_inputs
+
+    root = tmp_path / "lake"
+    root.mkdir()
+    item = make_catalog_lake_export(root, "src-a", CAT_D1, CAT_D2, {CAT_D2}, {CAT_D1})
+    cut = Cutover("CN", "future-contract-catalog", None, CAT_D2, "src-a", "src-a")
+    pin = publish_snapshot(root, [item], [CAT_C1, CAT_C2], cutover=cut, parent=None)
+    assert read_snapshot(root, pin, [CAT_C1]) == []
+    rows, clocks = snapshot_inputs(root, pin, [CAT_C1, CAT_C2])
+    assert [(r["day"], r["symbol"]) for r in rows] == [
+        (CAT_D2, f"CFFEX.ZZ{CAT_D2.strftime('%y%m')}")
+    ]
+    assert clocks == {CAT_C1: CAT_CLOCK1, CAT_C2: CAT_CLOCK2}
+    assert all(r["fetched_at"] == CAT_FETCH_AT and r["data_provider"] == "src-a" for r in rows)
+    assert read_snapshot(root, pin, [CAT_C2]) == rows
+
+
+def test_catalog_covered_empty_requires_completeness(tmp_path):
+    for mode in ("none", "non_empty"):
+        root = tmp_path / mode
+        root.mkdir()
+        item = make_catalog_lake_export(
+            root,
+            "src-a",
+            CAT_D1,
+            CAT_D2,
+            {CAT_D2},
+            {CAT_D1},
+            completeness_mode=mode,
+        )
+        with pytest.raises(ValueError, match="completeness"):
+            publish_snapshot(
+                root,
+                [item],
+                [CAT_C1, CAT_C2],
+                cutover=Cutover("CN", "future-contract-catalog", None, CAT_D2, "src-a", "src-a"),
+                parent=None,
+            )
+        assert not list(root.glob("*.json"))
+
+
+def test_non_catalog_covered_empty_still_refused(tmp_path):
+    from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    root = tmp_path / "lake"
+    root.mkdir()
+    cell = CoverageCell("spot-bar", D, "AAA")
+    schema = default_registry().for_capability("spot-bar")
+    spec = RowProviderSpec(
+        provider_id="spot-src",
+        capability_id="spot-bar",
+        fields=schema.fields,
+        pit_fields=schema.pit_fields,
+        cell_key=lambda row: CoverageCell(
+            "spot-bar", date.fromisoformat(row["day"]), row["symbol"]
+        ),
+        fetch=lambda cells: RowFetchResult(rows=[], covered_empty=frozenset(cells)),
+        source_identity="spot-src",
+        transports=("file",),
+    )
+    reg = register_row_provider(spec, registry=default_registry(), transports=("file",))
+    doc = export_window(
+        "spot-src",
+        "spot-bar",
+        start=D,
+        end=D,
+        symbols=["AAA"],
+        providers=providers_map(calendar_provider()) | {"spot-src": reg},
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=root / "_staging" / "spot",
+    )
+    rid = doc["chunks"][0]["revisions"][0]["record"]["revision_id"]
+    item = LakeExport(doc, {rid: FETCH}, "UTC", "fraction", "v1", "identity")
+    with pytest.raises(ValueError, match="export gap"):
+        publish_snapshot(
+            root,
+            [item],
+            [cell],
+            cutover=Cutover("test", "spot-bar", None, D, "spot-src", "spot-src"),
+            parent=None,
+        )
+
+
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_catalog_covered_empty_overlap_conflict(tmp_path, empty_first):
+    root = tmp_path / ("h-empty" if empty_first else "i-empty")
+    root.mkdir()
+    history = make_catalog_lake_export(
+        root,
+        "hist",
+        CAT_D1,
+        CAT_D1,
+        set() if empty_first else {CAT_D1},
+        {CAT_D1} if empty_first else set(),
+        stage_name="hist-stage",
+    )
+    increment = make_catalog_lake_export(
+        root,
+        "incr",
+        CAT_D1,
+        CAT_D1,
+        {CAT_D1} if empty_first else set(),
+        set() if empty_first else {CAT_D1},
+        stage_name="incr-stage",
+    )
+    with pytest.raises(ValueError, match="conflict"):
+        publish_snapshot(
+            root,
+            [history, increment],
+            [CAT_C1],
+            cutover=Cutover("CN", "future-contract-catalog", None, CAT_D2, "hist", "incr"),
+            parent=None,
+        )
+
+
+def test_catalog_covered_empty_tamper_refused(tmp_path):
+    root = tmp_path / "lake"
+    root.mkdir()
+    item = make_catalog_lake_export(root, "src-a", CAT_D1, CAT_D2, {CAT_D2}, {CAT_D1})
+    pin = publish_snapshot(
+        root,
+        [item],
+        [CAT_C1, CAT_C2],
+        cutover=Cutover("CN", "future-contract-catalog", None, CAT_D2, "src-a", "src-a"),
+        parent=None,
+    )
+    next((root / "objects").rglob("*.parquet")).write_bytes(b"tampered")
+    with pytest.raises(ValueError):
+        read_snapshot(root, pin, [CAT_C1, CAT_C2])
