@@ -124,7 +124,7 @@ def catalog(tmp_path):
     ],
 )
 def test_select(tmp_path, catalog, selector, config, winner):
-    plugin = FuturesUniverseFilter(futures_v2=True)
+    plugin = FuturesUniverseFilter()
     selector = PRODUCT.symbol + selector
     demand = plugin.observation_demand(DAY, PREV, catalog, CUTOFF, selector, config=config)
     inputs = {"catalog": catalog, "cutoff": CUTOFF}
@@ -196,7 +196,7 @@ def test_field_cutoff(tmp_path, catalog, change):
         cutoff=CUTOFF + timedelta(days=1),
     )
     assert bool(view.gaps) == ("missing" in change)
-    plugin = FuturesUniverseFilter(futures_v2=True)
+    plugin = FuturesUniverseFilter()
     value = plugin.resolve(
         DAY, PREV, {"catalog": catalog, "cutoff": CUTOFF, "daily_bars": bars}, "CFFEX.IF$1", "i", {}
     )
@@ -215,7 +215,7 @@ def test_product_batch_projects_without_refetch(catalog, tmp_path):
     assert json.loads(views.rows[A][0].source_identity)["revision_id"] == "batch"
     views.rows[A][0].row["volume"] = 300
     assert not bars.prepare(DataDemand(frozenset({B})), lambda cells: pytest.fail("refetch")).gaps
-    plugin = FuturesUniverseFilter(futures_v2=True)
+    plugin = FuturesUniverseFilter()
     inputs = {"catalog": catalog, "daily_bars": bars, "cutoff": CUTOFF}
     assert plugin.resolve(DAY, PREV, inputs, "CFFEX.IF$1", "i", {}).contract == B.symbol
     inputs["catalog"] = result(tmp_path, "other", [(CELL, catalog_row(c)) for c in (A, B)])
@@ -244,5 +244,5 @@ def test_incompatible_rows(catalog, tmp_path, events, options):
 def test_activation(catalog):
     from joseph_dal.universe_filter import activate_filters
 
-    plugin = activate_filters(["futures"], futures_v2=True)["futures"]
+    plugin = activate_filters(["futures"])["futures"]
     assert plugin.observation_demand(DAY, PREV, catalog, CUTOFF, "CFFEX.IF%1").items == {A, B}

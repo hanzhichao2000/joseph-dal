@@ -7,7 +7,11 @@ from joseph_dal.schemas import default_registry
 def test_cutover_table_covers_each_baseline_registration():
     registry = default_registry()
     for target_id in CANONICAL_CAPABILITY_IDS.values():
-        assert registry.for_capability(target_id).capability_id == target_id
+        if target_id == "contract-observation":
+            with pytest.raises(Exception, match="contract-observation"):
+                registry.for_capability(target_id)
+        else:
+            assert registry.for_capability(target_id).capability_id == target_id
     baseline = {
         key: value
         for key, value in CANONICAL_CAPABILITY_IDS.items()

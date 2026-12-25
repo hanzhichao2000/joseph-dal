@@ -308,7 +308,7 @@ def test_day_only_cost_binding_checks_omitted_contracts_and_fail_closed(tmp_path
 def test_admission_context_merges_binding_and_explicit_binding_needs_no_session_days(tmp_path):
     base_binding = ContractBinding({(PRODUCT, DAY): CONTRACTS})
     override_binding = ContractBinding({(PRODUCT, DAY): (CONTRACTS[1],)})
-    cell = CoverageCell("future-bar", DAY, PRODUCT)
+    cell = CoverageCell("future-bar", DAY, CONTRACTS[1])
     seen = []
 
     def fetch(cells):
@@ -318,7 +318,41 @@ def test_admission_context_merges_binding_and_explicit_binding_needs_no_session_
         contracts = active.for_cell(cell) or ()
         return [_bar_row(DAY, contract) for contract in contracts]
 
-    reg = _bar_registration(fetch)
+    from joseph_dal.schemas import CONTRACT_DAY_V2
+
+    def phys_fetch(cells):
+        active = current_contract_binding()
+        assert active is not None
+        seen.append(active)
+        contracts = active.for_day(DAY) or ()
+        return [
+            dict.fromkeys(CONTRACT_DAY_V2.fields, 1.0)
+            | {
+                "day": DAY,
+                "symbol": c,
+                "product": PRODUCT,
+                "subject": c,
+                "timestamp": STAMP,
+                "known_at": STAMP,
+                "field_known_at": dict.fromkeys(CONTRACT_DAY_V2.pit_fields, STAMP),
+                "amount_basis": "vendor_reported",
+                "amount_derived_from": None,
+                "amount_estimator": None,
+                "amount_estimator_version": None,
+                "amount_exact": None,
+            }
+            for c in contracts
+        ]
+
+    spec = RowProviderSpec(
+        "binding-bar-phys",
+        "future-bar",
+        CONTRACT_DAY_V2.fields,
+        CONTRACT_DAY_V2.pit_fields,
+        lambda row: CoverageCell("future-bar", row["day"], row["symbol"]),
+        phys_fetch,
+    )
+    reg = register_row_provider(spec, registry=default_registry())
     result = admit_capabilities(
         AdmissionRequest(
             demands={"future-bar": {cell}},
@@ -326,8 +360,14 @@ def test_admission_context_merges_binding_and_explicit_binding_needs_no_session_
             providers={reg.provider_id: reg},
             work_dir=tmp_path / "work",
             cache_dir=tmp_path / "cache",
-            context=AdmissionContext(contract_binding=base_binding),
-            capability_contexts={"future-bar": AdmissionContext(contract_binding=override_binding)},
+            context=AdmissionContext(
+                contract_binding=base_binding, session_days=frozenset({DAY}), cutoff=STAMP
+            ),
+            capability_contexts={
+                "future-bar": AdmissionContext(
+                    contract_binding=override_binding, session_days=frozenset({DAY}), cutoff=STAMP
+                )
+            },
         )
     )
     # No catalog source configured, no session_days: explicit binding alone suffices.

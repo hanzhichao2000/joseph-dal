@@ -105,6 +105,7 @@ def _fetch(
     *,
     optional_pit_fields: tuple[str, ...] = (),
     schema_fields: tuple[str, ...] = (),
+    schema_pit_fields: tuple[str, ...] = (),
 ) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell], dict[CoverageCell, datetime]]:
     validate_intervals(spec, demand)
     result = spec.fetch(demand)
@@ -145,6 +146,12 @@ def _fetch(
         fields = (
             set(spec.pit_fields) if optional_enabled or spec.capability_id == "spot-bar" else set()
         )
+        if not spec.pit_fields and spec.capability_id in (
+            "future-bar",
+            "future-contract-catalog",
+            "execution-terms",
+        ):
+            fields.update(set(schema_pit_fields) & set(spec.fields))
         if current is not None:
             fields.update(set(current.pit_fields) & set(spec.fields))
             if current is CONTRACT_DAY_V2:
@@ -210,7 +217,9 @@ class RowMemorySource:
         | None = None,
         optional_pit_fields: tuple[str, ...] = (),
         schema_fields: tuple[str, ...] = (),
+        schema_pit_fields: tuple[str, ...] = (),
     ) -> None:
+        self.schema_pit_fields = schema_pit_fields
         self.schema_fields = schema_fields
         self.optional_pit_fields = optional_pit_fields
         self.spec, self.declaration = spec, declaration
@@ -230,6 +239,7 @@ class RowMemorySource:
             self.attestation,
             optional_pit_fields=self.optional_pit_fields,
             schema_fields=self.schema_fields,
+            schema_pit_fields=self.schema_pit_fields,
         )
         for cell, row in pairs:
             missing = check_missing(spec, cell, row, conditional_fields=self.conditional_fields)
@@ -306,6 +316,7 @@ def register_row_provider(
         row_conditional_fields = schema.conditional_fields
         row_optional_pit_fields = schema.optional_pit_fields
         row_schema_fields = schema.fields
+        row_schema_pit_fields = schema.pit_fields
 
         capabilities = (
             CapabilityDeclaration(
@@ -400,6 +411,7 @@ def register_row_provider(
                 covered_empty,
                 optional_pit_fields=schema.optional_pit_fields,
                 schema_fields=schema.fields,
+                schema_pit_fields=schema.pit_fields,
             )
             if not pairs and not empty:
                 return

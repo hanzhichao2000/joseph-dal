@@ -77,7 +77,6 @@ def _needs_auto_binding(
     context: AdmissionContext,
     cells: Iterable[CoverageCell],
     *,
-    futures_v2: bool,
     pinned: bool,
     manifest: Mapping[str, Any] | None,
 ) -> bool:
@@ -87,7 +86,7 @@ def _needs_auto_binding(
         _is_canonical_product_cell_symbol(c.symbol) for c in cells
     ):
         return True
-    return capability == ("execution-terms" if futures_v2 else "execution-costs") and any(
+    return capability == "execution-terms" and any(
         c.symbol is None and c.day is not None for c in cells
     )
 
@@ -120,30 +119,28 @@ def _binding_products(
 
 
 def validate_request(
-    capability_id: str, *, instrument_kind: str | None, futures_v2: bool, version: str | None
+    capability_id: str, *, instrument_kind: str | None, version: str | None
 ) -> None:
-    """Require explicit selection for incompatible schemas, including declared plugins."""
-    if futures_v2:
-        if capability_id == "contract-observation":
-            raise ValueError("contract-observation requires legacy replay, use future-bar")
-        if capability_id == "execution-costs" and instrument_kind not in (
-            "tradable_spot",
-            "etf",
-            "index",
-        ):
-            raise ValueError(
-                "execution-costs requires securities context, use execution-terms for futures"
-            )
-        if capability_id == "execution-terms" and instrument_kind not in (None, "futures"):
-            raise ValueError("execution-terms requires futures")
+    """Validate capability schema version and declarative instrument kind for V2."""
+    if capability_id == "contract-observation":
+        raise ValueError("retired capability 'contract-observation'; use 'future-bar'")
+    if capability_id == "execution-costs" and instrument_kind not in (
+        "tradable_spot",
+        "etf",
+        "index",
+    ):
+        raise ValueError(
+            "execution-costs requires explicit securities instrument_kind "
+            "(tradable_spot, etf or index), use execution-terms for futures"
+        )
+    if capability_id == "execution-terms" and instrument_kind not in (None, "futures"):
+        raise ValueError("execution-terms requires futures")
     for schema in FUTURES_V2_SCHEMAS:
-        if capability_id == schema.capability_id:
-            if not futures_v2 and (schema is EXECUTION_TERMS or version == schema.schema_version):
-                raise ValueError(f"{capability_id} schema {version} requires futures_v2=True")
-            if futures_v2 and version != schema.schema_version:
-                raise ValueError(
-                    f"{capability_id} requires schema {schema.schema_version}, got {version}"
-                )
+        if capability_id == schema.capability_id and version != schema.schema_version:
+            raise ValueError(
+                f"{capability_id} requires schema {schema.schema_version}, got {version}; "
+                "legacy schema replay uses the original lock"
+            )
 
 
 def _day(value: Any) -> date:

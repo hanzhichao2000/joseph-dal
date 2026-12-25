@@ -641,6 +641,11 @@ class CapabilityDescriptorRegistry:
             raise ValueError(retired)
         if capability_id in self.descriptors_by_id:
             return capability_id
+        if capability_id == "contract-observation":
+            raise ValueError(
+                "retired capability 'contract-observation'; use 'future-bar' "
+                "(legacy replay in the original lock)"
+            )
         raise ValueError(f"unknown capability {capability_id!r}")
 
     def with_declarations(

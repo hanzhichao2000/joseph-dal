@@ -25,7 +25,7 @@ from joseph_dal.file_reader import _document, open_export
 from joseph_dal.partitioned import read_partition_manifest
 from joseph_dal.preflight import _cells
 from joseph_dal.row_store import COMPLETENESS_PATH
-from joseph_dal.schemas import FUTURES_V2_SCHEMAS, capability_descriptor, default_registry
+from joseph_dal.schemas import capability_descriptor, default_registry
 from joseph_dal.verify import AdmittedRevision, admit_receipt_file
 
 _PROVENANCE = {"data_provider", "source_revision", "fetched_at"}
@@ -102,8 +102,6 @@ def _stage(root: Path, item: LakeExport, scope: frozenset[CoverageCell]) -> dict
         )
     }
     base = _inside(root, Path(doc["effective_location"]))
-    if "futures_v2" in doc:
-        out["futures_v2"] = doc["futures_v2"]
     times = {}
     objects = _inside(root, root / "objects")
     objects.mkdir(exist_ok=True)
@@ -144,11 +142,9 @@ def _stage(root: Path, item: LakeExport, scope: frozenset[CoverageCell]) -> dict
     }
 
 
-def snapshot_cell(
-    capability_id: str, row: dict[str, Any], *, futures_v2: bool = False
-) -> CoverageCell:
+def snapshot_cell(capability_id: str, row: dict[str, Any]) -> CoverageCell:
     """Recover the scope key without replacing a physical contract symbol."""
-    shape = capability_descriptor(capability_id, futures_v2=futures_v2).demand_shape
+    shape = capability_descriptor(capability_id).demand_shape
     symbol = None
     if shape.symbol_scoped:
         symbol = (
@@ -250,17 +246,12 @@ def _rows(
                     evidence[key] = clocks.get(cell)
     if set(revisions) != {c for chunk in doc["chunks"] for c in _demand_from_json(chunk["demand"])}:
         raise ValueError("revision scope mismatch")
-    version = doc["chunks"][0]["schema_version"]
-    futures_v2 = any(
-        (s.capability_id, s.schema_version) == (policy.capability_id, version)
-        for s in FUTURES_V2_SCHEMAS
-    )
-    stream = open_export(doc, futures_v2=futures_v2)
+    stream = open_export(doc)
     seen = set()
     try:
         while (event := stream.peek()) is not None:
             row = stream.next()
-            cell = snapshot_cell(policy.capability_id, row, futures_v2=futures_v2)
+            cell = snapshot_cell(policy.capability_id, row)
             if cell not in revisions:
                 raise ValueError(f"row outside scope {cell}")
             if policy.interval:
@@ -376,16 +367,14 @@ def _load(root: Path, pin: str) -> dict[str, Any]:
     return doc
 
 
-def snapshot_layout(
-    root: Path, pin: str, capability_id: str, *, futures_v2: bool = False
-) -> tuple[tuple[str, ...], int | None]:
+def snapshot_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str, ...], int | None]:
     """Discover the pinned row declaration. Full admission occurs on every read."""
     root = root.resolve()
     doc = _load(root, pin)
     policy = doc["cutover"]
     if policy["capability_id"] != capability_id:
         raise ValueError("snapshot capability mismatch")
-    expected = default_registry(futures_v2=futures_v2).for_capability(capability_id)
+    expected = default_registry().for_capability(capability_id)
     if any(
         chunk["schema_version"] != expected.schema_version
         for batch in doc["batches"]

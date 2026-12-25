@@ -847,6 +847,7 @@ def _preflight(
                 raise err
 
     from joseph_dal.row_provider import CapabilitySchema
+    from joseph_dal.schemas import CONTRACT_CATALOG, CONTRACT_DAY, default_registry
 
     row_spec_fields: tuple[str, ...] | None = None
     if row_spec is not None:
@@ -856,16 +857,20 @@ def _preflight(
             row_spec_fields = None
     field_schema: CapabilitySchema | None = None
     if spec.capability_id != "trading-calendar":
-        from joseph_dal.schemas import FUTURES_V2_SCHEMAS, default_registry
-
         try:
-            futures_v2 = any(
-                (spec.capability_id, spec.schema_version)
-                == (schema.capability_id, schema.schema_version)
-                for schema in FUTURES_V2_SCHEMAS
+            candidate_schema = default_registry().for_capability(spec.capability_id)
+            field_schema = (
+                next(
+                    (
+                        item
+                        for item in (CONTRACT_DAY, CONTRACT_CATALOG)
+                        if item.capability_id == spec.capability_id
+                    ),
+                    candidate_schema,
+                )
+                if candidate_schema.schema_version != spec.schema_version
+                else candidate_schema
             )
-            registry = default_registry(futures_v2=True) if futures_v2 else default_registry()
-            field_schema = registry.for_capability(spec.capability_id)
         except ValueError:
             field_schema = None
     read_only_field_gaps = False

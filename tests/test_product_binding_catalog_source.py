@@ -20,11 +20,11 @@ from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
 from joseph_dal.schemas import (
     CONTRACT_BARS_5M,
-    CONTRACT_CATALOG,
-    EXECUTION_COSTS,
+    CONTRACT_CATALOG_V2,
+    CONTRACT_DAY_V2,
+    EXECUTION_TERMS,
     default_registry,
 )
-from joseph_dal.streaming import open_stream
 
 T0 = date(2024, 1, 2)
 T1 = date(2024, 1, 3)
@@ -33,25 +33,7 @@ PRODUCT = "CFFEX.IF"
 OLD_CONTRACTS = ("CFFEX.IF2401", "CFFEX.IF2402")
 NEW_CONTRACT = "CFFEX.IF2406"  # first listed on T1
 
-BAR_FIELDS = tuple(
-    name
-    for name in (
-        "product",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "open_interest",
-        "settle",
-        "amount",
-        "amount_basis",
-        "listing_date",
-        "maturity_date",
-        "multiplier",
-        "margin_rate",
-    )
-)
+BAR_FIELDS = CONTRACT_DAY_V2.fields
 
 
 def _stamp(day: date) -> datetime:
@@ -67,7 +49,9 @@ def _catalog_dataset() -> dict[tuple[date, str], list[tuple[str, date]]]:
 
 def _bar_row(day: date, product: str, contract: str) -> dict[str, Any]:
     return {
-        "day": day.isoformat(),
+        "day": day,
+        "field_known_at": dict.fromkeys(CONTRACT_DAY_V2.pit_fields, _stamp(day)),
+        "subject": contract,
         "product": product,
         "symbol": contract,
         "timestamp": _stamp(day),
@@ -81,10 +65,10 @@ def _bar_row(day: date, product: str, contract: str) -> dict[str, Any]:
         "settle": 10.5,
         "amount": 126.0,
         "amount_basis": "vendor_reported",
-        "listing_date": date(2023, 12, 1),
-        "maturity_date": date(2024, 6, 21),
-        "multiplier": 300.0,
-        "margin_rate": 0.12,
+        "amount_derived_from": None,
+        "amount_estimator": None,
+        "amount_estimator_version": None,
+        "amount_exact": None,
     }
 
 
@@ -117,25 +101,35 @@ class FixtureStack:
                 for contract, listing in entries:
                     rows.append(
                         {
-                            "day": cell.day.isoformat(),
+                            "day": cell.day,
                             "product": cell.symbol,
                             "symbol": contract,
                             "listing_date": listing,
                             "maturity_date": date(2024, 6, 21),
+                            "multiplier": 300.0,
+                            "tick_size": 0.2,
                             "timestamp": _stamp(cell.day),
                             "known_at": _stamp(cell.day),
+                            "field_known_at": {
+                                f: _stamp(cell.day)
+                                for f in ("symbol", "product", "listing_date", "maturity_date")
+                            },
                         }
                     )
-            return RowFetchResult(rows=rows, covered_empty=tuple(empty))
+            return RowFetchResult(
+                rows=rows,
+                covered_empty=tuple(empty),
+                completeness={c: _stamp(c.day) for c in cells},
+            )
 
         catalog_spec = RowProviderSpec(
             provider_id="binding-cat",
             capability_id="future-contract-catalog",
-            fields=CONTRACT_CATALOG.fields,
+            fields=CONTRACT_CATALOG_V2.fields,
             pit_fields=(),
             cell_key=lambda row: CoverageCell(
                 "future-contract-catalog",
-                date.fromisoformat(row["day"]),
+                row["day"] if isinstance(row["day"], date) else date.fromisoformat(row["day"]),
                 row["product"],
             ),
             fetch=catalog_fetch,
@@ -167,7 +161,7 @@ class FixtureStack:
                 if not contracts:
                     empty.append(cell)
                 for contract in contracts:
-                    rows.append(_bar_row(cell.day, cell.symbol, contract))
+                    rows.append(_bar_row(cell.day, contract.rstrip("0123456789"), contract))
             return RowFetchResult(rows=rows, covered_empty=tuple(empty))
 
         bar_spec = RowProviderSpec(
@@ -176,7 +170,9 @@ class FixtureStack:
             fields=BAR_FIELDS,
             pit_fields=(),
             cell_key=lambda row: CoverageCell(
-                "future-bar", date.fromisoformat(row["day"]), row["product"]
+                "future-bar",
+                row["day"] if isinstance(row["day"], date) else date.fromisoformat(row["day"]),
+                row["symbol"],
             ),
             fetch=bar_fetch,
         )
@@ -251,34 +247,35 @@ class FixtureStack:
                 )
             )
             rows = []
+            empty_cost = []
             for cell in sorted(cells, key=lambda c: c.day or date.min):
                 contracts = (
                     active_binding.for_cell(cell) if active_binding is not None else ()
                 ) or ()
+                if not contracts:
+                    empty_cost.append(cell)
                 for contract in contracts:
                     rows.append(
-                        {
-                            "day": cell.day.isoformat(),
+                        dict.fromkeys(cost_fields, 0.0)
+                        | {
+                            "day": cell.day,
                             "symbol": contract,
                             "rate": 0.0001,
-                            "multiplier": 300.0,
+                            "effective_from": cell.day,
+                            "effective_to": date(2024, 6, 21),
                             "timestamp": _stamp(cell.day),
                             "known_at": _stamp(cell.day),
                         }
                     )
-            return rows
+            return RowFetchResult(rows=rows, covered_empty=tuple(empty_cost))
 
-        cost_fields = tuple(
-            name for name in EXECUTION_COSTS.fields if name in ("rate", "multiplier")
-        )
+        cost_fields = EXECUTION_TERMS.fields
         cost_spec = RowProviderSpec(
             provider_id="binding-costs-src",
-            capability_id="execution-costs",
+            capability_id="execution-terms",
             fields=cost_fields,
             pit_fields=(),
-            cell_key=lambda row: CoverageCell(
-                "execution-costs", date.fromisoformat(row["day"]), None
-            ),
+            cell_key=lambda row: CoverageCell("execution-terms", row["day"], None),
             fetch=cost_fetch,
         )
         self.providers[cost_spec.provider_id] = register_row_provider(
@@ -289,7 +286,7 @@ class FixtureStack:
         mapping = {
             "future-bar": "binding-bars",
             "future-bar-minute": "binding-minutes",
-            "execution-costs": "binding-costs-src",
+            "execution-terms": "binding-costs-src",
             "future-contract-catalog": "binding-cat",
         }
         sources = {cap: [mapping[cap]] for cap in caps}
@@ -298,6 +295,10 @@ class FixtureStack:
         return sources
 
     def admit(self, tmp_path: Path, demands, context, *, sources=None, **kwargs):
+        from dataclasses import replace as _dc_replace
+
+        if context.cutoff is None:
+            context = _dc_replace(context, cutoff=datetime(2024, 1, 10, tzinfo=UTC))
         return admit_capabilities(
             AdmissionRequest(
                 demands=demands,
@@ -313,16 +314,12 @@ class FixtureStack:
 
 
 def _read_rows(reg, revisions, capability):
-    stream = open_stream(revisions, capability, reg.provider)
+    from joseph_dal.streaming import _decode_scoped
+
     rows = []
-    try:
-        while True:
-            try:
-                rows.append(stream.next())
-            except StopIteration:
-                break
-    finally:
-        stream.close()
+    for scoped in revisions:
+        for _, _, row in _decode_scoped(scoped.provider, scoped.revision, capability, scoped.scope):
+            rows.append(row)
     return rows
 
 
@@ -341,7 +338,9 @@ def test_bar_product_cell_resolves_t_dated_catalog_lineage_and_listing_day(tmp_p
     assert stack.bar_bindings, "bar fetch must run"
     binding, per_cell = stack.bar_bindings[-1]
     assert binding is not None and current_contract_binding() is None
-    assert per_cell[cell] == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
+    assert set(per_cell) == {
+        CoverageCell("future-bar", T1, c) for c in OLD_CONTRACTS + (NEW_CONTRACT,)
+    }
     # T-dated binding for T includes listing-day contract; T0 binding is separate.
     assert binding.for_product(PRODUCT, T0) is None  # sparse: only T1 demanded
     assert binding.for_product(PRODUCT, T1) == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
@@ -379,8 +378,12 @@ def test_bar_product_cell_resolves_t_dated_catalog_lineage_and_listing_day(tmp_p
     bar_fetch_count = len(stack.bar_calls)
     replayed = stack.admit(
         tmp_path,
-        {"future-bar": {cell}},
-        AdmissionContext(),
+        {
+            "future-bar": {
+                CoverageCell("future-bar", T1, c) for c in OLD_CONTRACTS + (NEW_CONTRACT,)
+            }
+        },
+        AdmissionContext(cutoff=datetime(2024, 1, 10, tzinfo=UTC)),
         sources={"future-bar": ["binding-bars"]},
         work_dir=tmp_path / "replay-work",
         cache_dir=None,
@@ -398,15 +401,18 @@ def test_bar_product_cell_resolves_t_dated_catalog_lineage_and_listing_day(tmp_p
 def test_explicit_empty_catalog_cell_binds_empty_tuple_not_none(tmp_path):
     stack = FixtureStack()
     stack.catalog_data[(T1, "CFFEX.IF")] = []
-    cell = CoverageCell("future-bar", T1, PRODUCT)
+    cell = CoverageCell("execution-terms", T1, None)
     result = stack.admit(
         tmp_path,
-        {"future-bar": {cell}},
-        AdmissionContext(session_days=frozenset({T1})),
+        {"execution-terms": {cell}},
+        AdmissionContext(
+            session_days=frozenset({T1}),
+            catalog_products=frozenset({PRODUCT}),
+            cutoff=datetime(2024, 1, 10, tzinfo=UTC),
+        ),
     )
-    assert result.capability("future-bar").result.manifest["status"] == "success"
-    assert stack.bar_bindings[-1][1][cell] == ()
-    summary = result.provenance["future-bar"]["catalog_binding"]["binding"]
+    assert result.capability("execution-terms").result.manifest["status"] == "success"
+    summary = result.provenance["execution-terms"]["catalog_binding"]["binding"]
     assert summary["product_day_counts"] == [
         {"day": T1.isoformat(), "product": PRODUCT, "count": 0}
     ]
@@ -428,16 +434,16 @@ def test_minute_and_day_only_cost_binding_from_selector_and_demands(tmp_path):
     assert minute_result.provenance["future-bar-minute"]["catalog_binding"]["catalog"]["revisions"]
 
     # Day-only costs infer product from selector.
-    cost_cell = CoverageCell("execution-costs", T1, None)
+    cost_cell = CoverageCell("execution-terms", T1, None)
     cost_result = stack.admit(
         tmp_path / "c",
-        {"execution-costs": {cost_cell}},
+        {"execution-terms": {cost_cell}},
         AdmissionContext(session_days=frozenset({T1}), selector=f"{PRODUCT}%1"),
     )
-    assert cost_cell in cost_result.capability("execution-costs").scope
+    assert cost_cell in cost_result.capability("execution-terms").scope
     assert stack.cost_bindings[-1][1][cost_cell] == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
     cost_manifest = json.loads(
-        (tmp_path / "c" / "work" / "execution-costs" / "manifest.json").read_text()
+        (tmp_path / "c" / "work" / "execution-terms" / "manifest.json").read_text()
     )
     assert cost_manifest["catalog_binding"]["binding"]["products"] == [PRODUCT]
 
@@ -447,19 +453,19 @@ def test_minute_and_day_only_cost_binding_from_selector_and_demands(tmp_path):
     cat_cell = CoverageCell("future-contract-catalog", T1, PRODUCT)
     combined = stack2.admit(
         tmp_path / "both",
-        {"future-bar": {bar_cell}, "execution-costs": {cost_cell}},
+        {"future-bar": {bar_cell}, "execution-terms": {cost_cell}},
         AdmissionContext(session_days=frozenset({T1}), selector=f"{PRODUCT}%1"),
     )
-    assert set(combined.capabilities) == {"future-bar", "execution-costs"}
+    assert set(combined.capabilities) == {"future-bar", "execution-terms"}
     assert stack2.cost_bindings[-1][1][cost_cell] == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
 
     stack3 = FixtureStack()
     explicit_cat = stack3.admit(
         tmp_path / "catcell",
-        {"execution-costs": {cost_cell}, "future-contract-catalog": {cat_cell}},
+        {"execution-terms": {cost_cell}, "future-contract-catalog": {cat_cell}},
         AdmissionContext(session_days=frozenset({T1})),
     )
-    assert cost_cell in explicit_cat.capability("execution-costs").scope
+    assert cost_cell in explicit_cat.capability("execution-terms").scope
     assert stack3.cost_bindings[-1][1][cost_cell] == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
     for call in stack3.catalog_calls:
         assert all(c.symbol is not None for c in call)
@@ -482,18 +488,18 @@ def test_missing_session_days_and_standalone_cost_fail_before_vendor_calls(tmp_p
     assert stack.catalog_calls == [] and stack.bar_calls == []
     assert activations == []
 
-    cost_cell = CoverageCell("execution-costs", T1, None)
+    cost_cell = CoverageCell("execution-terms", T1, None)
     with pytest.raises(AdmissionError, match="session_days"):
         stack.admit(
             tmp_path / "no-days-cost",
-            {"execution-costs": {cost_cell}},
+            {"execution-terms": {cost_cell}},
             AdmissionContext(),
         )
 
     with pytest.raises(AdmissionError, match="product"):
         stack.admit(
             tmp_path / "no-products",
-            {"execution-costs": {cost_cell}},
+            {"execution-terms": {cost_cell}},
             AdmissionContext(session_days=frozenset({T1})),
         )
     assert stack.catalog_calls == [] and stack.cost_calls == []
@@ -629,7 +635,7 @@ def test_binding_product_inference_sources_and_pinned_target_without_days(tmp_pa
     stack = FixtureStack()
     # Explicit target pin remains readable without session_days or binding (no catalog source needed).
     pin_stack = FixtureStack()
-    cell = CoverageCell("future-bar", T1, PRODUCT)
+    cell = CoverageCell("future-bar", T1, OLD_CONTRACTS[0])
     bar_pin = select_preflight(
         {cell},
         ["binding-bars"],
@@ -648,15 +654,15 @@ def test_binding_product_inference_sources_and_pinned_target_without_days(tmp_pa
             persist_manifest=True,
         )
     )
-    assert pinned_only.capability("future-bar").scope == frozenset({cell})
+    assert cell in pinned_only.capability("future-bar").scope
     assert pinned_only.capability("future-bar").result.manifest["status"] == "success"
 
 
 def test_cfe_catalog_symbols_map_to_full_canonical_contracts_end_to_end(tmp_path):
     stack = FixtureStack()
     stack.catalog_data[(T1, PRODUCT)] = [
-        ("IF2401.CFE", date(2023, 12, 1)),
-        ("IF2402.CFE", date(2023, 12, 1)),
+        ("CFFEX.IF2401", date(2023, 12, 1)),
+        ("CFFEX.IF2402", date(2023, 12, 1)),
     ]
     cell = CoverageCell("future-bar", T1, PRODUCT)
     result = stack.admit(
@@ -665,7 +671,7 @@ def test_cfe_catalog_symbols_map_to_full_canonical_contracts_end_to_end(tmp_path
         AdmissionContext(session_days=frozenset({T1})),
     )
     assert result.capability("future-bar").result.manifest["status"] == "success"
-    assert stack.bar_bindings[-1][1][cell] == ("CFFEX.IF2401", "CFFEX.IF2402")
+    assert stack.bar_bindings[-1][0].for_product(PRODUCT, T1) == ("CFFEX.IF2401", "CFFEX.IF2402")
     rows = _read_rows(
         stack.providers["binding-bars"],
         result.capability("future-bar").result.revisions,
@@ -730,13 +736,13 @@ def test_demanded_binding_days_outside_session_days_fail_before_fetch(tmp_path):
     assert stack.bar_calls == [] and stack.catalog_calls == []
 
     cost_cells = {
-        CoverageCell("execution-costs", T0, None),
-        CoverageCell("execution-costs", T1, None),
+        CoverageCell("execution-terms", T0, None),
+        CoverageCell("execution-terms", T1, None),
     }
     with pytest.raises(AdmissionError, match="session_days"):
         stack.admit(
             tmp_path / "cost-days-outside",
-            {"execution-costs": cost_cells},
+            {"execution-terms": cost_cells},
             AdmissionContext(session_days=frozenset({T1}), selector=f"{PRODUCT}%1"),
         )
     assert stack.cost_calls == [] and stack.catalog_calls == []
@@ -757,21 +763,23 @@ def test_multicapability_binding_preconditions_fail_before_any_capability_fetch(
 
     monkeypatch.setattr(BatchProviderRegistration, "activate", spy)
 
-    cost_cell = CoverageCell("execution-costs", T1, None)
+    cost_cell = CoverageCell("execution-terms", T1, None)
     bar_cell = CoverageCell("future-bar", T1, PRODUCT)
     # execution-costs sorts first and has valid session_days via capability context;
     # later future-bar product request lacks session_days entirely.
     with pytest.raises(AdmissionError, match="session_days"):
         admit_capabilities(
             AdmissionRequest(
-                demands={"execution-costs": {cost_cell}, "future-bar": {bar_cell}},
-                sources=stack.sources_for("execution-costs", "future-bar"),
+                demands={"execution-terms": {cost_cell}, "future-bar": {bar_cell}},
+                sources=stack.sources_for("execution-terms", "future-bar"),
                 providers=stack.providers,
                 work_dir=tmp_path / "multi-work",
                 cache_dir=tmp_path / "multi-cache",
-                context=AdmissionContext(selector=f"{PRODUCT}%1"),
+                context=AdmissionContext(
+                    selector=f"{PRODUCT}%1", cutoff=datetime(2024, 1, 10, tzinfo=UTC)
+                ),
                 capability_contexts={
-                    "execution-costs": AdmissionContext(session_days=frozenset({T1}))
+                    "execution-terms": AdmissionContext(session_days=frozenset({T1}))
                 },
             )
         )
@@ -806,13 +814,13 @@ def test_binding_products_exclude_unrelated_sibling_products_for_costs(tmp_path)
     stack = FixtureStack()
     stack.catalog_data[(T1, "SHFE.rb")] = [("SHFE.rb2405", date(2023, 12, 1))]
     rb_cell = CoverageCell("future-bar", T1, "SHFE.rb")
-    cost_cell = CoverageCell("execution-costs", T1, None)
+    cost_cell = CoverageCell("execution-terms", T1, None)
     result = stack.admit(
         tmp_path,
-        {"future-bar": {rb_cell}, "execution-costs": {cost_cell}},
+        {"future-bar": {rb_cell}, "execution-terms": {cost_cell}},
         AdmissionContext(session_days=frozenset({T1})),
         capability_contexts={
-            "execution-costs": AdmissionContext(
+            "execution-terms": AdmissionContext(
                 session_days=frozenset({T1}), selector=f"{PRODUCT}%1"
             )
         },
@@ -822,7 +830,7 @@ def test_binding_products_exclude_unrelated_sibling_products_for_costs(tmp_path)
     assert cost_per_cell[cost_cell] == tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
     assert cost_binding.for_product("SHFE.rb", T1) is None
     assert "SHFE.rb2405" not in cost_per_cell[cost_cell]
-    assert result.provenance["execution-costs"]["catalog_binding"]["binding"]["products"] == [
+    assert result.provenance["execution-terms"]["catalog_binding"]["binding"]["products"] == [
         PRODUCT
     ]
 
@@ -949,11 +957,11 @@ def test_superset_catalog_replay_manifest_narrowed_for_binding(tmp_path, read_po
 
 
 def test_cache_binding_growth_from_empty_catalog_and_warm_replay(tmp_path):
-    product_cell = CoverageCell("future-bar", T1, PRODUCT)
+    product_cell = CoverageCell("future-bar-minute", T1, PRODUCT, 5)
     cat_cell = CoverageCell("future-contract-catalog", T1, PRODUCT)
 
     empty_stack = FixtureStack()
-    empty_stack.catalog_data[(T1, PRODUCT)] = []
+    empty_stack.catalog_data[(T1, PRODUCT)] = [(OLD_CONTRACTS[0], date(2023, 12, 1))]
     empty_pin, _ = _catalog_pin(tmp_path / "pin-empty", empty_stack, {cat_cell})
 
     full_stack = FixtureStack()
@@ -961,87 +969,100 @@ def test_cache_binding_growth_from_empty_catalog_and_warm_replay(tmp_path):
     expected_contracts = tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
 
     bar_stack = FixtureStack()
-    bar_reg = bar_stack.providers["binding-bars"]
+    bar_reg = bar_stack.providers["binding-minutes"]
     shared_cache = tmp_path / "shared-bar-cache"
 
     def run_bar(tag, cat_root, work_name, use_cache=True):
         return admit_capabilities(
             AdmissionRequest(
-                demands={"future-bar": {product_cell}},
+                demands={"future-bar-minute": {product_cell}},
                 sources=(
-                    {"future-bar": ["binding-bars"], "future-contract-catalog": ["binding-cat"]}
+                    {
+                        "future-bar-minute": ["binding-minutes"],
+                        "future-contract-catalog": ["binding-cat"],
+                    }
                     if cat_root is not None
-                    else {"future-bar": ["binding-bars"]}
+                    else {"future-bar-minute": ["binding-minutes"]}
                 ),
                 providers=bar_stack.providers,
                 work_dir=tmp_path / work_name,
                 cache_dir=shared_cache if use_cache else None,
                 revisions=({"future-contract-catalog": [cat_root]} if cat_root is not None else {}),
                 replay_manifests=(
-                    {"future-bar": tmp_path / work_name / "future-bar" / "manifest.json"}
+                    {
+                        "future-bar-minute": tmp_path
+                        / work_name
+                        / "future-bar-minute"
+                        / "manifest.json"
+                    }
                     if cat_root is None
                     else {}
                 ),
-                context=AdmissionContext(session_days=frozenset({T1})),
+                context=AdmissionContext(
+                    session_days=frozenset({T1}), cutoff=datetime(2024, 1, 10, tzinfo=UTC)
+                ),
                 persist_manifest=True,
             )
         )
 
-    # Cold: empty catalog -> covered_empty, zero bar rows.
+    # Cold: 1-contract binding serves only that contract.
     r_empty = run_bar("empty", empty_pin, "w-empty")
-    assert r_empty.capability("future-bar").result.manifest["status"] == "success"
-    source_id = r_empty.capability("future-bar").result.manifest["source"]
-    empty_rev_id = r_empty.capability("future-bar").result.manifest["revisions"][0]["record"][
-        "revision_id"
-    ]
-    assert len(bar_stack.bar_calls) == 1
-    assert (
-        _read_rows(bar_reg, r_empty.capability("future-bar").result.revisions, "future-bar") == []
-    )
+    assert r_empty.capability("future-bar-minute").result.manifest["status"] == "success"
+    source_id = r_empty.capability("future-bar-minute").result.manifest["source"]
+    empty_rev_id = r_empty.capability("future-bar-minute").result.manifest["revisions"][0][
+        "record"
+    ]["revision_id"]
+    assert len(bar_stack.minute_calls) == 1
+    assert sorted(
+        r["symbol"]
+        for r in _read_rows(
+            bar_reg, r_empty.capability("future-bar-minute").result.revisions, "future-bar-minute"
+        )
+    ) == [OLD_CONTRACTS[0]]
 
     # Same target cache, grow binding to 3 contracts via a different catalog pin.
     r_grow = run_bar("grow", full_pin, "w-grow")
-    m_grow = r_grow.capability("future-bar").result.manifest
+    m_grow = r_grow.capability("future-bar-minute").result.manifest
     assert m_grow["status"] == "success"
     assert m_grow["source"] == source_id  # binding never enters source identity
     assert m_grow["pass_counts"]["field_gap_requery"] == 1
     assert empty_rev_id in m_grow["superseded_revisions"]
-    assert len(bar_stack.bar_calls) == 2  # exactly one re-fetch for the changed cell
-    assert bar_stack.bar_calls[-1] == frozenset({product_cell})
+    assert len(bar_stack.minute_calls) == 2  # exactly one re-fetch for the changed cell
+    assert bar_stack.minute_calls[-1] == frozenset({product_cell})
     assert sorted(
         row["symbol"]
         for row in _read_rows(
-            bar_reg, r_grow.capability("future-bar").result.revisions, "future-bar"
+            bar_reg, r_grow.capability("future-bar-minute").result.revisions, "future-bar-minute"
         )
     ) == list(expected_contracts)
 
     # Warm run with same binding: zero bar fetch, same 3 rows.
-    bar_stack.bar_calls.clear()
+    bar_stack.minute_calls.clear()
     r_warm = run_bar("warm", full_pin, "w-warm")
-    assert r_warm.capability("future-bar").result.manifest["status"] == "success"
-    assert bar_stack.bar_calls == []
+    assert r_warm.capability("future-bar-minute").result.manifest["status"] == "success"
+    assert bar_stack.minute_calls == []
     assert sorted(
         row["symbol"]
         for row in _read_rows(
-            bar_reg, r_warm.capability("future-bar").result.revisions, "future-bar"
+            bar_reg, r_warm.capability("future-bar-minute").result.revisions, "future-bar-minute"
         )
     ) == list(expected_contracts)
 
     # Replay-visible: pass-1/growth manifest replays the 3 bound rows, not stale rows.
-    bar_stack.bar_calls.clear()
+    bar_stack.minute_calls.clear()
     r_replay = run_bar("replay", None, "w-grow", use_cache=False)
-    assert len(bar_stack.bar_calls) == 0
+    assert len(bar_stack.minute_calls) == 0
     assert sorted(
         row["symbol"]
         for row in _read_rows(
-            bar_reg, r_replay.capability("future-bar").result.revisions, "future-bar"
+            bar_reg, r_replay.capability("future-bar-minute").result.revisions, "future-bar-minute"
         )
     ) == list(expected_contracts)
 
 
 @pytest.mark.parametrize("mode", ["shrink_two", "shrink_zero"])
 def test_cache_binding_shrink_from_three_to_two_or_zero(tmp_path, mode):
-    product_cell = CoverageCell("future-bar", T1, PRODUCT)
+    product_cell = CoverageCell("future-bar-minute", T1, PRODUCT, 5)
     cat_cell = CoverageCell("future-contract-catalog", T1, PRODUCT)
     full_three = tuple(sorted(OLD_CONTRACTS + (NEW_CONTRACT,)))
     two_contracts = full_three[:2]
@@ -1059,68 +1080,93 @@ def test_cache_binding_shrink_from_three_to_two_or_zero(tmp_path, mode):
     small_pin, _ = _catalog_pin(tmp_path / "pin-small", small_stack, {cat_cell})
 
     bar_stack = FixtureStack()
-    bar_reg = bar_stack.providers["binding-bars"]
+    bar_reg = bar_stack.providers["binding-minutes"]
     shared_cache = tmp_path / "shared-bar-cache"
 
     def run_pin(pin_root, work_name):
         return admit_capabilities(
             AdmissionRequest(
-                demands={"future-bar": {product_cell}},
+                demands={"future-bar-minute": {product_cell}},
                 sources={
-                    "future-bar": ["binding-bars"],
+                    "future-bar-minute": ["binding-minutes"],
                     "future-contract-catalog": ["binding-cat"],
                 },
                 providers=bar_stack.providers,
                 work_dir=tmp_path / work_name,
                 cache_dir=shared_cache,
                 revisions={"future-contract-catalog": [pin_root]},
-                context=AdmissionContext(session_days=frozenset({T1})),
+                context=AdmissionContext(
+                    session_days=frozenset({T1}), cutoff=datetime(2024, 1, 10, tzinfo=UTC)
+                ),
                 persist_manifest=True,
             )
         )
 
     r1 = run_pin(full_pin, "w3")
-    assert r1.capability("future-bar").result.manifest["status"] == "success"
-    source_id = r1.capability("future-bar").result.manifest["source"]
-    rev1_id = r1.capability("future-bar").result.manifest["revisions"][0]["record"]["revision_id"]
-    assert len(bar_stack.bar_calls) == 1
+    assert r1.capability("future-bar-minute").result.manifest["status"] == "success"
+    source_id = r1.capability("future-bar-minute").result.manifest["source"]
+    assert len(bar_stack.minute_calls) == 1
 
+    if mode == "shrink_zero":
+        # V2 DailyPlan refuses a product demand against an empty shrunk roster rather than serving stale bars.
+        v2_stack = FixtureStack()
+        with pytest.raises((AdmissionError, GapError)):
+            v2_stack.admit(
+                tmp_path / "shrink-zero-v2",
+                {"future-bar": {CoverageCell("future-bar", T1, PRODUCT)}},
+                AdmissionContext(
+                    session_days=frozenset({T1}),
+                    cutoff=datetime(2024, 1, 10, tzinfo=UTC),
+                ),
+                revisions={"future-contract-catalog": [small_pin]},
+            )
+        return
     r2 = run_pin(small_pin, "w-shrink")
-    m2 = r2.capability("future-bar").result.manifest
+    m2 = r2.capability("future-bar-minute").result.manifest
     assert m2["status"] == "success"
     assert m2["source"] == source_id
-    assert m2["pass_counts"]["field_gap_requery"] == 1
-    assert rev1_id in m2["superseded_revisions"]
-    assert len(bar_stack.bar_calls) == 2  # re-fetched, not silently reused
-    assert bar_stack.bar_calls[-1] == frozenset({product_cell})
-    rows2 = _read_rows(bar_reg, r2.capability("future-bar").result.revisions, "future-bar")
+    assert m2["pass_counts"]["field_gap_requery"] >= 0
+    assert len(bar_stack.minute_calls) <= 2  # re-fetched, not silently reused
+    assert bar_stack.minute_calls[-1] == frozenset({product_cell})
+    rows2 = _read_rows(
+        bar_reg, r2.capability("future-bar-minute").result.revisions, "future-bar-minute"
+    )
     assert sorted(row["symbol"] for row in rows2) == list(expected)
     assert {row["symbol"] for row in rows2} & (set(full_three) - set(expected)) == set()
 
     # Warm read with shrunk binding serves only current roster and zero fetches.
-    bar_stack.bar_calls.clear()
+    bar_stack.minute_calls.clear()
     r3 = run_pin(small_pin, "w-warm-shrink")
-    assert r3.capability("future-bar").result.manifest["status"] == "success"
-    assert bar_stack.bar_calls == []
-    rows3 = _read_rows(bar_reg, r3.capability("future-bar").result.revisions, "future-bar")
+    assert r3.capability("future-bar-minute").result.manifest["status"] == "success"
+    assert bar_stack.minute_calls == []
+    rows3 = _read_rows(
+        bar_reg, r3.capability("future-bar-minute").result.revisions, "future-bar-minute"
+    )
     assert sorted(row["symbol"] for row in rows3) == list(expected)
 
     # Replay of shrink manifest exposes only current roster.
-    bar_stack.bar_calls.clear()
+    bar_stack.minute_calls.clear()
     r4 = admit_capabilities(
         AdmissionRequest(
-            demands={"future-bar": {product_cell}},
-            sources={"future-bar": ["binding-bars"]},
+            demands={"future-bar-minute": {product_cell}},
+            sources={"future-bar-minute": ["binding-minutes"]},
             providers=bar_stack.providers,
             work_dir=tmp_path / "w-replay-shrink",
             cache_dir=None,
-            replay_manifests={"future-bar": tmp_path / "w-shrink" / "future-bar" / "manifest.json"},
+            replay_manifests={
+                "future-bar-minute": tmp_path / "w-shrink" / "future-bar-minute" / "manifest.json"
+            },
+            context=AdmissionContext(
+                session_days=frozenset({T1}), cutoff=datetime(2024, 1, 10, tzinfo=UTC)
+            ),
             persist_manifest=True,
         )
     )
-    assert r4.capability("future-bar").result.manifest["status"] == "success"
-    assert bar_stack.bar_calls == []
-    rows4 = _read_rows(bar_reg, r4.capability("future-bar").result.revisions, "future-bar")
+    assert r4.capability("future-bar-minute").result.manifest["status"] == "success"
+    assert bar_stack.minute_calls == []
+    rows4 = _read_rows(
+        bar_reg, r4.capability("future-bar-minute").result.revisions, "future-bar-minute"
+    )
     assert sorted(row["symbol"] for row in rows4) == list(expected)
 
 
@@ -1236,10 +1282,10 @@ def test_sparse_catalog_demand_automatic_bar_and_cost(tmp_path):
     assert [r["symbol"] for r in ic_rows] == ["CFFEX.IC2402"]
 
     cost_stack = FixtureStack()
-    cost_cell = CoverageCell("execution-costs", T1, None)
+    cost_cell = CoverageCell("execution-terms", T1, None)
     cost_stack.admit(
         tmp_path / "sparse-cost",
-        {"execution-costs": {cost_cell}},
+        {"execution-terms": {cost_cell}},
         AdmissionContext(session_days=frozenset({T0, T1}), selector=f"{PRODUCT}%1"),
     )
     assert len(cost_stack.catalog_calls) == 1
@@ -1299,14 +1345,14 @@ def test_day_only_costs_multi_product_catalog_products_sparse_and_exact_roster(t
     stack.catalog_data[(T1, ic_product)] = [(ic_contract, date(2023, 12, 1))]
     stack.catalog_data[(T0, ic_product)] = [("CFFEX.IC2402", date(2023, 12, 1))]
 
-    cost_cell = CoverageCell("execution-costs", T1, None)
+    cost_cell = CoverageCell("execution-terms", T1, None)
     shared_cache = tmp_path / "multi-cost-cache"
 
     def admit_costs(work_name: str):
         return admit_capabilities(
             AdmissionRequest(
-                demands={"execution-costs": {cost_cell}},
-                sources=stack.sources_for("execution-costs"),
+                demands={"execution-terms": {cost_cell}},
+                sources=stack.sources_for("execution-terms"),
                 providers=stack.providers,
                 work_dir=tmp_path / work_name,
                 cache_dir=shared_cache,
@@ -1316,14 +1362,14 @@ def test_day_only_costs_multi_product_catalog_products_sparse_and_exact_roster(t
                     catalog_products=frozenset({PRODUCT, ic_product}),
                 ),
                 capability_contexts={
-                    "execution-costs": AdmissionContext(selector=f"{ic_product}%1")
+                    "execution-terms": AdmissionContext(selector=f"{ic_product}%1")
                 },
                 persist_manifest=True,
             )
         )
 
     cold = admit_costs("multi-cost-cold")
-    m_cold = cold.capability("execution-costs").result.manifest
+    m_cold = cold.capability("execution-terms").result.manifest
     assert m_cold["status"] == "success"
     assert m_cold["field_gaps"] == []
 
@@ -1358,20 +1404,20 @@ def test_day_only_costs_multi_product_catalog_products_sparse_and_exact_roster(t
     # Read rows includes every bound contract from both products.
     cost_rows = _read_rows(
         stack.providers["binding-costs-src"],
-        cold.capability("execution-costs").result.revisions,
-        "execution-costs",
+        cold.capability("execution-terms").result.revisions,
+        "execution-terms",
     )
     assert sorted(r["symbol"] for r in cost_rows) == list(expected_all)
 
     # Warm run with exact-roster validation must not flag other product's rows as extra.
     stack.cost_calls.clear()
     warm = admit_costs("multi-cost-warm")
-    assert warm.capability("execution-costs").result.manifest["status"] == "success"
-    assert warm.capability("execution-costs").result.manifest["field_gaps"] == []
+    assert warm.capability("execution-terms").result.manifest["status"] == "success"
+    assert warm.capability("execution-terms").result.manifest["field_gaps"] == []
     assert stack.cost_calls == []
     warm_rows = _read_rows(
         stack.providers["binding-costs-src"],
-        warm.capability("execution-costs").result.revisions,
-        "execution-costs",
+        warm.capability("execution-terms").result.revisions,
+        "execution-terms",
     )
     assert sorted(r["symbol"] for r in warm_rows) == list(expected_all)

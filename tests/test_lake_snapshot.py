@@ -235,7 +235,7 @@ def make_catalog_lake_export(
     from joseph_dal.row_registration import register_row_provider
     from joseph_dal.schemas import default_registry
 
-    registry = default_registry(futures_v2=True)
+    registry = default_registry()
     schema = registry.for_capability("future-contract-catalog")
     clocks = {CAT_D1: CAT_CLOCK1, CAT_D2: CAT_CLOCK2}
 
@@ -293,7 +293,6 @@ def make_catalog_lake_export(
         providers=providers_map(calendar_provider()) | {source: reg},
         sources={"trading-calendar": ["fixture-cal"]},
         lake_dir=lake_root / "_staging" / (stage_name or source),
-        futures_v2=True,
     )
     rids = {rev["record"]["revision_id"] for ch in doc["chunks"] for rev in ch["revisions"]}
     return LakeExport(doc, {r: CAT_FETCH_AT for r in rids}, "UTC", "fraction", "v1", "identity")

@@ -1,13 +1,15 @@
 # Selecting futures from admitted daily bars
 
-Use `FuturesUniverseFilter(futures_v2=True)` or `activate_filters(["futures"], futures_v2=True)`
-to select from version 2 catalog and daily bar revisions. The default filter continues to consume legacy observations.
+Use `FuturesUniverseFilter()` or `activate_filters(["futures"])`
+to select from version 2 catalog and daily bar revisions. The filter no longer
+requires a schema flag and does not consume legacy `contract-observation` revisions;
+legacy observation replay stays in the original lock environment.
 Use the same configuration for demand and resolution. The previous session comes
 from the trading calendar, including across holidays.
 
 ## Grouped admission
 
-With `AdmissionRequest(futures_v2=True)`, submit product and physical
+With `AdmissionRequest(...)`, submit product and physical
 `future-bar` cells together. Configure the session catalog source and supply
 `AdmissionContext(session_days=..., cutoff=...)`. The host verifies the catalog,
 expands the product and submits the physical union to normal preflight. It checks
@@ -36,7 +38,7 @@ from joseph_dal.daily_selection import DailyBars
 from joseph_dal.futures_universe import FuturesUniverseFilter
 from joseph_dal.universe_filter import union_demands
 
-plugin = FuturesUniverseFilter(futures_v2=True)
+plugin = FuturesUniverseFilter()
 cell = CoverageCell("future-contract-catalog", previous_day, product)
 bars = DailyBars(catalog, cell, cutoff, source)
 selection = plugin.observation_demand(

@@ -21,11 +21,7 @@ DAY = date(2024, 1, 2)
 STAMP = datetime(2024, 1, 2, 7, 0, tzinfo=UTC)
 
 EXPECTED_OPTIONAL = {
-    "future-bar": {
-        "listing_date",
-        "maturity_date",
-        "multiplier",
-        "margin_rate",
+    "execution-terms": {
         "margin_rate_long",
         "margin_rate_short",
         "hedge_margin_rate_long",
@@ -125,7 +121,9 @@ def test_optional_pit_fields_keep_clock_meaning_only():
 
 
 def test_vendor_reported_unset_estimator_metadata_is_not_a_field_gap():
-    schema = default_registry().for_capability("future-bar")
+    from joseph_dal.schemas import CONTRACT_DAY
+
+    schema = CONTRACT_DAY
     row = _future_row()
     assert missing_required_fields(schema, row, schema.fields) == ()
 
@@ -144,7 +142,9 @@ def test_vendor_reported_unset_estimator_metadata_is_not_a_field_gap():
 
 
 def test_optional_absence_survives_persistence_without_gap(tmp_path):
-    schema = default_registry().for_capability("future-bar")
+    from joseph_dal.schemas import CONTRACT_DAY
+
+    schema = CONTRACT_DAY
     spec = _future_spec(schema)
     cell = CoverageCell("future-bar", DAY, "IF2401")
     row = _future_row(listing_date=None, multiplier=None, missing=["listing_date", "multiplier"])

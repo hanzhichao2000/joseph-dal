@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
+from conftest import v1_test_registry
 
 from joseph_dal.batch import _BatchSource, select_preflight
 from joseph_dal.counters import report_transport_attempt
@@ -109,7 +110,7 @@ def _product_registration(fetch, contracts_by_day=None):
         ),
         fetch=fetch,
     )
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=v1_test_registry())
     if contracts_by_day is not None:
         reg.provider.demanded_contracts = contracts_by_day
     return reg
@@ -158,7 +159,7 @@ def test_required_amount_missing_is_a_field_gap_on_cached_preflight(tmp_path):
         lambda row: CoverageCell("future-bar", date.fromisoformat(row["day"]), row["symbol"]),
         fetch,
     )
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=v1_test_registry())
     cell = CoverageCell("future-bar", DAY1, "AAA")
     with pytest.raises(GapError) as caught:
         select_preflight(
@@ -735,7 +736,7 @@ def _product_inner(provider_id, fetch):
         fetch=fetch,
         source_identity="multi-root-source",
     )
-    return register_row_provider(spec, registry=default_registry())
+    return register_row_provider(spec, registry=v1_test_registry())
 
 
 class _TwoRootOuter:
@@ -863,13 +864,17 @@ def make_row(contract, close=10.8, missing=False):
 
 fields = tuple(n for n in CONTRACT_DAY.fields if n not in ("listing_date", "maturity_date", "multiplier") and not n.startswith(("margin_rate", "hedge_margin_rate")))
 
+from joseph_dal.row_provider import SchemaRegistry as _SR
+def _v1reg():
+    return _SR(_schemas={**default_registry()._schemas, "future-bar": CONTRACT_DAY})
+
 def inner_reg(pid, fn):
     spec = RowProviderSpec(
         pid, "future-bar", fields, (),
         lambda row: CoverageCell("future-bar", date.fromisoformat(row["day"]), row["product"]),
         fn, source_identity="multi-root-source",
     )
-    return register_row_provider(spec, registry=default_registry())
+    return register_row_provider(spec, registry=_v1reg())
 
 class Outer:
     provider_id = "multi-root-outer"

@@ -280,6 +280,7 @@ def test_generic_capability_cell_shapes(tmp_path, capability, interval, symbols,
         providers=providers,
         sources={"trading-calendar": ["fixture-cal"]},
         lake_dir=tmp_path / "lake",
+        instrument_kind="etf" if capability == "execution-costs" else None,
     )
     demand = manifest["chunks"][0]["demand"]
     expected_days = {f"2024-01-0{d}" for d in (2, 3, 5)}
@@ -410,6 +411,7 @@ def test_day_only_costs_refuses_symbols_and_minute_requires_interval(tmp_path):
             providers=providers,
             sources=sources,
             lake_dir=tmp_path / "lake",
+            instrument_kind="etf",
         )
     assert costs.calls == [] and minute.calls == []
 

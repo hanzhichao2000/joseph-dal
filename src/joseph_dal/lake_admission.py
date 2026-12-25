@@ -86,7 +86,7 @@ class LakeChecks:
                 "lake requires complete, unmixed snapshot proof and offline sources"
             )
         providers = {}
-        registry = default_registry(futures_v2=request.futures_v2)
+        registry = default_registry()
         for cap, pin in self.pins.items():
             if (
                 len(sources[cap]) != 1
@@ -112,9 +112,7 @@ class LakeChecks:
             ):
                 raise AdmissionError(f"lake reader identity mismatch for {cap}")
             try:
-                fields, interval = snapshot_layout(
-                    pin.root, pin.digest, cap, futures_v2=request.futures_v2
-                )
+                fields, interval = snapshot_layout(pin.root, pin.digest, cap)
                 if spec.fields != fields or any(
                     c.capability_id != cap or c.interval != interval for c in pin.scope
                 ):
@@ -126,7 +124,7 @@ class LakeChecks:
                     capability_id=cap,
                     fields=fields,
                     pit_fields=tuple(f for f in schema.pit_fields if f in fields),
-                    cell_key=partial(snapshot_cell, cap, futures_v2=request.futures_v2),
+                    cell_key=partial(snapshot_cell, cap),
                     fetch=LakeRows(pin.root.resolve(), pin.digest),
                     source_identity=spec.source,
                     transports=("file",),
@@ -164,7 +162,7 @@ class LakeChecks:
             ):
                 raise ValueError("missing or late catalog completeness evidence")
             for row in rows:
-                cell = snapshot_cell(cap, row, futures_v2=self.request.futures_v2)
+                cell = snapshot_cell(cap, row)
                 stamp = _timestamp(cell, row)
                 if cutoff is not None:
                     if stamp > cutoff:

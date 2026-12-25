@@ -30,7 +30,12 @@ from joseph_dal.batch import (
 )
 from joseph_dal.cache_policy import CachePolicy, check_uncached_features, resolve_cache_policy
 from joseph_dal.capability_ids import retired_replacement
-from joseph_dal.contract_binding import ContractBinding, is_canonical_product_name
+from joseph_dal.contract_binding import (
+    ContractBinding,
+    ManifestRef,
+    check_manifest_pin,
+    is_canonical_product_name,
+)
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.daily_selection import DailyPlan, DailyViews, needs_daily_catalog
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
@@ -210,8 +215,18 @@ class AdmissionRequest:
     allow_partial: bool = False
     required_demands: Mapping[str, Iterable[CoverageCell]] | None = None
     persist_manifest: bool = False
-    futures_v2: bool = False
+    manifest: ManifestRef | None = None
     lake_snapshots: Mapping[str, LakePin] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.manifest is not None:
+            pins = (
+                self.revisions,
+                self.replay_manifests,
+                self.lake_snapshots,
+                self.expected_records,
+            )
+            object.__setattr__(self, "manifest", check_manifest_pin(self.manifest, pins))
 
 
 @dataclass(frozen=True)
@@ -1973,10 +1988,14 @@ def validate_admission_config(
     corporate_actions: bool = False,
     authority_capability: str = "future-contract-authority",
     declared: Any | None = None,
-    futures_v2: bool = False,
+    manifest: Any = None,
+    lake_snapshots: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate new admission configuration boundaries before data access."""
-    registry = default_capability_registry(declared=declared, futures_v2=futures_v2)
+    if manifest is not None:
+        pins = (revisions, replay_manifests, lake_snapshots, expected_records)
+        check_manifest_pin(manifest, pins)
+    registry = default_capability_registry(declared=declared)
     authority_capability = registry.validate(authority_capability)
     source_map: dict[str, Sequence[str]] = {}
     for capability, provider_ids in (sources or {}).items():
@@ -2104,10 +2123,10 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     """Admit grouped capability demands through one validation sequence."""
     if not isinstance(request, AdmissionRequest):
         raise TypeError("admission requires an AdmissionRequest")
-    if type(request.futures_v2) is not bool:
-        raise AdmissionError("futures_v2 must be a boolean")
+    if request.manifest is not None:
+        raise AdmissionError("manifest pin replay execution requires unified manifest support")
     declared = _declared_ids(request)
-    registry = default_capability_registry(declared=declared, futures_v2=request.futures_v2)
+    registry = default_capability_registry(declared=declared)
     if not isinstance(request.demands, Mapping) or not request.demands:
         raise AdmissionError("admission requires grouped capability demands")
     if not isinstance(request.sources, Mapping) or not request.sources:
@@ -2215,7 +2234,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     )
     market_pins = (revision_paths.keys() | manifest_raw.keys()) - excluded_market_pins
     if market_pins:
-        missing = sorted(set(validated_sources) - {authority_capability} - market_pins)
+        missing = sorted(set(validated_sources) - excluded_market_pins - market_pins)
         if missing:
             raise AdmissionError(
                 "explicit replay requires pins for all sources and no cache_dir: "
@@ -2409,7 +2428,6 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     validate_request(
                         capability,
                         instrument_kind=context.instrument_kind,
-                        futures_v2=request.futures_v2,
                         version=getattr(
                             registration.capabilities.get(capability), "schema_version", None
                         ),
@@ -2552,13 +2570,10 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         if not explicit_cells:
             continue
         context = _context_for(request, capability)
-        if not needs_daily_catalog(
-            request.futures_v2, capability, explicit_cells
-        ) and not _needs_auto_binding(
+        if not needs_daily_catalog(capability, explicit_cells) and not _needs_auto_binding(
             capability,
             context,
             explicit_cells,
-            futures_v2=request.futures_v2,
             pinned=capability in revision_paths,
             manifest=None if lake.pins else manifest_maps.get(capability),
         ):
@@ -2659,13 +2674,10 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             daily_plan = None
             target_binding = context.contract_binding
             binding_info: dict[str, Any] | None = None
-            if needs_daily_catalog(
-                request.futures_v2, capability, requested
-            ) or _needs_auto_binding(
+            if needs_daily_catalog(capability, requested) or _needs_auto_binding(
                 capability,
                 context,
                 requested,
-                futures_v2=request.futures_v2,
                 pinned=pinned,
                 manifest=None if lake.pins else manifest,
             ):
@@ -2717,7 +2729,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                         ).enabled("authority_receipt"),
                     )
                     binding_cache[cache_key] = (target_binding, binding_info)
-                if request.futures_v2 and capability == "future-bar":
+                if capability == "future-bar":
                     if (
                         context.contract_binding is not None
                         and context.contract_binding != target_binding

@@ -33,7 +33,7 @@ def row(symbol, listing, maturity, oi, volume, close=1.0):
 
 class Catalog:
     source = "test"
-    schema_version = "1"
+    schema_version = "2"
     read_policy = "strict_local"
 
     @staticmethod
@@ -49,7 +49,7 @@ class Catalog:
             datetime.fromisoformat(payload["complete_known_at"]),
         )
         return Coverage(
-            "test", "1", frozenset({cell}), True, complete=True, catalog_completeness=(evidence,)
+            "test", "2", frozenset({cell}), True, complete=True, catalog_completeness=(evidence,)
         )
 
     @staticmethod
@@ -72,8 +72,18 @@ def admitted(path, previous, rows):
     rows = [
         dict(
             r,
+            multiplier=300.0,
+            tick_size=0.2,
             field_known_at={
-                f: r["known_at"] for f in ("symbol", "product", "listing_date", "maturity_date")
+                f: r["known_at"]
+                for f in (
+                    "symbol",
+                    "product",
+                    "listing_date",
+                    "maturity_date",
+                    "multiplier",
+                    "tick_size",
+                )
             },
         )
         for r in rows
@@ -93,11 +103,11 @@ def admitted(path, previous, rows):
     )
     record = RevisionRecord(
         capability_id="future-contract-catalog",
-        schema_version="1",
+        schema_version="2",
         source="test",
         revision_id="catalog",
         content_digest=RevisionRecord.compute_content_digest(
-            "future-contract-catalog", "1", "test", files
+            "future-contract-catalog", "2", "test", files
         ),
         files=files,
     )
@@ -155,9 +165,20 @@ def session_inputs(tmp_path, index, rows, *, calendar=None, catalog=True):
         }
         for r in cells
     ]
-    inputs = {"cutoff": cutoff, "observations": observations_for_rows(path, cells)}
+    from test_futures_universe_admitted_catalog import daily_bars_for
+
+    inputs = {"cutoff": cutoff}
+    cat_res = admitted(path, previous, meta)
+    inputs["daily_bars"] = daily_bars_for(
+        path,
+        cat_res,
+        cells,
+        tag=f"sb{index}",
+        cat_cell=CoverageCell("future-contract-catalog", previous, "CFFEX.IF"),
+        cutoff=cutoff,
+    )
     if catalog:
-        inputs["catalog"] = admitted(path, previous, meta)
+        inputs["catalog"] = cat_res
     if calendar is not None:
         inputs["calendar"] = calendar
     return day, previous, inputs
@@ -166,10 +187,10 @@ def session_inputs(tmp_path, index, rows, *, calendar=None, catalog=True):
 def books(index):
     start = date(2020, 1, 1)
     return [
-        row("A", start, date(2024, 2, 1), 10 + index, 9),
-        row("B", start, date(2024, 3, 1), 30 - 5 * index, 3, 2.0),
-        row("C", start, date(2024, 5, 1), 21, 4, 3.0),
-        row("D", start, date(2025, 3, 1), 5, 2, 4.0),
+        row("CFFEX.IF2401", start, date(2024, 2, 1), 10 + index, 9),
+        row("CFFEX.IF2402", start, date(2024, 3, 1), 30 - 5 * index, 3, 2.0),
+        row("CFFEX.IF2403", start, date(2024, 5, 1), 21, 4, 3.0),
+        row("CFFEX.IF2404", start, date(2025, 3, 1), 5, 2, 4.0),
     ]
 
 
@@ -184,24 +205,24 @@ def resolve_all(sessions, selector, config):
 
 def test_ranking_exposes_order_scores_and_exclusions():
     rows = [
-        row("A", date(2020, 1, 1), date(2024, 1, 5), 50, 9),
-        row("B", date(2020, 1, 1), date(2024, 3, 1), 7, 9),
-        row("C", date(2020, 1, 1), date(2024, 4, 1), 9, 1),
-        row("D", date(2020, 1, 1), date(2024, 5, 1), 20, 9),
+        row("CFFEX.IF2401", date(2020, 1, 1), date(2024, 1, 5), 50, 9),
+        row("CFFEX.IF2402", date(2020, 1, 1), date(2024, 3, 1), 7, 9),
+        row("CFFEX.IF2403", date(2020, 1, 1), date(2024, 4, 1), 9, 1),
+        row("CFFEX.IF2404", date(2020, 1, 1), date(2024, 5, 1), 20, 9),
     ]
     config = {"min_volume": 5, "min_days_before_expiry": 3}
     ranking = rank_candidates(rows, date(2024, 1, 3), "%", 1, config)
-    assert [r["symbol"] for r in ranking.ordered] == ["D", "B"]
+    assert [r["symbol"] for r in ranking.ordered] == ["CFFEX.IF2404", "CFFEX.IF2402"]
     assert ranking.scores == (20, 7)
     assert [(r["symbol"], why) for r, why in ranking.excluded] == [
-        ("A", "min_days_before_expiry"),
-        ("C", "min_volume"),
+        ("CFFEX.IF2401", "min_days_before_expiry"),
+        ("CFFEX.IF2403", "min_volume"),
     ]
     assert select(rows, date(2024, 1, 3), "%", 1, config) is ranking.ordered[0]
     low = rank_candidates(rows, date(2024, 1, 3), "%", 1, {"min_open_interest": 10})
     assert [(r["symbol"], why) for r, why in low.excluded] == [
-        ("B", "min_open_interest"),
-        ("C", "min_open_interest"),
+        ("CFFEX.IF2402", "min_open_interest"),
+        ("CFFEX.IF2403", "min_open_interest"),
     ]
 
 
@@ -218,7 +239,12 @@ def test_five_session_window_lists_candidates(tmp_path):
         assert session["outcome"] == "resolved" and session["rule"] == "%1"
         assert session["cutoff"].hour == 8 and session["input_identities"]
         todays = [c for c in rows["candidates"] if c["day"] == session["day"]]
-        assert [c["contract"] for c in todays] == ["A", "B", "C", "D"]
+        assert [c["contract"] for c in todays] == [
+            "CFFEX.IF2401",
+            "CFFEX.IF2402",
+            "CFFEX.IF2403",
+            "CFFEX.IF2404",
+        ]
         assert sum(c["selected"] for c in todays) == 1
         assert [c["contract"] for c in todays if c["selected"]] == [session["selected"]]
         by_order = sorted(todays, key=lambda c: c["order"])
@@ -226,75 +252,91 @@ def test_five_session_window_lists_candidates(tmp_path):
         assert all(c["excluded_reason"] is None and not c["tied"] for c in todays)
     first = [c for c in rows["candidates"] if c["day"] == DAYS[0]]
     assert [(c["contract"], c["open_interest"], c["score"], c["order"]) for c in first] == [
-        ("A", 10, 10, 3),
-        ("B", 30, 30, 1),
-        ("C", 21, 21, 2),
-        ("D", 5, 5, 4),
+        ("CFFEX.IF2401", 10, 10, 3),
+        ("CFFEX.IF2402", 30, 30, 1),
+        ("CFFEX.IF2403", 21, 21, 2),
+        ("CFFEX.IF2404", 5, 5, 4),
     ]
 
 
 def test_exclusion_reasons(tmp_path):
     start = date(2020, 1, 1)
     rows = [
-        row("A", start, date(2024, 1, 6), 100, 100),
-        row("B", start, date(2024, 2, 20), 100, 1),
-        row("C", start, date(2024, 3, 1), 1, 100),
-        row("D", start, date(2024, 4, 1), 50, 50),
-        row("E", date(2024, 1, 3), date(2024, 5, 1), 50, 50),
+        row("CFFEX.IF2401", start, date(2024, 1, 6), 100, 100),
+        row("CFFEX.IF2402", start, date(2024, 2, 20), 100, 1),
+        row("CFFEX.IF2403", start, date(2024, 3, 1), 1, 100),
+        row("CFFEX.IF2404", start, date(2024, 4, 1), 50, 50),
+        row("CFFEX.IF2405", date(2024, 1, 3), date(2024, 5, 1), 50, 50),
     ]
     config = {"min_volume": 10, "min_open_interest": 10, "min_sessions_before_expiry": 10}
     sessions = [session_inputs(tmp_path, 0, rows, calendar=CALENDAR)]
     explained = FuturesUniverseFilter().explain_window(sessions, "CFFEX.IF%1", "inst", config)
     assert {c.contract: c.excluded_reason for c in explained.candidates} == {
-        "A": "min_sessions_before_expiry",
-        "B": "min_volume",
-        "C": "min_open_interest",
-        "D": None,
-        "E": "inactive_previous_session",
+        "CFFEX.IF2401": "min_sessions_before_expiry",
+        "CFFEX.IF2402": "min_volume",
+        "CFFEX.IF2403": "min_open_interest",
+        "CFFEX.IF2404": None,
+        "CFFEX.IF2405": "inactive_previous_session",
     }
-    assert explained.sessions[0].selected == "D"
+    assert explained.sessions[0].selected == "CFFEX.IF2404"
     assert all(not c.selected for c in explained.candidates if c.excluded_reason)
     days = FuturesUniverseFilter().explain_window(
         sessions, "CFFEX.IF%1", "inst", {"min_days_before_expiry": 5}
     )
-    assert {c.contract: c.excluded_reason for c in days.candidates}["A"] == "min_days_before_expiry"
+    assert {c.contract: c.excluded_reason for c in days.candidates}[
+        "CFFEX.IF2401"
+    ] == "min_days_before_expiry"
 
 
 def test_far_leg_exclusions_and_distance(tmp_path):
     start = date(2020, 1, 1)
     rows = [
-        row("N", start, date(2024, 2, 1), 1, 1),
-        row("G", start, date(2024, 2, 20), 1, 1),
-        row("T", start, date(2024, 4, 1), 1, 1),
-        row("U", start, date(2024, 4, 3), 1, 1),
-        row("X", start, date(2026, 1, 1), 1, 1),
+        row("CFFEX.IF2407", start, date(2024, 2, 1), 1, 1),
+        row("CFFEX.IF2406", start, date(2024, 2, 20), 1, 1),
+        row("CFFEX.IF2408", start, date(2024, 4, 1), 1, 1),
+        row("CFFEX.IF2409", start, date(2024, 4, 3), 1, 1),
+        row("CFFEX.IF2410", start, date(2026, 1, 1), 1, 1),
     ]
     config = {"target_days": 90, "tolerance_days": 5, "min_gap_days": 60}
     sessions = [session_inputs(tmp_path, 0, rows)]
     explained = FuturesUniverseFilter().explain_window(sessions, "CFFEX.IF@2", "inst", config)
     got = {c.contract: c for c in explained.candidates}
-    assert got["N"].excluded_reason == "min_gap_days"
-    assert got["G"].excluded_reason == "min_gap_days"
-    assert got["X"].excluded_reason == "target_range"
-    assert got["T"].selected and got["T"].order == 1 and got["T"].score == 1
-    assert got["U"].order == 2 and got["U"].score == 1 and got["T"].tied and got["U"].tied
-    assert explained.sessions[0].selected == "T"
+    assert got["CFFEX.IF2407"].excluded_reason == "min_gap_days"
+    assert got["CFFEX.IF2406"].excluded_reason == "min_gap_days"
+    assert got["CFFEX.IF2410"].excluded_reason == "target_range"
+    assert (
+        got["CFFEX.IF2408"].selected
+        and got["CFFEX.IF2408"].order == 1
+        and got["CFFEX.IF2408"].score == 1
+    )
+    assert (
+        got["CFFEX.IF2409"].order == 2
+        and got["CFFEX.IF2409"].score == 1
+        and got["CFFEX.IF2408"].tied
+        and got["CFFEX.IF2409"].tied
+    )
+    assert explained.sessions[0].selected == "CFFEX.IF2408"
 
 
 def test_ties_resolve_by_maturity_then_symbol(tmp_path):
     start = date(2020, 1, 1)
     rows = [
-        row("B", start, date(2024, 4, 1), 1, 5, 2.0),
-        row("A", start, date(2024, 3, 1), 1, 10, 1.0),
-        row("C", start, date(2024, 5, 1), 1, 1, 1.0),
+        row("CFFEX.IF2402", start, date(2024, 4, 1), 1, 5, 2.0),
+        row("CFFEX.IF2401", start, date(2024, 3, 1), 1, 10, 1.0),
+        row("CFFEX.IF2403", start, date(2024, 5, 1), 1, 1, 1.0),
     ]
     sessions = [session_inputs(tmp_path, 0, rows)]
     explained = FuturesUniverseFilter().explain_window(sessions, "CFFEX.IF$1", "inst", {})
     got = {c.contract: c for c in explained.candidates}
-    assert explained.sessions[0].selected == "A"
-    assert got["A"].selected and got["A"].tied and got["B"].tied and not got["C"].tied
-    assert [got[k].order for k in "ABC"] == [1, 2, 3]
-    assert resolve_all(sessions, "CFFEX.IF$1", {})[0].contract == "A"
+    assert explained.sessions[0].selected == "CFFEX.IF2401"
+    assert (
+        got["CFFEX.IF2401"].selected
+        and got["CFFEX.IF2401"].tied
+        and got["CFFEX.IF2402"].tied
+        and not got["CFFEX.IF2403"].tied
+    )
+    assert [got[k].order for k in ("CFFEX.IF2401", "CFFEX.IF2402", "CFFEX.IF2403")] == [1, 2, 3]
+    assert resolve_all(sessions, "CFFEX.IF$1", {})[0].contract == "CFFEX.IF2401"
 
 
 def test_invalid_session_reports_resolve_cause_and_others_continue(tmp_path):

@@ -262,20 +262,115 @@ def test_universe_reads_verify_each_revision_once(results, monkeypatch, capabili
     assert checks == [revision]
 
 
-def test_filter_resolves_if_and_nulls_im(results):
+def test_filter_resolves_if_and_nulls_im(tmp_path):
+    import hashlib
+
+    from joseph_api import RevisionFile, RevisionRecord
+    from test_futures_universe_admitted_catalog import daily_bars_for
+
+    from joseph_dal.coverage import CatalogCompleteness, Coverage
+    from joseph_dal.preflight import PreflightResult
+    from joseph_dal.streaming import ScopedRevision
+    from joseph_dal.verify import admit_revision
+
+    def v2cat(name, cell, rows):
+        root = tmp_path / name
+        root.mkdir()
+        data = repr(rows).encode()
+        (root / "data").write_bytes(data)
+        files = (
+            RevisionFile(path="data", size=len(data), digest=hashlib.sha256(data).hexdigest()),
+        )
+        rec = RevisionRecord(
+            capability_id="future-contract-catalog",
+            schema_version="2",
+            source="t-" + name,
+            revision_id=name,
+            content_digest=RevisionRecord.compute_content_digest(
+                "future-contract-catalog", "2", "t-" + name, files
+            ),
+            files=files,
+        )
+        rev = admit_revision(root, rec.to_json(), rec)
+        scope = frozenset({cell})
+
+        class P:
+            def coverage(self, r):
+                return Coverage(
+                    "t-" + name,
+                    "2",
+                    scope,
+                    True,
+                    complete=True,
+                    catalog_completeness=(
+                        CatalogCompleteness(cell, name, rec.content_digest, CLOCK),
+                    ),
+                )
+
+            def iter_events(self, r, cap):
+                for row in rows:
+                    yield cell, CLOCK.astimezone(__import__("datetime").timezone.utc), dict(row)
+
+        return PreflightResult((ScopedRevision(rev, scope, P()),), [], {})
+
+    if_rows = [
+        {
+            "day": PREV,
+            "symbol": s,
+            "product": "CFFEX.IF",
+            "known_at": CLOCK,
+            "listing_date": date(2024, 1, 1),
+            "maturity_date": date(2025, 6, 20),
+            "multiplier": 300.0,
+            "tick_size": 0.2,
+            "field_known_at": {
+                "symbol": CLOCK,
+                "product": CLOCK,
+                "listing_date": CLOCK,
+                "maturity_date": CLOCK,
+            },
+        }
+        for s in ("CFFEX.IF2501", "CFFEX.IF2502")
+    ]
+    im_cell = CoverageCell("future-contract-catalog", PREV, "CFFEX.IM")
+    if_cat = v2cat("ifcat", CAT, if_rows)
+    im_cat = v2cat("imcat", im_cell, [])
+    bars = daily_bars_for(
+        tmp_path,
+        if_cat,
+        [
+            {
+                "symbol": "CFFEX.IF2501",
+                "close": 10.0,
+                "volume": 10.0,
+                "open_interest": 10.0,
+                "known_at": CLOCK,
+            },
+            {
+                "symbol": "CFFEX.IF2502",
+                "close": 10.0,
+                "volume": 20.0,
+                "open_interest": 20.0,
+                "known_at": CLOCK,
+            },
+        ],
+        cat_cell=CAT,
+        cutoff=CUTOFF,
+        tag="uc",
+    )
     plugin = FuturesUniverseFilter()
     config = {"min_open_interest": 0, "min_volume": 0, "min_days_before_expiry": 0}
     outcome = plugin.resolve(
         DAY,
         PREV,
-        {"catalog": results[CAT], "observations": results[OBS], "cutoff": CUTOFF},
+        {"catalog": if_cat, "daily_bars": bars, "cutoff": CUTOFF},
         "CFFEX.IF*1",
-        "strategy-1",
+        "s",
         config,
     )
     assert isinstance(outcome, Resolved) and outcome.contract == "CFFEX.IF2502"
     outcome = plugin.resolve(
-        DAY, PREV, {"catalog": results[EMPTY], "cutoff": CUTOFF}, "CFFEX.IM*1", "strategy-1", config
+        DAY, PREV, {"catalog": im_cat, "cutoff": CUTOFF}, "CFFEX.IM*1", "s", config
     )
     assert isinstance(outcome, NormalNull)
 

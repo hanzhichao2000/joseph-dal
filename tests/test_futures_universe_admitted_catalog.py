@@ -19,7 +19,7 @@ CELL = CoverageCell("future-contract-catalog", PREV, "CFFEX.IF")
 
 class Catalog:
     source = "test"
-    schema_version = "1"
+    schema_version = "2"
     read_policy = "strict_local"
 
     @staticmethod
@@ -33,7 +33,7 @@ class Catalog:
         )
         return Coverage(
             "test",
-            "1",
+            "2",
             frozenset({CELL}),
             True,
             complete=payload["complete"],
@@ -59,13 +59,29 @@ class Catalog:
 def admitted(
     tmp_path, rows, complete, *, add_clocks=True, complete_known_at="2024-01-02T00:00:00+00:00"
 ):
+    norm = []
+    for row in rows:
+        item = dict(row)
+        item.setdefault("multiplier", 300.0)
+        item.setdefault("tick_size", 0.2)
+        norm.append(item)
+    rows = norm
     if add_clocks:
         rows = [
             dict(
                 row,
                 field_known_at={
-                    field: row["known_at"]
-                    for field in ("symbol", "product", "listing_date", "maturity_date")
+                    field: row["field_known_at"][field]
+                    if "field_known_at" in row and field in row["field_known_at"]
+                    else row["known_at"]
+                    for field in (
+                        "symbol",
+                        "product",
+                        "listing_date",
+                        "maturity_date",
+                        "multiplier",
+                        "tick_size",
+                    )
                 },
             )
             for row in rows
@@ -81,11 +97,11 @@ def admitted(
     )
     record = RevisionRecord(
         capability_id="future-contract-catalog",
-        schema_version="1",
+        schema_version="2",
         source="test",
         revision_id=root.name,
         content_digest=RevisionRecord.compute_content_digest(
-            "future-contract-catalog", "1", "test", files
+            "future-contract-catalog", "2", "test", files
         ),
         files=files,
     )
@@ -285,3 +301,104 @@ def test_receipt_records_selection_context(tmp_path):
     assert result.receipt.instance == "i"
     assert result.receipt.rule == "%1"
     assert result.receipt.filters == ()
+
+
+def daily_bars_for(
+    tmp_path,
+    catalog_result,
+    source_rows,
+    *,
+    field_clock=None,
+    omit_clock_fields=(),
+    tag="bars",
+    cat_cell=CELL,
+    cutoff=CUTOFF,
+):
+    """Build a prepared V2 DailyBars input for selector tests."""
+    from joseph_dal.daily_selection import DailyBars
+    from joseph_dal.schemas import CONTRACT_DAY_V2
+    from joseph_dal.universe_filter import DataDemand
+
+    source = "daily-src-" + tag
+    try:
+        bars = DailyBars(catalog_result, cat_cell, cutoff, source)
+    except (ValueError, TypeError, KeyError):
+        return None
+    by_sym = {}
+    for r in source_rows:
+        sym = r["symbol"]
+        by_sym[sym] = r
+        by_sym[
+            sym.replace("IF", "CFFEX.IF") if "." not in sym and not sym.startswith("CFFEX") else sym
+        ] = r
+
+    def admit(missing):
+        import hashlib
+
+        from joseph_api import RevisionFile, RevisionRecord
+
+        from joseph_dal.streaming import ScopedRevision
+        from joseph_dal.verify import admit_revision
+
+        events = []
+        for cell in sorted(missing, key=lambda c: c.symbol or ""):
+            src = by_sym.get(cell.symbol) or by_sym.get(cell.symbol.split(".")[-1], {})
+            stamp = field_clock if field_clock is not None else src.get("known_at", cutoff)
+            if isinstance(stamp, str):
+                stamp = datetime.fromisoformat(stamp)
+            clocks = dict.fromkeys(CONTRACT_DAY_V2.pit_fields, stamp)
+            for fname, fval in (src.get("field_known_at") or {}).items():
+                clocks[fname] = datetime.fromisoformat(fval) if isinstance(fval, str) else fval
+            for omit in omit_clock_fields:
+                clocks.pop(omit, None)
+            row = {
+                "day": cat_cell.day,
+                "symbol": cell.symbol,
+                "product": "CFFEX.IF",
+                "open": 2.0,
+                "high": 3.0,
+                "low": 1.0,
+                "close": src.get("close") if src else 2.0,
+                "volume": src.get("volume") if src else 2.0,
+                "open_interest": src.get("open_interest") if src else 5.0,
+                "settle": src.get("close", 2.0),
+                "amount": 20.0,
+                "field_known_at": clocks,
+            }
+            events.append((cell, row))
+        root = tmp_path / (tag + "-rev")
+        root.mkdir(parents=True, exist_ok=True)
+        data = repr(events).encode()
+        (root / "data").write_bytes(data)
+        files = (
+            RevisionFile(path="data", size=len(data), digest=hashlib.sha256(data).hexdigest()),
+        )
+        record = RevisionRecord(
+            capability_id="future-bar",
+            schema_version="2",
+            source=source,
+            revision_id=root.name,
+            content_digest=RevisionRecord.compute_content_digest("future-bar", "2", source, files),
+            files=files,
+        )
+        rev = admit_revision(root, record.to_json(), record)
+        scope = frozenset(cell for cell, _ in events)
+
+        class Provider:
+            def coverage(self, revision):
+                return Coverage(source, "2", scope, True, complete=True)
+
+            def iter_events(self, revision, capability):
+                for cell, row in events:
+                    yield cell, CUTOFF, dict(row)
+
+        return __import__("joseph_dal.preflight", fromlist=["PreflightResult"]).PreflightResult(
+            (ScopedRevision(rev, scope, Provider()),), [], {}
+        )
+
+    try:
+        if bars._roster:
+            bars.prepare(DataDemand(bars._roster), admit)
+    except (ValueError, TypeError, KeyError):
+        return None
+    return bars

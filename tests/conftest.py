@@ -90,3 +90,20 @@ def lake_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 
 __all__ = ["COVERAGE_START", "LakeConfigurer", "default_lake", "fake_entry_points", "fake_provider"]
+
+
+def v1_test_registry():
+    """Mechanism-only test registry with legacy v1 futures schema shapes."""
+    from joseph_dal.row_provider import SchemaRegistry
+    from joseph_dal.schemas import (
+        CONTRACT_CATALOG,
+        CONTRACT_DAY,
+        CONTRACT_OBSERVATION,
+        default_registry,
+    )
+
+    schemas = dict(default_registry()._schemas)
+    schemas["future-bar"] = CONTRACT_DAY
+    schemas["future-contract-catalog"] = CONTRACT_CATALOG
+    schemas["contract-observation"] = CONTRACT_OBSERVATION
+    return SchemaRegistry(_schemas=schemas)

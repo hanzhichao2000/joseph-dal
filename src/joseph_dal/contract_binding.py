@@ -9,18 +9,62 @@ share the same binding without changing the fetch protocol signature.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
 from hashlib import sha256
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 from joseph_api.symbol_utils import validate_symbol_contract
 
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.exceptions import ConfigError
+
+
+@dataclass(frozen=True)
+class ManifestRef:
+    """External pin for one fixed manifest file and its role references."""
+
+    path: Path
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, (str, Path)) or not str(self.path).strip():
+            raise ConfigError("manifest path must be a non-empty path")
+        path = Path(self.path)
+        if str(path) == ".":
+            raise ConfigError("manifest path must name a manifest file")
+        if (
+            not isinstance(self.sha256, str)
+            or re.fullmatch(r"[0-9a-fA-F]{64}", self.sha256) is None
+        ):
+            raise ConfigError("manifest sha256 must be a 64-character hex digest")
+        object.__setattr__(self, "path", path)
+
+
+def coerce_manifest_ref(value: Any) -> ManifestRef:
+    if isinstance(value, ManifestRef):
+        return value
+    if isinstance(value, Mapping):
+        if set(value) != {"path", "sha256"}:
+            raise ConfigError("manifest requires exactly path and sha256")
+        return ManifestRef(path=value["path"], sha256=value["sha256"])
+    raise ConfigError("manifest must be a ManifestRef or a path/sha256 mapping")
+
+
+def check_manifest_pin(value: Any, pins: tuple[Any, Any, Any, Any]) -> ManifestRef:
+    """Validate one manifest ref and its exclusivity against the four legacy pin slots."""
+    ref = coerce_manifest_ref(value)
+    names = ("revisions", "replay_manifests", "lake_snapshots", "expected_records")
+    mixed = [name for name, item in zip(names, pins, strict=True) if item]
+    if mixed:
+        raise ConfigError("manifest cannot be combined with " + ", ".join(mixed))
+    return ref
 
 
 def is_canonical_product_name(value: Any) -> bool:

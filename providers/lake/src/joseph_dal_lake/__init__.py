@@ -13,17 +13,15 @@ from joseph_dal.schemas import default_registry
 def _factory(capability: str) -> RowProviderFactory:
     name = "lake_" + capability.replace("-", "_")
 
-    def create(*, root: str, pin: str, futures_v2: bool = False) -> RowProviderSpec:
+    def create(*, root: str, pin: str) -> RowProviderSpec:
         if not isinstance(root, str) or not root.strip() or not isinstance(pin, str):
             raise ValueError("lake requires a root and digest")
-        if type(futures_v2) is not bool:
-            raise ValueError("futures_v2 must be boolean")
         path = Path(root).resolve(strict=True)
-        fields, interval = snapshot_layout(path, pin, capability, futures_v2=futures_v2)
-        schema = default_registry(futures_v2=futures_v2).for_capability(capability)
+        fields, interval = snapshot_layout(path, pin, capability)
+        schema = default_registry().for_capability(capability)
 
         def key(row: Row) -> CoverageCell:
-            return snapshot_cell(capability, row, futures_v2=futures_v2)
+            return snapshot_cell(capability, row)
 
         return RowProviderSpec(
             provider_id=name,

@@ -11,14 +11,14 @@ exchange-qualified symbol as its instrument identity and adds no asset-type dime
 <!-- registry-directory:start -->
 | Capability | Version | Fields and point-in-time rules |
 | --- | --- | --- |
-| `contract-observation` | `1` | `open_interest` (known_at), `volume` (known_at), `close` (known_at) |
 | `corporate-action` | `1` | `event_id` (with row), `event_type` (known_at), `publication_date` (known_at), `record_date` (known_at), `ex_date` (known_at), `payment_date` (known_at), `cash_dividend` (known_at), `currency` (known_at), `conversion_ratio` (known_at) |
 | `customized-data` | `local-daily-v2` | `payload` (with row) |
 | `execution-costs` | `1` | `rate` (known_at), `fixed_per_lot` (known_at), `multiplier` (known_at), `close_rate` (known_at), `close_today_rate` (known_at), `close_fixed_per_lot` (known_at), `close_today_fixed_per_lot` (known_at) |
-| `future-bar` | `1` | `product` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at), `open_interest` (known_at), `settle` (known_at), `amount` (known_at), `amount_basis` (with row), `amount_derived_from` (with row), `amount_estimator` (with row), `amount_estimator_version` (with row), `amount_exact` (with row), `listing_date` (known_at), `maturity_date` (known_at), `multiplier` (known_at), `margin_rate` (known_at), `margin_rate_long` (known_at), `margin_rate_short` (known_at), `hedge_margin_rate_long` (known_at), `hedge_margin_rate_short` (known_at) |
+| `execution-terms` | `1` | `effective_from` (known_at), `effective_to` (known_at), `rate` (known_at), `fixed_per_lot` (known_at), `close_rate` (known_at), `close_today_rate` (known_at), `close_fixed_per_lot` (known_at), `close_today_fixed_per_lot` (known_at), `margin_rate_long` (known_at), `margin_rate_short` (known_at), `hedge_margin_rate_long` (known_at), `hedge_margin_rate_short` (known_at) |
+| `future-bar` | `2` | `product` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at), `open_interest` (known_at), `settle` (known_at), `amount` (known_at), `amount_basis` (with row), `amount_derived_from` (with row), `amount_estimator` (with row), `amount_estimator_version` (with row), `amount_exact` (with row) |
 | `future-bar-minute` | `1` | `bar_timestamp` (with row), `instrument` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at) |
 | `future-contract-authority` | `1` | `observed_at` (known_at), `fields` (known_at) |
-| `future-contract-catalog` | `1` | `product` (known_at), `listing_date` (known_at), `maturity_date` (known_at) |
+| `future-contract-catalog` | `2` | `product` (known_at), `listing_date` (known_at), `maturity_date` (known_at), `multiplier` (known_at), `tick_size` (known_at) |
 | `future-member-positions` | `1` | `observed_at` (known_at), `report_at` (known_at), `available_at` (known_at), `availability_evidence_sha256` (known_at), `evidence_sha256` (known_at), `long` (known_at), `short` (known_at) |
 | `futures_open` | `1` | `day` (with row), `subject` (with row), `symbol` (with row), `timestamp` (known_at), `known_at` (known_at), `session_open` (known_at), `tradable` (known_at), `capacity` (known_at), `price` (known_at) |
 | `index-constituents` | `1` | `provider_code` (with row), `membership` (known_at), `weights` (known_at) |
@@ -142,14 +142,41 @@ its reader has no cutoff interface. `spot-bar` remains an independent capability
 close and its availability must be supplied by the provider when known, and consumers must
 not apply the same adjustment twice.
 
-## Opt-in futures schemas
+## Futures schemas, retirement and legacy replay
 
-Use `default_registry(futures_v2=True)` for row registration and pass
-`futures_v2=True` to `default_capability_registry`, `installed_support`,
-`validate_admission_config` and `AdmissionRequest` for the same run. The table above
-describes the default registry. Keep the original registry, reader, source and fixed
-manifest together for legacy replay. A v1 bar or catalog revision cannot fill a v2
-cache gap. Coverage keys remain capability, day, symbol and interval.
+`default_registry()` registers the schemas in the table above directly; there is
+no `futures_v2` boolean switch on `default_registry`, `default_capability_registry`,
+`installed_support`, `validate_admission_config`, `AdmissionRequest` or
+`FuturesUniverseFilter`. Candidate locks use this unified vocabulary; existing
+deployments keep their original dependency lock and default configuration.
+
+`contract-observation` is retired from the current registry and capability
+vocabulary; V2 admission refuses it before fetching and points to `future-bar`
+projection and catalog-derived selection. Legacy futures `execution-costs` rows
+or v1 bar/catalog rows relabelled with a new `schema_version` are refused by
+schema version and field checks. Keep the original lock environment, original
+registry, reader, source and fixed manifest together for legacy replay; V2
+consumption rejects old `schema_version` pins and does not decode them as v2. A
+v1 bar or catalog revision cannot fill a v2 cache gap. Coverage keys remain
+capability, day, symbol and interval. Futures daily terms use `execution-terms`
+and `trading_inputs`; legacy futures `execution-costs` is not the V2 terms path.
+
+Securities daily `execution-costs` remains available for `instrument_kind` in
+`tradable_spot`, `etf` or `index` (declared via
+`AdmissionContext(instrument_kind=...)`) with zero futures catalog binding. A
+missing, ambiguous or `futures` `instrument_kind` for `execution-costs` is
+refused before fetching.
+
+For replay of an externally pinned manifest, `AdmissionRequest(manifest=...)` and
+`validate_admission_config(..., manifest=...)` accept a `ManifestRef(path, sha256)`
+(`joseph_dal.ManifestRef`) or an equivalent mapping with `path` and a 64-hex
+`sha256`. `manifest` cannot be combined with non-empty `revisions`,
+`replay_manifests`, `lake_snapshots` or `expected_records`; invalid shapes or
+such combinations raise `joseph_dal.ConfigError` (a `ValueError`) during config
+validation, before admission. Omitting `manifest` keeps the existing pinning
+rules. Executing `manifest` replay requires unified manifest support and fails
+closed until that reader is enabled; current admission never silently ignores
+a supplied `manifest`.
 
 - `future-bar` v2 retains product, OHLC, volume, open interest, settlement, amount
   and the existing conditional amount evidence. It drops the eight optional v1 fields.

@@ -63,10 +63,10 @@ alone cannot grant an authority exemption.
 
 ## Governed admission
 
-For v2 futures bars and catalogs or v1 execution terms, pass `futures_v2=True`
-to `discover_export_providers`, `export_window` and the offline readers
-`open_export`, `open_revision` and `load_local_readers`. The export CLI accepts
-`--futures-v2` and `--instrument-kind`. When a provider needs a session roster,
+V2 futures bars and catalogs and v1 execution terms are the default schemas in
+`default_registry()`, so `discover_export_providers`, `export_window` and the
+offline readers `open_export`, `open_revision` and `load_local_readers` need no
+schema flag. The export CLI accepts `--instrument-kind`. When a provider needs a session roster,
 pass its admitted `contract_binding` to the Python export function. Use separate
 roots for incompatible export versions.
 
@@ -86,7 +86,6 @@ result = admit_capabilities(AdmissionRequest(
     work_dir=work_dir,
     cache_dir=cache_dir,
     context=AdmissionContext(authority_binding="futures", cutoff=cutoff),
-    futures_v2=True,
     lake_snapshots={"future-bar": LakePin(root, pin, scope)},
 ))
 ```

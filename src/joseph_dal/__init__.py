@@ -27,6 +27,7 @@ from joseph_dal.capability_ids import (
     CORPORATE_ACTION,
     CUSTOMIZED_DATA,
     EXECUTION_COSTS,
+    EXECUTION_TERMS,
     FUTURE_BAR,
     FUTURE_BAR_MINUTE,
     FUTURE_CONTRACT_AUTHORITY,
@@ -41,6 +42,7 @@ from joseph_dal.capability_ids import (
 )
 from joseph_dal.contract_binding import (
     ContractBinding,
+    ManifestRef,
     contract_binding_scope,
     current_contract_binding,
 )
@@ -49,6 +51,7 @@ from joseph_dal.coverage import CoverageCell
 from joseph_dal.daily_inputs import DailyObservation, DailyReport, prepare_daily
 from joseph_dal.demand import DailyInput, DailyPlan, DailyWindow, MarketException, plan_daily
 from joseph_dal.exceptions import (
+    ConfigError,
     DalHostError,
     LiveTransportRefused,
     ProviderDiscoveryError,
@@ -107,6 +110,7 @@ __all__ = [
     "CORPORATE_ACTION",
     "CUSTOMIZED_DATA",
     "EXECUTION_COSTS",
+    "EXECUTION_TERMS",
     "FUTURES_OPEN",
     "FUTURE_BAR",
     "FUTURE_BAR_MINUTE",
@@ -135,6 +139,7 @@ __all__ = [
     "CapabilityDescriptor",
     "CapabilityDescriptorRegistry",
     "CapabilityPolicy",
+    "ConfigError",
     "ContractBinding",
     "CoverageCell",
     "DailyInput",
@@ -150,6 +155,7 @@ __all__ = [
     "LiveTransportRefused",
     "LocalResult",
     "LocalSource",
+    "ManifestRef",
     "MarketException",
     "MemoryPreflight",
     "MemoryRevision",

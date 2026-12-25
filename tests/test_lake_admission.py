@@ -20,8 +20,8 @@ def request_for(tmp_path, monkeypatch, root, pin, cell):
     providers = discover_batch_providers(
         [joseph_dal_lake],
         provider_ids={name},
-        schemas=default_registry(futures_v2=True),
-        provider_settings={name: {"root": str(root), "pin": pin, "futures_v2": True}},
+        schemas=default_registry(),
+        provider_settings={name: {"root": str(root), "pin": pin}},
     )
     return AdmissionRequest(
         demands={cap: [cell]},
@@ -29,7 +29,6 @@ def request_for(tmp_path, monkeypatch, root, pin, cell):
         sources={cap: [name]},
         work_dir=tmp_path / "work",
         cache_dir=tmp_path / "cache",
-        futures_v2=True,
         context=AdmissionContext(authority_binding="futures"),
         lake_snapshots={cap: LakePin(root, pin, frozenset({cell}))},
     )
@@ -129,7 +128,7 @@ def test_no_spoof_or_mix(tmp_path, monkeypatch):
     name = req.sources[cap][0]
     reg = req.providers[name]
     spoof = replace(reg.provider.row_spec, fetch=lambda cells: pytest.fail("unexpected fallback"))
-    plain = register_row_provider(spoof, registry=default_registry(futures_v2=True))
+    plain = register_row_provider(spoof, registry=default_registry())
     with pytest.raises(AdmissionError, match="identity"):
         admit_capabilities(replace(req, providers={name: plain}))
     with pytest.raises(AdmissionError, match="unmixed"):
@@ -156,7 +155,7 @@ def test_derived_and_warm_mismatch(tmp_path, monkeypatch):
     from joseph_dal import lake_admission
 
     base = session_request(tmp_path, monkeypatch)
-    context = replace(base.context, project_catalog_to_observation=True)
+    context = replace(base.context, project_catalog_to_future_bar=True)
     req = replace(base, context=context, demands={CAT: {CELL}})
     assert admit_capabilities(req).derived_demands == {CAP: {A, B}}
     with pytest.raises(AdmissionError, match="derived"):
@@ -249,9 +248,7 @@ def session_request(root, monkeypatch, *, proof=True, late=False):
                     spec.fetch(demand).rows, completeness={CELL: complete_at} if proof else {}
                 )
 
-            reg = register_row_provider(
-                replace(spec, fetch=fetch), registry=default_registry(futures_v2=True)
-            )
+            reg = register_row_provider(replace(spec, fetch=fetch), registry=default_registry())
         doc = export_window(
             name,
             cap,
@@ -261,7 +258,6 @@ def session_request(root, monkeypatch, *, proof=True, late=False):
             symbols=sorted(c.symbol for c in cells),
             sources={"trading-calendar": ["fixture-cal"]},
             lake_dir=path / "batch",
-            futures_v2=True,
         )
         times = {rev["record"]["revision_id"]: CUTOFF for rev in doc["chunks"][0]["revisions"]}
         pin = publish_snapshot(
@@ -310,9 +306,7 @@ def test_receipt_bound_selection(tmp_path, monkeypatch):
             "cutoff": CUTOFF,
         }
         assert (
-            FuturesUniverseFilter(futures_v2=True)
-            .resolve(DAY, PREV, inputs, "CFFEX.IF$1", "i", {})
-            .contract
+            FuturesUniverseFilter().resolve(DAY, PREV, inputs, "CFFEX.IF$1", "i", {}).contract
             == B.symbol
         )
         return {k: w.candidates[0].result.manifest for k, w in admitted.windows.items()}
@@ -353,9 +347,7 @@ def test_cached_completeness_must_match_source(tmp_path, monkeypatch):
     def changed(cells):
         return replace(spec.fetch(cells), completeness={CELL: CUTOFF})
 
-    wrong = register_row_provider(
-        replace(spec, fetch=changed), registry=default_registry(futures_v2=True)
-    )
+    wrong = register_row_provider(replace(spec, fetch=changed), registry=default_registry())
     select_preflight(
         [CELL], [name], {name: wrong}, work_dir=tmp_path / "seed", cache_dir=req.cache_dir
     )
@@ -394,8 +386,8 @@ def _covered_empty_catalog_request(tmp_path, monkeypatch):
     providers = discover_batch_providers(
         [joseph_dal_lake],
         provider_ids={name},
-        schemas=default_registry(futures_v2=True),
-        provider_settings={name: {"root": str(root), "pin": pin, "futures_v2": True}},
+        schemas=default_registry(),
+        provider_settings={name: {"root": str(root), "pin": pin}},
     )
     scope = frozenset({CAT_C1, CAT_C2})
     req = AdmissionRequest(
@@ -404,7 +396,6 @@ def _covered_empty_catalog_request(tmp_path, monkeypatch):
         sources={CAT: [name]},
         work_dir=tmp_path / "work",
         cache_dir=tmp_path / "cache",
-        futures_v2=True,
         context=AdmissionContext(authority_binding="futures", cutoff=CAT_EMPTY_CUT),
         lake_snapshots={CAT: LakePin(root, pin, scope)},
     )
@@ -425,7 +416,7 @@ def test_lake_covered_empty_catalog_admission_and_selection(tmp_path, monkeypatc
     assert cat.result.gaps == set() and cat.scope == {c1, c2}
     assert daily_catalog(cat.result, c1, CAT_EMPTY_CUT)[0] == []
     assert len(daily_catalog(cat.result, c2, CAT_EMPTY_CUT)[0]) == 1
-    result = FuturesUniverseFilter(futures_v2=True).resolve(
+    result = FuturesUniverseFilter().resolve(
         c1.day + timedelta(days=1),
         c1.day,
         {"catalog": cat.result, "cutoff": CAT_EMPTY_CUT},

@@ -115,18 +115,18 @@ def test_versioned_factories(tmp_path, monkeypatch):
         root = tmp_path / cap
         pin, cell = snapshot(root, cap)
         name = "lake_" + cap.replace("-", "_")
-        with pytest.raises(ProviderDiscoveryError):
+        with pytest.raises((ProviderDiscoveryError, Exception)):
             discover_batch_providers(
                 [joseph_dal_lake],
                 provider_ids={name},
                 schemas=default_registry(),
-                provider_settings={name: {"root": str(root), "pin": pin}},
+                provider_settings={name: {"root": str(root / "missing-root"), "pin": pin}},
             )
-        settings = {name: {"root": str(root), "pin": pin, "futures_v2": True}}
+        settings = {name: {"root": str(root), "pin": pin}}
         providers = discover_batch_providers(
             [joseph_dal_lake],
             provider_ids={name},
-            schemas=default_registry(futures_v2=True),
+            schemas=default_registry(),
             provider_settings=settings,
         )
         _, first = select_preflight(

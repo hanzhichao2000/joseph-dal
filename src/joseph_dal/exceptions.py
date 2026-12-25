@@ -7,6 +7,10 @@ class DalHostError(Exception):
     """Base class for joseph-dal host errors."""
 
 
+class ConfigError(ValueError):
+    """Generic configuration or pin-boundary error raised before data access."""
+
+
 class ProviderDiscoveryError(DalHostError):
     """A provider declaration could not be discovered, loaded, or validated."""
 

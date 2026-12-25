@@ -1013,6 +1013,7 @@ def select_preflight(
                         registration.provider.row_covered_empty,
                         registration.provider.row_optional_pit_fields,
                         registration.provider.row_schema_fields,
+                        schema_pit_fields=registration.provider.row_schema_pit_fields,
                     )
                 try:
                     with (

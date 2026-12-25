@@ -122,7 +122,6 @@ def _validate_target(
     sources: Mapping[str, Sequence[str]] | None,
     symbols: Sequence[str] | None,
     interval: int | None,
-    futures_v2: bool,
     instrument_kind: str | None,
 ) -> tuple[Any, tuple[str, ...], list[str]]:
     canonical = CANONICAL_CAPABILITY_IDS.get(capability, capability)
@@ -136,15 +135,12 @@ def _validate_target(
     declaration = registration.capabilities.get(capability)
     if declaration is None:
         raise DalHostError(f"provider {provider_id!r} does not serve capability {capability!r}")
-    if type(futures_v2) is not bool:
-        raise ValueError("futures_v2 must be a boolean")
     validate_request(
         capability,
         instrument_kind=instrument_kind,
-        futures_v2=futures_v2,
         version=declaration.schema_version,
     )
-    descriptor = capability_descriptor(capability, futures_v2=futures_v2)
+    descriptor = capability_descriptor(capability)
     shape = descriptor.demand_shape
     if shape.event_scoped:
         raise DalHostError(
@@ -233,15 +229,13 @@ def export_window(
     interval: int | None = None,
     lake_dir: str | Path | None = None,
     work_dir: Path | None = None,
-    futures_v2: bool = False,
     instrument_kind: str | None = None,
     contract_binding: ContractBinding | None = None,
 ) -> dict[str, Any]:
     """Admit one provider's window into the lake in calendar-month chunks.
 
-    Set ``futures_v2=True`` for v2 bar and catalog providers or execution terms.
+    V2 bar and catalog providers use the registry schemas; execution terms use ``execution-terms``.
     For providers requiring a contract roster, pass the admitted session binding.
-    Use a separate location for each version and the same opt-in on offline readers.
 
     Every revision referenced by a successful chunk receives a durable protection marker
     honored by ``maintain_cache_root`` in any process. The merged manifest is written
@@ -265,7 +259,6 @@ def export_window(
         sources,
         symbols,
         interval,
-        futures_v2,
         instrument_kind,
     )
     effective_location = _location_root(provider_id, provider_settings, default_location)
@@ -294,8 +287,6 @@ def export_window(
             )
             if existing.get(field) != expected
         ]
-        if existing.get("futures_v2", False) is not futures_v2:
-            mismatches.append("futures_v2")
         if mismatches:
             raise DalHostError(
                 f"export manifest request mismatch ({', '.join(mismatches)}): "
@@ -318,8 +309,6 @@ def export_window(
         "expected_chunks": [],
         "chunks": [],
     }
-    if futures_v2:
-        doc["futures_v2"] = True
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     _persist(manifest_path, doc)
 
@@ -528,7 +517,6 @@ def read_export(
 def discover_export_providers(
     names: Iterable[str],
     *,
-    futures_v2: bool = False,
     provider_settings: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, BatchProviderRegistration]:
     wanted = sorted(set(names))
@@ -550,7 +538,7 @@ def discover_export_providers(
     registrations = discover_batch_providers(
         modules,
         provider_ids=set(wanted),
-        schemas=default_registry(futures_v2=True) if futures_v2 else default_registry(),
+        schemas=default_registry(),
         controlled=True,
         provider_settings=provider_settings,
     )
@@ -571,11 +559,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--interval", type=int, help="Bar interval in minutes for minute capabilities"
-    )
-    parser.add_argument(
-        "--futures-v2",
-        action="store_true",
-        help="Use v2 futures bar and catalog schemas and execution terms",
     )
     parser.add_argument("--instrument-kind", choices=("futures", "tradable_spot", "etf", "index"))
     parser.add_argument("--lake-dir", type=Path, help="Default lake location")
@@ -606,8 +589,7 @@ def run(args: argparse.Namespace) -> int:
     if isinstance(cal_sources, (list, tuple)):
         needed.update(s for s in cal_sources if isinstance(s, str))
     options = vars(args)
-    futures_v2 = options.get("futures_v2", False)
-    providers = discover_export_providers(needed, provider_settings=settings, futures_v2=futures_v2)
+    providers = discover_export_providers(needed, provider_settings=settings)
     export_window(
         args.provider,
         args.capability,
@@ -619,7 +601,6 @@ def run(args: argparse.Namespace) -> int:
         symbols=symbols,
         interval=args.interval,
         lake_dir=lake_dir,
-        futures_v2=futures_v2,
         instrument_kind=options.get("instrument_kind"),
     )
     return 0

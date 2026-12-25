@@ -23,11 +23,9 @@ if TYPE_CHECKING:
     from joseph_dal.admission import AdmissionRequest, AdmittedCandidate
 
 
-def needs_daily_catalog(enabled: bool, capability: str, cells: frozenset[CoverageCell]) -> bool:
-    return (
-        enabled
-        and capability == "future-bar"
-        and any(is_canonical_product_name(cell.symbol) for cell in cells)
+def needs_daily_catalog(capability: str, cells: frozenset[CoverageCell]) -> bool:
+    return capability == "future-bar" and any(
+        is_canonical_product_name(cell.symbol) for cell in cells
     )
 
 
