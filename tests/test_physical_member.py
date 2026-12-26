@@ -1,7 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
 
 import joseph_dal_lake
 import pytest
@@ -34,13 +33,62 @@ def _clocked_catalog_row():
     return row
 
 
+def _catalog_snapshot(root, row):
+    from test_export import calendar_provider, providers_map
+    from test_futures_schema import provider
+
+    from joseph_dal.export import export_window
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+    from joseph_dal.row_provider import RowFetchResult
+
+    cap = "future-contract-catalog"
+    full_row = dict(row) | {"subject": "CFFEX.IF"}
+    cell = CoverageCell(cap, DAY, "CFFEX.IF")
+    schema = default_registry().for_capability(cap)
+
+    def fetch(cells):
+        return RowFetchResult([full_row], completeness={cell: STAMP})
+
+    reg = provider(schema, cell, fetch)
+    doc = export_window(
+        reg.provider_id,
+        cap,
+        start=DAY,
+        end=DAY,
+        providers=providers_map(calendar_provider()) | {reg.provider_id: reg},
+        symbols=["CFFEX.IF"],
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=root / "batch",
+    )
+    revision = doc["chunks"][0]["revisions"][0]
+    pin = publish_snapshot(
+        root,
+        [
+            LakeExport(
+                doc,
+                {revision["record"]["revision_id"]: STAMP},
+                "UTC",
+                "fraction",
+                "v1",
+                "identity",
+            )
+        ],
+        [cell],
+        cutover=Cutover("test", cap, None, DAY, reg.provider_id, "later"),
+        parent=None,
+    )
+    return pin, cell
+
+
 def _request(tmp_path: Path):
     roles = {}
     settings = {}
     sources = {}
     for cap in ("future-contract-catalog", "execution-terms"):
         root = tmp_path / cap
-        with patch("test_v2_export.catalog_row", _clocked_catalog_row):
+        if cap == "future-contract-catalog":
+            pin, cell = _catalog_snapshot(root, _clocked_catalog_row())
+        else:
             pin, cell = snapshot(root, cap)
         provider = "lake_" + cap.replace("-", "_")
         roles[cap] = {"root": str(root), "pin": pin, "scope": _cells({cell})}
@@ -412,13 +460,71 @@ def test_member_proof_requires_original_timely_row_clock():
             _proof(member, row, "fixture", "r1", "digest")
 
 
-def test_member_field_clock_cannot_fall_back_to_row_clock():
+def test_member_field_clocks_fall_back_to_row_known_at():
     from test_futures_schema import catalog_row
 
     from joseph_dal.physical_member import _proof
 
-    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", STAMP)
+    fields = ("product", "symbol", "listing_date", "maturity_date", "multiplier", "tick_size")
+    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", STAMP + timedelta(hours=1))
     row = catalog_row()
-    row["field_known_at"] = {"symbol": STAMP}
-    with pytest.raises(ValueError, match="clock missing"):
-        _proof(member, row, "fixture", "r1", "digest")
+    row.pop("field_known_at", None)
+    row.pop("availability", None)
+    proof = _proof(member, row, "fixture", "r1", "digest")
+    assert proof.known_at == STAMP
+    assert dict(proof.field_clocks) == dict.fromkeys(fields, STAMP)
+
+    symbol_clock = STAMP - timedelta(minutes=10)
+    mult_clock = STAMP - timedelta(minutes=5)
+    row["field_known_at"] = {"symbol": symbol_clock.isoformat()}
+    row["availability"] = {"multiplier": mult_clock}
+    mixed = _proof(member, row, "fixture", "r1", "digest")
+    assert mixed.field_clocks["symbol"] == symbol_clock
+    assert mixed.field_clocks["multiplier"] == mult_clock
+    for name in set(fields) - {"symbol", "multiplier"}:
+        assert mixed.field_clocks[name] == STAMP
+
+
+def test_member_proof_end_to_end_with_row_known_at_only_catalog(tmp_path):
+    from test_futures_schema import catalog_row
+
+    def row_only_catalog():
+        return catalog_row() | {"subject": "CFFEX.IF"}
+
+    roles, settings, sources = {}, {}, {}
+    for cap in ("future-contract-catalog", "execution-terms"):
+        root = tmp_path / cap
+        if cap == "future-contract-catalog":
+            pin, cell = _catalog_snapshot(root, row_only_catalog())
+        else:
+            pin, cell = snapshot(root, cap)
+        provider = "lake_" + cap.replace("-", "_")
+        roles[cap] = {"root": str(root), "pin": pin, "scope": _cells({cell})}
+        settings[provider] = {"root": str(root), "pin": pin}
+        sources[cap] = [provider]
+    providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids=set(settings),
+        schemas=default_registry(),
+        provider_settings=settings,
+    )
+    ref = write_bundle_manifest(tmp_path / "bundle-row-clock.json", roles)
+    cutoff = STAMP + timedelta(hours=1)
+    member = PhysicalMemberDemand(DAY, "CFFEX.IF", "CFFEX.IF2401", cutoff)
+    result = admit_capabilities(
+        AdmissionRequest(
+            demands={"execution-terms": {CoverageCell("execution-terms", DAY, None)}},
+            sources=sources,
+            providers=providers,
+            provider_settings=settings,
+            work_dir=tmp_path / "admit-row-clock",
+            cache_dir=tmp_path / "cache-row-clock",
+            manifest=ref,
+            context=AdmissionContext(instrument_kind="futures"),
+            physical_member_demands=(member,),
+        )
+    )
+    proof = result.physical_member_proofs[(DAY, "CFFEX.IF", "CFFEX.IF2401", cutoff)]
+    assert proof.known_at == STAMP
+    assert all(clock == STAMP for clock in proof.field_clocks.values())
+

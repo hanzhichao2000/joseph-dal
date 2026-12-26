@@ -103,18 +103,9 @@ def _proof(
     ):
         raise ValueError("physical member identity mismatch")
     known_at = _clock(row.get("known_at"), "known_at", demand.cutoff)
-    _clocked_fields(dict(row), demand.cutoff, _FIELDS)
-    raw_fields = row.get("field_known_at", {})
-    raw_availability = row.get("availability", {})
-    if not isinstance(raw_fields, Mapping) or not isinstance(raw_availability, Mapping):
-        raise TypeError("physical member field clocks are invalid")
+    effective = _clocked_fields(dict(row), demand.cutoff, _FIELDS)
     clocks = {
-        name: _clock(
-            raw_availability.get(name, raw_fields.get(name)),
-            name,
-            demand.cutoff,
-        )
-        for name in _FIELDS
+        name: _clock(effective["availability"][name], name, demand.cutoff) for name in _FIELDS
     }
     return PhysicalMemberProof(
         demand.day,
