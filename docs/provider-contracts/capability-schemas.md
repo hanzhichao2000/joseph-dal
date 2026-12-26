@@ -161,8 +161,11 @@ not apply the same adjustment twice.
 `default_registry()` registers the schemas in the table above directly; there is
 no `futures_v2` boolean switch on `default_registry`, `default_capability_registry`,
 `installed_support`, `validate_admission_config`, `AdmissionRequest` or
-`FuturesUniverseFilter`. Candidate locks use this unified vocabulary; existing
-deployments keep their original dependency lock and default configuration.
+`FuturesUniverseFilter`. Callers passing the removed `futures_v2` keyword now
+get `TypeError`, and installing from `main` after this change drops v1 futures
+readability (pin the original lock for legacy replay). Candidate locks use this
+unified vocabulary; existing deployments keep their original dependency lock
+and default configuration.
 
 `contract-observation` is retired from the current registry and capability
 vocabulary; V2 admission refuses it before fetching and points to `future-bar`

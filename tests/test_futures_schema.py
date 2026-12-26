@@ -278,6 +278,10 @@ def test_unified_v2_registry_without_boolean_switch():
     assert reg.for_capability("future-bar").schema_version == "2"
     assert reg.for_capability("future-contract-catalog").schema_version == "2"
     assert reg.for_capability("execution-terms").schema_version == "1"
+    with pytest.raises(TypeError):
+        default_registry(futures_v2=True)
+    with pytest.raises(TypeError):
+        installed_support(futures_v2=True)
     assert reg.for_capability("execution-costs") is not None
     assert "contract-observation" not in reg
     with pytest.raises(ValueError, match="future-bar"):
