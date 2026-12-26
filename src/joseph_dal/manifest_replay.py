@@ -491,7 +491,7 @@ def verify_snapshot_role_scopes(
 ) -> None:
     """Verify complete role scope for snapshot pins not already verified by demanded windows."""
     from joseph_dal.admission import AdmissionError
-    from joseph_dal.preflight import GapError
+    from joseph_dal.lake_snapshot import _snapshot_inputs
 
     for cap, pin in lake.pins.items():
         if frozenset(lake.seen.get(cap, ())) == pin.scope:
@@ -499,35 +499,16 @@ def verify_snapshot_role_scopes(
         role = bundle.roles.get(cap)
         if role is None or role.kind != "snapshot":
             continue
-        provider_ids = list(validated_sources[cap])
-        base_dir = Path(request.cache_dir or request.work_dir)
-        roots = snapshot_revisions(
-            cap,
-            pin.scope,
-            provider_ids[0],
-            request.providers,
-            base_dir / "snapshot-revisions" / cap,
-        )
-        try:
-            _selected, result = fixed_preflight(
-                pin.scope,
-                provider_ids,
-                request.providers,
-                work_dir=request.work_dir / cap / "snapshot-scope-verify",
-                cache_dir=None,
-                revisions=roots,
-                manifest=None,
-                persist_manifest=False,
-                provider_settings=request.provider_settings,
-                read_policy="strict_local",
-            )
-        except GapError as exc:
-            raise AdmissionError(f"manifest snapshot role {cap!r} scope incomplete") from exc
-        if result.gaps:
-            raise AdmissionError(f"manifest snapshot role {cap!r} scope incomplete")
         # Demanded cells already passed context-cutoff checks in the admission loop; this pass
-        # proves pin content equality and complete scope, including cells outside demand cutoffs.
-        lake.verify(cap, result, pin.scope, None)
+        # proves pin content integrity and complete scope, including cells outside demand
+        # cutoffs, through the process-wide full-scope value cache.
+        try:
+            _rows, clocks, _covered_empty = _snapshot_inputs(pin.root, pin.digest, pin.scope)
+        except ValueError as exc:
+            raise AdmissionError(f"invalid lake snapshot {cap}: {exc}") from exc
+        if cap == "future-contract-catalog" and set(clocks) != pin.scope:
+            raise AdmissionError(f"manifest snapshot role {cap!r} lacks complete catalog clocks")
+        lake.seen[cap] = set(pin.scope)
 
 
 def finish_lake_scope(

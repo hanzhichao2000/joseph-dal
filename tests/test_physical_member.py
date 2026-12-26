@@ -529,33 +529,61 @@ def test_member_proof_end_to_end_with_row_known_at_only_catalog(tmp_path):
     assert all(clock == STAMP for clock in proof.field_clocks.values())
 
 
-def test_non_demand_catalog_snapshot_role_gets_lake_verify(tmp_path, monkeypatch):
+def test_non_demand_catalog_snapshot_role_gets_direct_full_scope_read(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot, manifest_replay
     from joseph_dal.lake_admission import LakeChecks
 
+    catalog = "future-contract-catalog"
     req, _ = _request(tmp_path)
-    expected = frozenset({CoverageCell("future-contract-catalog", DAY, "CFFEX.IF")})
-    verified: list[tuple[str, frozenset, frozenset]] = []
+    catalog_root = (tmp_path / catalog).resolve()
+    expected = frozenset({CoverageCell(catalog, DAY, "CFFEX.IF")})
+    reads = []
+    real_select = lake_snapshot._select
+
+    def track_select(root, doc, requested):
+        reads.append((root, frozenset(requested)))
+        return real_select(root, doc, requested)
+
+    verified: list[tuple[str, frozenset]] = []
+    materialized: list[tuple[str, frozenset]] = []
+    preflights: list[frozenset] = []
+    real_revisions = manifest_replay.snapshot_revisions
+    real_preflight = manifest_replay.select_preflight
     instances = []
     real_init = LakeChecks.__init__
     real_verify = LakeChecks.verify
+
+    def track_revisions(capability, cells, *args, **kwargs):
+        materialized.append((capability, frozenset(cells)))
+        return real_revisions(capability, cells, *args, **kwargs)
+
+    def track_preflight(*args, **kwargs):
+        preflights.append(frozenset(args[0]))
+        return real_preflight(*args, **kwargs)
 
     def track_init(self, *args, **kwargs):
         real_init(self, *args, **kwargs)
         instances.append(self)
 
     def track_verify(self, cap, result, cells, cutoff):
-        verified.append((cap, frozenset(cells), self.pins[cap].scope))
+        verified.append((cap, frozenset(cells)))
         return real_verify(self, cap, result, cells, cutoff)
 
+    monkeypatch.setattr(lake_snapshot, "_select", track_select)
+    monkeypatch.setattr(manifest_replay, "snapshot_revisions", track_revisions)
+    monkeypatch.setattr(manifest_replay, "select_preflight", track_preflight)
     monkeypatch.setattr(LakeChecks, "__init__", track_init)
     monkeypatch.setattr(LakeChecks, "verify", track_verify)
     result = admit_capabilities(req)
 
-    catalog_calls = [item for item in verified if item[0] == "future-contract-catalog"]
-    assert catalog_calls
-    assert any(cells == expected and pin_scope == expected for _, cells, pin_scope in catalog_calls)
+    # The non-demand catalog pin is read directly at full scope; no demand-window
+    # verification, revision materialization or preflight runs for that role.
+    assert [requested for root, requested in reads if root == catalog_root] == [expected]
+    assert not any(cap == catalog for cap, _ in verified)
+    assert not any(cap == catalog for cap, _ in materialized)
+    assert not any(cell.capability_id == catalog for cells in preflights for cell in cells)
     assert instances
-    pin = instances[0].pins["future-contract-catalog"]
+    pin = instances[0].pins[catalog]
     assert pin.scope == expected
-    assert instances[0].seen["future-contract-catalog"] == expected
-    assert "future-contract-catalog" not in result.windows
+    assert instances[0].seen[catalog] == expected
+    assert catalog not in result.windows
