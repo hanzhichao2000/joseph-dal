@@ -2383,3 +2383,79 @@ def test_manifest_snapshot_role_revisions_survive_workdir_removal_for_replay(tmp
         )
     )
     assert [r["volume"] for r in replay.events("future-bar")] == [10.0]
+
+
+def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_path, monkeypatch):
+    import joseph_dal_lake
+    from test_export import calendar_provider, providers_map
+
+    from joseph_dal.batch import discover_batch_providers
+    from joseph_dal.export import export_window
+    from joseph_dal.lake_admission import LakeChecks
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+
+    lake_root, pin_hex, cell, bar_providers, pid, lday, lstamp = _lake_env(tmp_path)
+    cal_cap = "trading-calendar"
+    cal_cell = CoverageCell(cal_cap, lday, None)
+    late_stamp = lstamp + timedelta(days=2)
+    cal_row = {
+        "day": lday.isoformat(),
+        "symbol": None,
+        "is_trading": True,
+        "timestamp": late_stamp.isoformat(),
+        "known_at": late_stamp.isoformat(),
+    }
+    cal_provider = calendar_provider("cal-fixture", fetch=lambda cells: [cal_row])
+    cal_root = tmp_path / "cal-lake"
+    doc = export_window(
+        cal_provider.provider_id,
+        cal_cap,
+        start=lday,
+        end=lday,
+        providers=providers_map(cal_provider),
+        sources={cal_cap: [cal_provider.provider_id]},
+        lake_dir=cal_root / "batch",
+    )
+    rid = doc["chunks"][0]["revisions"][0]["record"]["revision_id"]
+    cal_pin = publish_snapshot(
+        cal_root,
+        [LakeExport(doc, {rid: late_stamp}, "UTC", "boolean", "v1", "identity")],
+        [cal_cell],
+        cutover=Cutover("test", cal_cap, None, lday, cal_provider.provider_id, "later"),
+        parent=None,
+    )
+    cal_pid = "lake_trading_calendar"
+    cal_providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids={cal_pid},
+        schemas=default_registry(),
+        provider_settings={cal_pid: {"root": str(cal_root), "pin": cal_pin}},
+    )
+    providers = {**bar_providers, **cal_providers}
+    sources = {"future-bar": [pid], cal_cap: [cal_pid]}
+    roles = {
+        "future-bar": _snap_role(lake_root, pin_hex, {cell}),
+        cal_cap: _snap_role(cal_root, cal_pin, {cal_cell}),
+    }
+    ref = _bundle(tmp_path, roles, name="non-demand-cutoff.json")
+    verified = []
+    real_verify = LakeChecks.verify
+
+    def track_verify(self, cap_arg, result, cells, cutoff):
+        verified.append((cap_arg, frozenset(cells), cutoff))
+        return real_verify(self, cap_arg, result, cells, cutoff)
+
+    monkeypatch.setattr(LakeChecks, "verify", track_verify)
+    res = admit_capabilities(
+        _request(
+            tmp_path,
+            "non-demand-cutoff",
+            {"future-bar": {cell}},
+            sources,
+            providers,
+            ref,
+            context=AdmissionContext(cutoff=lstamp + timedelta(hours=1)),
+        )
+    )
+    assert res.capability("future-bar").window.scope == frozenset({cell})
+    assert any(cap_arg == cal_cap and cells == {cal_cell} for cap_arg, cells, _ in verified)

@@ -490,7 +490,7 @@ def verify_snapshot_role_scopes(
     request: Any, bundle: BundleManifestPlan, lake: Any, validated_sources: Any
 ) -> None:
     """Verify complete role scope for snapshot pins not already verified by demanded windows."""
-    from joseph_dal.admission import AdmissionError, _context_for
+    from joseph_dal.admission import AdmissionError
     from joseph_dal.preflight import GapError
 
     for cap, pin in lake.pins.items():
@@ -525,8 +525,9 @@ def verify_snapshot_role_scopes(
             raise AdmissionError(f"manifest snapshot role {cap!r} scope incomplete") from exc
         if result.gaps:
             raise AdmissionError(f"manifest snapshot role {cap!r} scope incomplete")
-        cutoff = _context_for(request, cap).cutoff
-        lake.verify(cap, result, pin.scope, cutoff)
+        # Demanded cells already passed context-cutoff checks in the admission loop; this pass
+        # proves pin content equality and complete scope, including cells outside demand cutoffs.
+        lake.verify(cap, result, pin.scope, None)
 
 
 def finish_lake_scope(
