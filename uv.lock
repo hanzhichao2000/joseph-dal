@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "joseph-dal"
-version = "0.4.3"
+version = "0.4.4"
 source = { editable = "." }
 dependencies = [
     { name = "joseph-api" },
@@ -212,7 +212,7 @@ provides-extras = ["dev", "parquet"]
 
 [[package]]
 name = "joseph-dal-cnequity"
-version = "0.1.5"
+version = "0.1.6"
 source = { editable = "providers/cnequity" }
 dependencies = [
     { name = "joseph-api" },
@@ -229,7 +229,7 @@ requires-dist = [
 
 [[package]]
 name = "joseph-dal-lake"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "providers/lake" }
 dependencies = [
     { name = "joseph-dal", extra = ["parquet"] },
@@ -240,7 +240,7 @@ requires-dist = [{ name = "joseph-dal", extras = ["parquet"], editable = "." }]
 
 [[package]]
 name = "joseph-dal-tiingo"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "providers/tiingo" }
 dependencies = [
     { name = "joseph-dal" },
