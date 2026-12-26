@@ -79,13 +79,13 @@ def fixed_preflight(*args: Any, **kwargs: Any) -> Any:
             cap = next(iter(capabilities))
             spec = getattr(providers[provider_ids[0]].provider, "row_spec", None)
             if spec is not None and spec.evidence_type == "snapshot":
-                work_dir = Path(kwargs["work_dir"])
+                base_dir = Path(kwargs.get("cache_dir") or kwargs["work_dir"])
                 kwargs["revisions"] = snapshot_revisions(
                     cap,
                     requested,
                     provider_ids[0],
                     providers,
-                    work_dir / "snapshot-revisions",
+                    base_dir / "snapshot-revisions" / cap,
                 )
                 kwargs["cache_dir"] = None
                 kwargs["manifest"] = None
@@ -490,7 +490,7 @@ def verify_snapshot_role_scopes(
     request: Any, bundle: BundleManifestPlan, lake: Any, validated_sources: Any
 ) -> None:
     """Verify complete role scope for snapshot pins not already verified by demanded windows."""
-    from joseph_dal.admission import AdmissionError, _context_for
+    from joseph_dal.admission import AdmissionError
     from joseph_dal.preflight import GapError
 
     for cap, pin in lake.pins.items():
@@ -500,20 +500,24 @@ def verify_snapshot_role_scopes(
         if role is None or role.kind != "snapshot":
             continue
         provider_ids = list(validated_sources[cap])
-        work_dir = request.work_dir / cap / "snapshot-scope-verify"
+        base_dir = Path(request.cache_dir or request.work_dir)
         roots = snapshot_revisions(
-            cap, pin.scope, provider_ids[0], request.providers, work_dir / "revisions"
+            cap,
+            pin.scope,
+            provider_ids[0],
+            request.providers,
+            base_dir / "snapshot-revisions" / cap,
         )
         try:
             _selected, result = fixed_preflight(
                 pin.scope,
                 provider_ids,
                 request.providers,
-                work_dir=work_dir / "preflight",
+                work_dir=request.work_dir / cap / "snapshot-scope-verify",
                 cache_dir=None,
                 revisions=roots,
                 manifest=None,
-                persist_manifest=request.persist_manifest,
+                persist_manifest=False,
                 provider_settings=request.provider_settings,
                 read_policy="strict_local",
             )
@@ -521,8 +525,9 @@ def verify_snapshot_role_scopes(
             raise AdmissionError(f"manifest snapshot role {cap!r} scope incomplete") from exc
         if result.gaps:
             raise AdmissionError(f"manifest snapshot role {cap!r} scope incomplete")
-        cutoff = _context_for(request, cap).cutoff
-        lake.verify(cap, result, pin.scope, cutoff)
+        # Demanded cells already passed context-cutoff checks in the admission loop; this pass
+        # proves pin content equality and complete scope, including cells outside demand cutoffs.
+        lake.verify(cap, result, pin.scope, None)
 
 
 def finish_lake_scope(
