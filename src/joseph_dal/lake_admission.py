@@ -114,11 +114,9 @@ class LakeChecks:
 
         if not raw_pins and not snapshot_caps:
             self.pins: dict[str, LakePin] = {}
-            self._full_scope: set[str] = set()
             return
 
         pins: dict[str, LakePin] = {}
-        full_scope: set[str] = set()
         if raw_pins:
             if set(raw_pins) != set(sources) or not snapshot_caps >= set(raw_pins):
                 if set(raw_pins) != set(sources):
@@ -135,7 +133,6 @@ class LakeChecks:
                 if not isinstance(pin.scope, frozenset) or not pin.scope:
                     raise AdmissionError(f"invalid lake pin scope for {cap}")
                 pins[cap] = LakePin(Path(pin.root), pin.digest, pin.scope)
-            full_scope = set(pins)
         else:
             if snapshot_caps != set(sources):
                 raise AdmissionError(
@@ -254,7 +251,6 @@ class LakeChecks:
             self.seen[cap] = set()
 
         self.pins = pins
-        self._full_scope = full_scope
         self.request = request
 
     def provenance_for(self, cap: str) -> dict[str, Any]:
@@ -352,17 +348,11 @@ class LakeChecks:
 
         if not self.pins:
             return
-        explicit_mismatch = any(
-            cap in self._full_scope and self.seen[cap] != pin.scope
-            for cap, pin in self.pins.items()
-        )
-        inferred_missing = any(
-            cap not in self._full_scope and not self.seen.get(cap) for cap in self.pins
-        )
+        scope_mismatch = any(self.seen[cap] != pin.scope for cap, pin in self.pins.items())
         derived_missing = any(
             not cells <= self.seen.get(cap, set())
             for cap, cells in derived.items()
             if cap in self.pins
         )
-        if explicit_mismatch or inferred_missing or derived_missing:
+        if scope_mismatch or derived_missing:
             raise AdmissionError("lake snapshot scope differs from selected or derived demand")

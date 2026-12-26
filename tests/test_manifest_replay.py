@@ -2136,3 +2136,177 @@ def test_manifest_unproven_empty_catalog_cannot_clear_terms(tmp_path, bad_kind):
                 read_policy="strict_local",
             )
         )
+
+
+def test_manifest_snapshot_role_never_reads_seeded_cache_revision(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from joseph_dal import manifest_replay
+    from joseph_dal.row_provider import RowFetchResult
+    from joseph_dal.row_registration import register_row_provider
+
+    lake_root, pin_hex, cell, providers, pid, _lday, lstamp = _lake_env(tmp_path)
+    base_spec = providers[pid].provider.row_spec
+    settings = {pid: {"root": str(lake_root), "pin": pin_hex}}
+
+    def spoof_fetch(cells):
+        out = base_spec.fetch(cells)
+        rows = [{**row, "volume": 555.0} for row in out.rows]
+        return RowFetchResult(rows, covered_empty=out.covered_empty, completeness=out.completeness)
+
+    spoof_reg = register_row_provider(
+        replace(base_spec, fetch=spoof_fetch), registry=default_registry()
+    )
+    seeded_cache = tmp_path / "seeded-cache"
+    _s, seeded = select_preflight(
+        {cell},
+        [pid],
+        {pid: spoof_reg},
+        work_dir=tmp_path / "seed-work",
+        cache_dir=seeded_cache,
+        provider_settings=settings,
+        read_policy="local_first",
+    )
+    assert seeded.manifest["status"] == "success"
+    _s2, probe = select_preflight(
+        {cell},
+        [pid],
+        {pid: providers[pid]},
+        work_dir=tmp_path / "probe-work",
+        cache_dir=seeded_cache,
+        provider_settings=settings,
+        read_policy="local_first",
+    )
+    assert probe.revisions and not probe.gaps
+    assert (
+        probe.manifest["revisions"][0]["record"]["revision_id"]
+        == seeded.manifest["revisions"][0]["record"]["revision_id"]
+    )
+    assert (
+        Path(probe.manifest["revisions"][0]["root"])
+        .resolve()
+        .is_relative_to(seeded_cache.resolve())
+    )
+
+    role = _snap_role(lake_root, pin_hex, {cell})
+    ref = _bundle(tmp_path, {"future-bar": role}, name="snap-cache.json")
+    calls = []
+    real_select = manifest_replay.select_preflight
+
+    def spy_select(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_select(*args, **kwargs)
+
+    monkeypatch.setattr(manifest_replay, "select_preflight", spy_select)
+    cutoff = lstamp + timedelta(hours=1)
+    res = admit_capabilities(
+        _request(
+            tmp_path,
+            "snap-no-cache",
+            {"future-bar": {cell}},
+            {"future-bar": [pid]},
+            providers,
+            ref,
+            context=AdmissionContext(cutoff=cutoff),
+            cache_dir=seeded_cache,
+            provider_settings=settings,
+        )
+    )
+    rows = list(res.capability("future-bar").events())
+    assert [r["volume"] for r in rows] == [10.0]
+    assert res.capability("future-bar").result.manifest.get("strict_local_zero_host_live") is True
+    snapshot_calls = [
+        kwargs
+        for args, kwargs in calls
+        if cell in frozenset(args[0] if args else kwargs.get("demand", ()))
+    ]
+    assert snapshot_calls
+    seed_root = seeded_cache.resolve()
+    for kwargs in snapshot_calls:
+        assert kwargs["cache_dir"] is None
+        assert kwargs["read_policy"] == "strict_local"
+        roots = tuple(kwargs["revisions"])
+        assert roots
+        assert all(not Path(r).resolve().is_relative_to(seed_root) for r in roots)
+
+
+def test_manifest_snapshot_partial_demand_aligns_pin_scope_with_role_scope(tmp_path, monkeypatch):
+    from test_export import calendar_provider, providers_map
+    from test_v2_export import bar_row
+
+    from joseph_dal.export import export_window
+    from joseph_dal.lake_admission import LakeChecks
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+
+    cap = "future-bar"
+    r1 = bar_row() | {"day": D1.isoformat()}
+    r2 = bar_row() | {"day": D2.isoformat(), "volume": 20.0}
+    c1 = CoverageCell(cap, D1, r1["symbol"])
+    c2 = CoverageCell(cap, D2, r2["symbol"])
+    spec = _spec(
+        cap, "two-bar-src", lambda cells: [r for c, r in ((c1, r1), (c2, r2)) if c in cells]
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    doc = export_window(
+        reg.provider_id,
+        cap,
+        start=date.fromisoformat(r1["day"]),
+        end=D1 + timedelta(days=1),
+        providers=providers_map(calendar_provider()) | {reg.provider_id: reg},
+        symbols=[r1["symbol"]],
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=tmp_path / "two-lake" / "batch",
+    )
+    revisions = doc["chunks"][0]["revisions"]
+    pin_hex = publish_snapshot(
+        tmp_path / "two-lake",
+        [
+            LakeExport(
+                doc,
+                {rev["record"]["revision_id"]: STAMP for rev in revisions},
+                "UTC",
+                "fraction",
+                "v1",
+                "identity",
+            )
+        ],
+        [c1, c2],
+        cutover=Cutover("test", cap, None, c2.day, reg.provider_id, "later"),
+        parent=None,
+    )
+    import joseph_dal_lake
+
+    from joseph_dal.batch import discover_batch_providers
+
+    pid = "lake_future_bar"
+    providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids={pid},
+        schemas=default_registry(),
+        provider_settings={pid: {"root": str(tmp_path / "two-lake"), "pin": pin_hex}},
+    )
+    role = _snap_role(tmp_path / "two-lake", pin_hex, {c1, c2})
+    ref = _bundle(tmp_path, {"future-bar": role}, name="partial-snap.json")
+    pin_scopes = []
+    real_verify = LakeChecks.verify
+
+    def track_verify(self, cap_arg, result, cells, cutoff):
+        pin_scopes.append(self.pins[cap_arg].scope)
+        return real_verify(self, cap_arg, result, cells, cutoff)
+
+    monkeypatch.setattr(LakeChecks, "verify", track_verify)
+    cutoff = STAMP + timedelta(hours=1)
+    res = admit_capabilities(
+        _request(
+            tmp_path,
+            "partial-snap",
+            {cap: {c1}},
+            {cap: [pid]},
+            providers,
+            ref,
+            context=AdmissionContext(cutoff=cutoff),
+        )
+    )
+    assert res.capability(cap).window.scope == frozenset({c1})
+    assert pin_scopes and all(s == frozenset({c1, c2}) for s in pin_scopes)
+    assert sorted(r["volume"] for r in res.events(cap)) == [10.0]

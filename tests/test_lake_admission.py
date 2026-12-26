@@ -810,3 +810,42 @@ def test_lake_empty_evidence_is_scoped_to_each_cached_revision(tmp_path, monkeyp
         LakeChecks(req, req.sources).verify(
             CAT, result, frozenset({empty, populated}), req.context.cutoff
         )
+
+
+def test_inferred_lake_pin_finish_requires_exact_scope(tmp_path, monkeypatch):
+    from test_daily_selection_admission import CAT
+
+    from joseph_dal.batch import select_preflight
+
+    req, c1, c2, _pin = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    name = req.sources[CAT][0]
+    inferred_req = replace(req, lake_snapshots={})
+    checks = LakeChecks(inferred_req, inferred_req.sources)
+    scope = frozenset({c1, c2})
+    assert checks.pins[CAT].scope == scope
+
+    _, partial = select_preflight(
+        {c1},
+        [name],
+        req.providers,
+        work_dir=tmp_path / "partial-work",
+        cache_dir=tmp_path / "partial-cache",
+        read_policy="local_first",
+    )
+    checks.verify(CAT, partial, frozenset({c1}), req.context.cutoff)
+    assert checks.seen[CAT] == {c1}
+    with pytest.raises(AdmissionError, match="lake snapshot scope differs"):
+        checks.finish({})
+    with pytest.raises(AdmissionError, match="lake snapshot scope differs"):
+        checks.finish({CAT: frozenset({c1})})
+
+    _, full = select_preflight(
+        scope,
+        [name],
+        req.providers,
+        work_dir=tmp_path / "full-work",
+        cache_dir=tmp_path / "full-cache",
+        read_policy="local_first",
+    )
+    checks.verify(CAT, full, scope, req.context.cutoff)
+    checks.finish({})

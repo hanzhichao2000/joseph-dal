@@ -528,3 +528,34 @@ def test_member_proof_end_to_end_with_row_known_at_only_catalog(tmp_path):
     assert proof.known_at == STAMP
     assert all(clock == STAMP for clock in proof.field_clocks.values())
 
+
+def test_non_demand_catalog_snapshot_role_gets_lake_verify(tmp_path, monkeypatch):
+    from joseph_dal.lake_admission import LakeChecks
+
+    req, _ = _request(tmp_path)
+    expected = frozenset({CoverageCell("future-contract-catalog", DAY, "CFFEX.IF")})
+    verified: list[tuple[str, frozenset, frozenset]] = []
+    instances = []
+    real_init = LakeChecks.__init__
+    real_verify = LakeChecks.verify
+
+    def track_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        instances.append(self)
+
+    def track_verify(self, cap, result, cells, cutoff):
+        verified.append((cap, frozenset(cells), self.pins[cap].scope))
+        return real_verify(self, cap, result, cells, cutoff)
+
+    monkeypatch.setattr(LakeChecks, "__init__", track_init)
+    monkeypatch.setattr(LakeChecks, "verify", track_verify)
+    result = admit_capabilities(req)
+
+    catalog_calls = [item for item in verified if item[0] == "future-contract-catalog"]
+    assert catalog_calls
+    assert any(cells == expected and pin_scope == expected for _, cells, pin_scope in catalog_calls)
+    assert instances
+    pin = instances[0].pins["future-contract-catalog"]
+    assert pin.scope == expected
+    assert instances[0].seen["future-contract-catalog"] == expected
+    assert "future-contract-catalog" not in result.windows

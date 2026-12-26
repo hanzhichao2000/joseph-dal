@@ -2989,8 +2989,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 f"insufficient coverage for capability {canonical!r}: "
                 f"{len(missing_required)} missing cells"
             ) from GapError(missing_required)
-    keep = {k: v for k, v in derived_demands.items() if k in lake.pins}
-    lake.finish(derived_demands if bundle is None else keep)
+    m.finish_lake_scope(request, bundle, lake, derived_demands, validated_sources)
     return AdmissionResult(
         capabilities=capabilities,
         windows=windows,

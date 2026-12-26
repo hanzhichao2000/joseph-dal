@@ -71,6 +71,25 @@ def declared_fixed(providers: Any, provider_ids: Any) -> bool:
 def fixed_preflight(*args: Any, **kwargs: Any) -> Any:
     """Run inner source preflight with ambient and explicit row-trimming binding cleared."""
     kwargs.pop("contract_binding", None)
+    if not kwargs.get("revisions") and kwargs.get("manifest") is None:
+        requested = frozenset(args[0])
+        capabilities = {c.capability_id for c in requested}
+        provider_ids, providers = args[1], args[2]
+        if len(capabilities) == 1 and len(provider_ids) == 1:
+            cap = next(iter(capabilities))
+            spec = getattr(providers[provider_ids[0]].provider, "row_spec", None)
+            if spec is not None and spec.evidence_type == "snapshot":
+                work_dir = Path(kwargs["work_dir"])
+                kwargs["revisions"] = snapshot_revisions(
+                    cap,
+                    requested,
+                    provider_ids[0],
+                    providers,
+                    work_dir / "snapshot-revisions",
+                )
+                kwargs["cache_dir"] = None
+                kwargs["manifest"] = None
+                kwargs["read_policy"] = "strict_local"
     with contract_binding_scope(None):
         return select_preflight(*args, contract_binding=None, **kwargs)
 
@@ -400,16 +419,7 @@ def bundle_lake_checks(
     for role_key, role in bundle.roles.items():
         if role.kind != "snapshot":
             continue
-        cells = next(
-            (
-                frozenset(v)
-                for k, v in request.demands.items()
-                if isinstance(k, str) and registry.validate(k) == role_key
-            ),
-            frozenset(),
-        )
-        if cells:
-            pins[role_key] = LakePin(role.lake_pin.root, role.lake_pin.digest, cells)
+        pins[role_key] = LakePin(role.lake_pin.root, role.lake_pin.digest, role.covered)
     lake_req = replace(
         request,
         context=_without_binding(request.context),
@@ -458,10 +468,75 @@ def _verified_empty_catalog_cell(
         raise AdmissionError(f"manifest empty catalog cell for {product} on {day} carries rows")
 
 
-def AdmissionError(*args: Any) -> Exception:
+def snapshot_revisions(
+    capability: str,
+    cells: frozenset[CoverageCell],
+    provider_id: str,
+    providers: Mapping[str, Any],
+    target_dir: Path,
+) -> tuple[Path, ...]:
+    """Materialize pinned LakeRows fetches into fresh revision directories without cache lookup."""
     from joseph_dal.admission import AdmissionError
 
-    return AdmissionError(*args)
+    provider: Any = providers[provider_id].activate("local_first")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    roots = tuple(provider.acquire(cells, target_dir=target_dir))
+    if not roots:
+        raise AdmissionError(f"manifest snapshot role {capability!r} produced no revisions")
+    return roots
+
+
+def verify_snapshot_role_scopes(
+    request: Any, bundle: BundleManifestPlan, lake: Any, validated_sources: Any
+) -> None:
+    """Verify complete role scope for snapshot pins not already verified by demanded windows."""
+    from joseph_dal.admission import AdmissionError, _context_for
+    from joseph_dal.preflight import GapError
+
+    for cap, pin in lake.pins.items():
+        if frozenset(lake.seen.get(cap, ())) == pin.scope:
+            continue
+        role = bundle.roles.get(cap)
+        if role is None or role.kind != "snapshot":
+            continue
+        provider_ids = list(validated_sources[cap])
+        work_dir = request.work_dir / cap / "snapshot-scope-verify"
+        roots = snapshot_revisions(
+            cap, pin.scope, provider_ids[0], request.providers, work_dir / "revisions"
+        )
+        try:
+            _selected, result = fixed_preflight(
+                pin.scope,
+                provider_ids,
+                request.providers,
+                work_dir=work_dir / "preflight",
+                cache_dir=None,
+                revisions=roots,
+                manifest=None,
+                persist_manifest=request.persist_manifest,
+                provider_settings=request.provider_settings,
+                read_policy="strict_local",
+            )
+        except GapError as exc:
+            raise AdmissionError(f"manifest snapshot role {cap!r} scope incomplete") from exc
+        if result.gaps:
+            raise AdmissionError(f"manifest snapshot role {cap!r} scope incomplete")
+        cutoff = _context_for(request, cap).cutoff
+        lake.verify(cap, result, pin.scope, cutoff)
+
+
+def finish_lake_scope(
+    request: Any,
+    bundle: BundleManifestPlan | None,
+    lake: Any,
+    derived_demands: Mapping[str, frozenset[CoverageCell]],
+    validated_sources: Any,
+) -> None:
+    """Verify remaining manifest snapshot role scopes and close lake scope checks."""
+    if bundle is not None and lake.pins:
+        verify_snapshot_role_scopes(request, bundle, lake, validated_sources)
+    keep = {k: v for k, v in derived_demands.items() if k in lake.pins}
+    lake.finish(derived_demands if bundle is None else keep)
 
 
 def manifest_terms_context(
