@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-dal-cnequity"
-version = "0.1.6"
+version = "0.1.7"
 description = "cnequity provider plugin for joseph-dal: lake exports become pinned revisions."
 requires-python = ">=3.11"
 dependencies = ["joseph-dal", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.2", "pyarrow>=17"]
