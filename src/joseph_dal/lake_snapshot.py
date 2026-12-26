@@ -7,12 +7,14 @@ import fcntl
 import json
 import os
 import re
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -22,11 +24,11 @@ from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.export import _demand_from_json
 from joseph_dal.file_reader import _document, open_export
-from joseph_dal.partitioned import read_partition_manifest
+from joseph_dal.partitioned import _isolate_payload, read_partition_manifest
 from joseph_dal.preflight import _cells
 from joseph_dal.row_store import COMPLETENESS_PATH, _pack
 from joseph_dal.schemas import capability_descriptor, default_registry
-from joseph_dal.verify import AdmittedRevision, admit_receipt_file
+from joseph_dal.verify import AdmittedRevision, _signature, admit_receipt_file
 
 _PROVENANCE = {"data_provider", "source_revision", "fetched_at"}
 
@@ -416,13 +418,139 @@ def read_snapshot(root: Path, pin: str, demand: Iterable[CoverageCell]) -> list[
     return snapshot_inputs(root, pin, demand)[0]
 
 
+@dataclass(frozen=True)
+class _PureSnapshot:
+    rows: list[dict[str, Any]]
+    clocks: dict[CoverageCell, datetime]
+    empty: frozenset[CoverageCell]
+    scope: frozenset[CoverageCell]
+    identities: tuple[tuple[Path, tuple[int, ...]], ...]
+
+
+_PURE_CACHE_CAPACITY = 32
+_PURE_CACHE_LOCK = Lock()
+_PURE_CACHE: OrderedDict[tuple[Path, str, str, str], _PureSnapshot] = OrderedDict()
+
+
+def _clear_snapshot_pure_cache() -> None:
+    with _PURE_CACHE_LOCK:
+        _PURE_CACHE.clear()
+
+
+def _pure_cache_key(
+    root: Path, pin: str, requested: frozenset[CoverageCell]
+) -> tuple[Path, str, str, str] | None:
+    capabilities = {cell.capability_id for cell in requested}
+    if len(capabilities) != 1:
+        return None
+    capability_id = next(iter(capabilities))
+    try:
+        schema_version = default_registry().for_capability(capability_id).schema_version
+    except ValueError:
+        return None
+    return root, pin, capability_id, schema_version
+
+
+def _identity(path: Path, directory: bool = False) -> tuple[int, ...]:
+    # Directories carry no times: publishing another pin rewrites them.
+    signature = _signature(os.stat(path, follow_symlinks=False))
+    return signature[:3] if directory else signature
+
+
+def _snapshot_identities(
+    root: Path, pin: str, doc: dict[str, Any]
+) -> tuple[tuple[Path, tuple[int, ...]], ...]:
+    files = [root / f"{pin}.json"]
+    for batch in doc["batches"]:
+        for chunk in batch["manifest"]["chunks"]:
+            for rev in chunk["revisions"]:
+                base = root / _object(rev["record"])
+                files += [base / "receipt.json", base / "acquisition.txt"]
+                files += [base / entry["path"] for entry in rev["record"]["files"]]
+    directories = {root}
+    for path in files:
+        parent = path.parent
+        while parent not in directories:
+            directories.add(parent)
+            parent = parent.parent
+    identities = [(path, _identity(path, True)) for path in sorted(directories)]
+    identities += [(path, _identity(path)) for path in dict.fromkeys(files)]
+    return tuple(identities)
+
+
+def _changed_identity(identities: tuple[tuple[Path, tuple[int, ...]], ...]) -> Path | None:
+    for path, expected in identities:
+        try:
+            found = _identity(path, directory=len(expected) == 3)
+        except OSError:
+            return path
+        if found != expected:
+            return path
+    return None
+
+
+def _cached_snapshot(
+    key: tuple[Path, str, str, str] | None, requested: frozenset[CoverageCell]
+) -> _PureSnapshot | None:
+    if key is None:
+        return None
+    with _PURE_CACHE_LOCK:
+        entry = _PURE_CACHE.get(key)
+        if entry is None:
+            return None
+        _PURE_CACHE.move_to_end(key)
+    if requested != entry.scope:
+        return None
+    changed = _changed_identity(entry.identities)
+    if changed is None:
+        return entry
+    with _PURE_CACHE_LOCK:
+        if _PURE_CACHE.get(key) is entry:
+            del _PURE_CACHE[key]
+    raise ValueError(f"snapshot file changed since verification: {changed}")
+
+
+def _cache_snapshot(
+    key: tuple[Path, str, str, str],
+    identities: tuple[tuple[Path, tuple[int, ...]], ...],
+    scope: frozenset[CoverageCell],
+    rows: list[dict[str, Any]],
+    clocks: dict[CoverageCell, datetime],
+    empty: frozenset[CoverageCell],
+) -> None:
+    with _PURE_CACHE_LOCK:
+        _PURE_CACHE[key] = _PureSnapshot(rows, clocks, empty, scope, identities)
+        _PURE_CACHE.move_to_end(key)
+        while len(_PURE_CACHE) > _PURE_CACHE_CAPACITY:
+            _PURE_CACHE.popitem(last=False)
+
+
 def _snapshot_inputs(
     root: Path, pin: str, demand: Iterable[CoverageCell]
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     root = root.resolve()
     requested = frozenset(demand)
     try:
-        return _select(root, _load(root, pin), requested)
+        key = _pure_cache_key(root, pin, requested)
+        cached = _cached_snapshot(key, requested)
+        if cached is not None:
+            return [_isolate_payload(row) for row in cached.rows], dict(cached.clocks), cached.empty
+        manifest_path = _inside(root, root / f"{_pin(pin)}.json")
+        manifest = _identity(manifest_path) if key is not None else None
+        doc = _load(root, pin)
+        identities = None
+        if manifest is not None and requested == _demand_from_json(doc["scope"]):
+            identities = _snapshot_identities(root, pin, doc)
+        rows, clocks, empty = _select(root, doc, requested)
+        if identities is not None:
+            if (
+                _snapshot_identities(root, pin, doc) != identities
+                or _identity(manifest_path) != manifest
+            ):
+                raise ValueError("snapshot files changed while loading")
+            assert key is not None
+            _cache_snapshot(key, identities, requested, rows, clocks, empty)
+        return [_isolate_payload(row) for row in rows], dict(clocks), empty
     except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise ValueError(f"invalid snapshot {pin} for {_cells(requested)[:3]}: {exc}") from exc
 

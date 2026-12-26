@@ -2389,6 +2389,7 @@ def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_
     import joseph_dal_lake
     from test_export import calendar_provider, providers_map
 
+    from joseph_dal import lake_snapshot
     from joseph_dal.batch import discover_batch_providers
     from joseph_dal.export import export_window
     from joseph_dal.lake_admission import LakeChecks
@@ -2438,6 +2439,13 @@ def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_
         cal_cap: _snap_role(cal_root, cal_pin, {cal_cell}),
     }
     ref = _bundle(tmp_path, roles, name="non-demand-cutoff.json")
+    reads = []
+    real_select = lake_snapshot._select
+
+    def track_select(root, doc, requested):
+        reads.append((root, frozenset(requested)))
+        return real_select(root, doc, requested)
+
     verified = []
     real_verify = LakeChecks.verify
 
@@ -2445,6 +2453,7 @@ def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_
         verified.append((cap_arg, frozenset(cells), cutoff))
         return real_verify(self, cap_arg, result, cells, cutoff)
 
+    monkeypatch.setattr(lake_snapshot, "_select", track_select)
     monkeypatch.setattr(LakeChecks, "verify", track_verify)
     res = admit_capabilities(
         _request(
@@ -2458,4 +2467,203 @@ def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_
         )
     )
     assert res.capability("future-bar").window.scope == frozenset({cell})
-    assert any(cap_arg == cal_cap and cells == {cal_cell} for cap_arg, cells, _ in verified)
+    # The late calendar row lies beyond the bar demand cutoff; the non-demand pin is read
+    # directly at full scope instead of passing through a demand-window verification.
+    cal_reads = [requested for root, requested in reads if root == cal_root.resolve()]
+    assert cal_reads == [frozenset({cal_cell})]
+    assert not any(cap_arg == cal_cap for cap_arg, _, _ in verified)
+    assert any(cap_arg == "future-bar" and cells == {cell} for cap_arg, cells, _ in verified)
+
+
+def _two_cell_lake(tmp_path):
+    """Publish one two-cell future-bar pin so every strict-subset demand leaves remaining scope."""
+    import joseph_dal_lake
+    from test_export import calendar_provider, providers_map
+    from test_v2_export import bar_row
+
+    from joseph_dal.batch import discover_batch_providers
+    from joseph_dal.export import export_window
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+
+    cap = "future-bar"
+    r1 = bar_row() | {"day": D1.isoformat()}
+    r2 = bar_row() | {"day": D2.isoformat(), "volume": 20.0}
+    c1 = CoverageCell(cap, D1, r1["symbol"])
+    c2 = CoverageCell(cap, D2, r2["symbol"])
+    reg = register_row_provider(
+        _spec(cap, "two-bar-src", lambda cells: [r for c, r in ((c1, r1), (c2, r2)) if c in cells]),
+        registry=default_registry(),
+    )
+    doc = export_window(
+        reg.provider_id,
+        cap,
+        start=D1,
+        end=D2,
+        providers=providers_map(calendar_provider()) | {reg.provider_id: reg},
+        symbols=[r1["symbol"]],
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=tmp_path / "two-lake" / "batch",
+    )
+    revisions = doc["chunks"][0]["revisions"]
+    pin_hex = publish_snapshot(
+        tmp_path / "two-lake",
+        [
+            LakeExport(
+                doc,
+                {rev["record"]["revision_id"]: STAMP for rev in revisions},
+                "UTC",
+                "fraction",
+                "v1",
+                "identity",
+            )
+        ],
+        [c1, c2],
+        cutover=Cutover("test", cap, None, c2.day, reg.provider_id, "later"),
+        parent=None,
+    )
+    pid = "lake_future_bar"
+    providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids={pid},
+        schemas=default_registry(),
+        provider_settings={pid: {"root": str(tmp_path / "two-lake"), "pin": pin_hex}},
+    )
+    return tmp_path / "two-lake", pin_hex, c1, c2, providers, pid
+
+
+def test_manifest_remaining_scope_reads_full_scope_once_without_materialization(
+    tmp_path, monkeypatch
+):
+    from test_futures_schema import STAMP as ROW_STAMP
+
+    from joseph_dal import lake_snapshot, manifest_replay
+    from joseph_dal.lake_admission import LakeChecks
+    from joseph_dal.lake_snapshot import _clear_snapshot_pure_cache
+
+    cap = "future-bar"
+    lake_root, pin_hex, c1, c2, providers, pid = _two_cell_lake(tmp_path)
+    pin_scope = frozenset({c1, c2})
+    ref = _bundle(tmp_path, {cap: _snap_role(lake_root, pin_hex, pin_scope)}, name="remaining.json")
+    _clear_snapshot_pure_cache()
+    selects = []
+    real_select = lake_snapshot._select
+
+    def spy_select(root, doc, requested):
+        selects.append(frozenset(requested))
+        return real_select(root, doc, requested)
+
+    materialized = []
+    real_revisions = manifest_replay.snapshot_revisions
+
+    def spy_revisions(capability, cells, *args, **kwargs):
+        materialized.append(frozenset(cells))
+        return real_revisions(capability, cells, *args, **kwargs)
+
+    preflights = []
+    real_preflight = manifest_replay.select_preflight
+
+    def spy_preflight(*args, **kwargs):
+        preflights.append(frozenset(args[0]))
+        return real_preflight(*args, **kwargs)
+
+    verified = []
+    real_verify = LakeChecks.verify
+
+    def spy_verify(self, cap_arg, result, cells, cutoff):
+        verified.append((cap_arg, frozenset(cells), cutoff))
+        return real_verify(self, cap_arg, result, cells, cutoff)
+
+    monkeypatch.setattr(lake_snapshot, "_select", spy_select)
+    monkeypatch.setattr(manifest_replay, "snapshot_revisions", spy_revisions)
+    monkeypatch.setattr(manifest_replay, "select_preflight", spy_preflight)
+    monkeypatch.setattr(LakeChecks, "verify", spy_verify)
+    cutoff = ROW_STAMP + timedelta(hours=1)
+
+    def admit(tag, cell, at):
+        return admit_capabilities(
+            _request(
+                tmp_path,
+                tag,
+                {cap: {cell}},
+                {cap: [pid]},
+                providers,
+                ref,
+                context=AdmissionContext(cutoff=at),
+            )
+        )
+
+    first = admit("remaining-c1", c1, cutoff)
+    assert [r["volume"] for r in first.events(cap)] == [10.0]
+    assert [requested for requested in selects if requested == pin_scope] == [pin_scope]
+    second = admit("remaining-c2", c2, cutoff)
+    assert [r["volume"] for r in second.events(cap)] == [20.0]
+    assert [requested for requested in selects if requested == pin_scope] == [pin_scope]
+    assert materialized == [frozenset({c1}), frozenset({c2})]
+    assert preflights == [frozenset({c1}), frozenset({c2})]
+
+    early_cutoff = ROW_STAMP - timedelta(hours=1)
+    with pytest.raises(AdmissionError):
+        admit("remaining-early", c1, early_cutoff)
+    assert materialized == [frozenset({c1}), frozenset({c2}), frozenset({c1})]
+    assert preflights == [frozenset({c1}), frozenset({c2}), frozenset({c1})]
+    assert verified == [
+        (cap, frozenset({c1}), cutoff),
+        (cap, frozenset({c2}), cutoff),
+        (cap, frozenset({c1}), early_cutoff),
+    ]
+
+
+def test_manifest_remaining_scope_catalog_requires_complete_clocks(tmp_path, monkeypatch):
+    import joseph_dal_lake
+    from test_lake_snapshot import (
+        CAT_C1,
+        CAT_C2,
+        CAT_CLOCK2,
+        CAT_D1,
+        CAT_D2,
+        make_catalog_lake_export,
+    )
+
+    from joseph_dal import lake_snapshot
+    from joseph_dal.batch import discover_batch_providers
+    from joseph_dal.lake_snapshot import Cutover, publish_snapshot
+
+    cap = "future-contract-catalog"
+    cat_root = tmp_path / "cat-lake"
+    item = make_catalog_lake_export(cat_root, "src-cat", CAT_D1, CAT_D2, {CAT_D2}, {CAT_D1})
+    cat_pin = publish_snapshot(
+        cat_root,
+        [item],
+        [CAT_C1, CAT_C2],
+        cutover=Cutover("CN", cap, None, CAT_D2, "src-cat", "src-cat"),
+        parent=None,
+    )
+    pid = "lake_future_contract_catalog"
+    providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids={pid},
+        schemas=default_registry(),
+        provider_settings={pid: {"root": str(cat_root), "pin": cat_pin}},
+    )
+    ref = _bundle(tmp_path, {cap: _snap_role(cat_root, cat_pin, {CAT_C1, CAT_C2})}, name="cat.json")
+    real_inputs = lake_snapshot._snapshot_inputs
+
+    def incomplete_clocks(root, pin, demand):
+        rows, clocks, empty = real_inputs(root, pin, demand)
+        if frozenset(demand) == frozenset({CAT_C1, CAT_C2}):
+            clocks.pop(CAT_C1)
+        return rows, clocks, empty
+
+    monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", incomplete_clocks)
+    with pytest.raises(AdmissionError, match="catalog clocks"):
+        admit_capabilities(
+            _request(
+                tmp_path,
+                "remaining-cat",
+                {cap: {CAT_C2}},
+                {cap: [pid]},
+                providers,
+                ref,
+                context=AdmissionContext(cutoff=CAT_CLOCK2 + timedelta(hours=1)),
+            )
+        )
