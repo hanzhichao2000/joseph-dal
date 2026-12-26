@@ -83,6 +83,18 @@ def track_select(monkeypatch):
     return calls
 
 
+def track_load(monkeypatch):
+    original = lake_snapshot._load
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lake_snapshot, "_load", counted)
+    return calls
+
+
 def test_cutover_correction_and_read_only_rollback(tmp_path, inputs):
     pin = publish(tmp_path, inputs)
     assert current_snapshot(tmp_path) == pin
@@ -535,6 +547,55 @@ def test_pure_cache_full_scope_reads_select_once(tmp_path, inputs, monkeypatch):
     assert len(calls) == 1
 
 
+def test_pure_cache_hit_skips_manifest_load(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    loads = track_load(monkeypatch)
+    first = read_snapshot(tmp_path, pin, DEMAND)
+    assert read_snapshot(tmp_path, pin, DEMAND) == first
+    assert len(loads) == 1
+    manifest = tmp_path / f"{pin}.json"
+    manifest.write_bytes(manifest.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="changed"):
+        read_snapshot(tmp_path, pin, DEMAND)
+    assert len(loads) == 1
+
+
+def test_pure_cache_change_during_first_load_is_not_cached(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    original = lake_snapshot._select
+    parquet = next((tmp_path / "objects").rglob("*.parquet"))
+
+    def changing(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        parquet.write_bytes(b"changed during load")
+        return rows
+
+    monkeypatch.setattr(lake_snapshot, "_select", changing)
+    with pytest.raises(ValueError, match="changed"):
+        read_snapshot(tmp_path, pin, DEMAND)
+    monkeypatch.setattr(lake_snapshot, "_select", original)
+    with pytest.raises(ValueError, match="invalid snapshot"):
+        read_snapshot(tmp_path, pin, DEMAND)
+
+
+def test_pure_cache_manifest_change_during_load_is_not_cached(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    original = lake_snapshot._load
+    manifest = tmp_path / f"{pin}.json"
+
+    def changing(*args, **kwargs):
+        doc = original(*args, **kwargs)
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        return doc
+
+    monkeypatch.setattr(lake_snapshot, "_load", changing)
+    with pytest.raises(ValueError, match="changed"):
+        read_snapshot(tmp_path, pin, DEMAND)
+    monkeypatch.setattr(lake_snapshot, "_load", original)
+    with pytest.raises(ValueError, match="digest"):
+        read_snapshot(tmp_path, pin, DEMAND)
+
+
 def test_pure_cache_subset_reads_bypass_cache(tmp_path, inputs, monkeypatch):
     pin = publish(tmp_path, inputs)
     calls = track_select(monkeypatch)
@@ -580,7 +641,7 @@ def test_pure_cache_keeps_catalog_clocks_and_covered_empty(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("damage", "match"), [("parquet", "changed"), ("manifest", "digest"), ("deleted", "changed")]
+    ("damage", "match"), [("parquet", "changed"), ("manifest", "changed"), ("deleted", "changed")]
 )
 def test_cache_identity_tamper_fails_closed(tmp_path, inputs, monkeypatch, damage, match):
     pin = publish(tmp_path, inputs)
