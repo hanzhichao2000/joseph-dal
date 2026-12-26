@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-dal"
-version = "0.4.2"
+version = "0.4.3"
 description = "DAL plugin host: capability protocols, entry-point discovery, strict-local refusal, revision verification."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a7bee999b73ca7a9e90afe76a0495d884b377020"]
+dependencies = ["joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.2"]
 license = { text = "Apache-2.0" }
 
 [project.scripts]
