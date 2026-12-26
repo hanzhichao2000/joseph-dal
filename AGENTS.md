@@ -54,14 +54,14 @@ PYTHON
 
 ## Dependencies and releases
 
-Joseph dependencies are pinned to a full commit SHA, never to a branch or a version range: of a
-released upstream tag, or, until the owner confirms the formal review (the dev phase), of a commit
-on the upstream's `main` whose `main` CI is green. `pyproject.toml` and
-`providers/cnequity/pyproject.toml` both pin `joseph-api`; read the current value in those
-manifests and move both together to the same SHA once the upstream tag exists or, in the dev
-phase, in an ordinary pull request that records the SHA and the upstream pull request. In the dev
-phase no version bump, tag or Release is produced. The dependency policy is the
-`jeco-dependency-versioning` skill in `joseph-dev`.
+Downstream repositories declare Joseph dependencies by release tag string
+`pkg @ git+<url>@vX.Y.Z`, the same string per upstream within a train's verified combination,
+with the resolved full commit SHA in the consumer's `uv.lock`; `@main` only after confirming
+against the upstream's remote that it has no tags; before the owner confirms the formal review
+the weekly train runs and every release is a patch, and a patch carrying a breaking change is
+marked BREAKING in its release pull request and Release notes; a repository not yet released
+under this rule may keep its existing declaration until its next release or re-pin. The
+dependency policy is the `jeco-dependency-versioning` skill in `joseph-dev`.
 
 The repository is a `uv` workspace: `uv.lock` covers the host and both providers together.
 Declare third-party dependencies with `>=` lower bounds; exact versions live in `uv.lock`.
@@ -72,7 +72,8 @@ any re-pin. After it merges and the `main` CI is green on the merge commit, plac
 `vX.Y.Z` tag on that commit and create the GitHub Release with the changes since the previous
 tag, the resolved dependency SHAs and the CI run. Bump the patch level when nothing of the API
 changed, the minor level for backward-compatible API additions, and the major level for a
-breaking change or a large rewrite. The host and both provider distributions share the repository
+breaking change or a large rewrite. Before the formal review every release bumps the patch
+level regardless of content. The host and both provider distributions share the repository
 tag; bump a distribution's own version when its content or its pins changed. Never push a
 version bump to `main` directly.
 
