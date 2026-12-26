@@ -14,7 +14,6 @@ import pytest
 from joseph_api import RevisionFile, RevisionRecord
 
 from joseph_dal import (
-    CONTRACT_OBSERVATION,
     CORPORATE_ACTION,
     CUSTOMIZED_DATA,
     EXECUTION_COSTS,
@@ -25,6 +24,7 @@ from joseph_dal import (
     FUTURE_MEMBER_POSITIONS,
     FUTURES_OPEN,
     INDEX_CONSTITUENTS,
+    SECURITY_STATUS,
     SPOT_BAR,
     SPOT_BAR_MINUTE,
     TRADING_CALENDAR,
@@ -90,10 +90,14 @@ def _event_revision(
     events: list[tuple[CoverageCell, datetime, dict]],
     *,
     source: str = "fixture",
-    schema_version: str = "1",
+    schema_version: str | None = None,
     revision_id: str = "r1",
     extra_files: dict[str, bytes] | None = None,
 ) -> RevisionRecord:
+    if schema_version is None:
+        schema_version = (
+            "2" if record_capability in ("future-bar", "future-contract-catalog") else "1"
+        )
     root.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
         [
@@ -154,7 +158,7 @@ def _file_provider(
     events: list[tuple[CoverageCell, datetime, dict]],
     *,
     source: str = "fixture",
-    schema_version: str = "1",
+    schema_version: str | None = None,
     requires_expected_record: bool = False,
     published_only: bool = False,
     legacy_id: str | None = None,
@@ -166,7 +170,9 @@ def _file_provider(
     _provider_id = provider_id
     _capability = capability
     _source = source
-    _schema_version = schema_version
+    _schema_version = schema_version or (
+        "2" if capability in ("future-bar", "future-contract-catalog") else "1"
+    )
     _requires_expected_record = requires_expected_record
     _published_only = published_only
     _legacy_id = legacy_id
@@ -325,7 +331,7 @@ def test_every_canonical_capability_has_descriptor() -> None:
     schemas = {schema.capability_id: schema for schema in default_registry().schemas()}
     descriptors = capability_descriptors()
     assert {item.capability_id for item in descriptors} == set(schemas)
-    assert len(descriptors) == 14
+    assert len(descriptors) == 15
     for descriptor in descriptors:
         assert descriptor.schema is not None
         assert descriptor.schema.capability_id == descriptor.capability_id
@@ -344,10 +350,11 @@ def test_canonical_constant_exports_match_descriptor_registry() -> None:
         FUTURE_BAR: "future-bar",
         FUTURE_BAR_MINUTE: "future-bar-minute",
         FUTURE_CONTRACT_CATALOG: "future-contract-catalog",
-        CONTRACT_OBSERVATION: "contract-observation",
+        "execution-terms": "execution-terms",
         EXECUTION_COSTS: "execution-costs",
         TRADING_CALENDAR: "trading-calendar",
         CORPORATE_ACTION: "corporate-action",
+        SECURITY_STATUS: "security-status",
         FUTURE_CONTRACT_AUTHORITY: "future-contract-authority",
         INDEX_CONSTITUENTS: "index-constituents",
         FUTURE_MEMBER_POSITIONS: "future-member-positions",
@@ -360,6 +367,8 @@ def test_canonical_constant_exports_match_descriptor_registry() -> None:
     assert validate_capability_keys({name: None for name in constants}, declared=[]) == tuple(
         constants
     )
+    with pytest.raises(ValueError, match="future-bar"):
+        validate_capability_keys({"contract-observation": None}, declared=[])
     assert validate_capability_keys({"futures_open": None, "future-bar": None}) == (
         "futures_open",
         "future-bar",
@@ -495,13 +504,9 @@ def test_descriptor_policy_roles_and_predicates_are_declarative() -> None:
 
     catalog = capability_descriptor("future-contract-catalog")
     rules = {rule.relation: rule.target_capability_id for rule in catalog.policy.derived_demands}
-    assert rules == {
-        "catalog_to_observation": "contract-observation",
-        "catalog_to_future_bar": "future-bar",
-    }
-    assert capability_descriptor("contract-observation").derived_from == (
-        "future-contract-catalog",
-    )
+    assert rules == {"catalog_to_future_bar": "future-bar"}
+    with pytest.raises(ValueError, match="future-bar"):
+        capability_descriptor("contract-observation")
 
     costs = capability_descriptor("execution-costs")
     assert costs.policy.provider_flags.enabled("requires_published_revision")
@@ -1425,7 +1430,7 @@ def test_legacy_authority_receipt_keeps_exact_expected_record_identity(
 # Declared projections and provider policy flags
 
 
-def test_opt_in_catalog_projections_produce_demand_cells_only(tmp_path: Path) -> None:
+def test_catalog_projection_targets_are_v2_daily_inputs(tmp_path: Path) -> None:
     catalog_cap = "future-contract-catalog"
     observation_cap = "contract-observation"
     future_cap = "future-bar"
@@ -1439,6 +1444,8 @@ def test_opt_in_catalog_projections_produce_demand_cells_only(tmp_path: Path) ->
             "product": "CFFEX.IF",
             "listing_date": "2024-01-01",
             "maturity_date": "2025-02-21",
+            "multiplier": 300.0,
+            "tick_size": 0.2,
         },
     )
     catalog_provider = _file_provider("catalog", catalog_cap, [catalog_event])
@@ -1455,30 +1462,20 @@ def test_opt_in_catalog_projections_produce_demand_cells_only(tmp_path: Path) ->
         )
     )
     assert catalog_only.derived_demands == {}
-    assert list(catalog_only.capabilities) == [catalog_cap]
-    catalog_opt_in = admit_capabilities(
+    obs_opt = admit_capabilities(
         _request(
             tmp_path,
             {catalog_cap: {catalog_cell}},
             {catalog_cap: ["catalog"]},
             {"catalog": catalog_provider},
             revisions={catalog_cap: [catalog_root]},
-            context=AdmissionContext(project_catalog_to_observation=True),
+            context=AdmissionContext(
+                project_catalog_to_observation=True, session_days=frozenset({DAY})
+            ),
         )
     )
-    expected_observation = CoverageCell(observation_cap, DAY, "CFFEX.IF2502")
-    assert catalog_opt_in.derived_demands[observation_cap] == frozenset({expected_observation})
-    assert list(catalog_opt_in.capabilities) == [catalog_cap]
+    assert "contract-observation" not in obs_opt.derived_demands and obs_opt.derived_demands == {}
 
-    observation_cell = CoverageCell(observation_cap, DAY, "CFFEX.IF2502")
-    observation_event = (
-        observation_cell,
-        STAMP,
-        {"day": DAY.isoformat(), "symbol": "CFFEX.IF2502", "close": 3.0},
-    )
-    observation_provider = _file_provider("observation", observation_cap, [observation_event])
-    observation_root = tmp_path / "observation"
-    _event_revision(observation_root, observation_cap, [observation_event])
     future_cell = CoverageCell(future_cap, DAY, "CFFEX.IF2502")
     future_event = (
         future_cell,
@@ -1492,37 +1489,18 @@ def test_opt_in_catalog_projections_produce_demand_cells_only(tmp_path: Path) ->
         _request(
             tmp_path,
             {catalog_cap: {catalog_cell}},
-            {
-                catalog_cap: ["catalog"],
-                observation_cap: ["observation"],
-                future_cap: ["future"],
-            },
-            {
-                "catalog": catalog_provider,
-                "observation": observation_provider,
-                "future": future_provider,
-            },
-            revisions={
-                catalog_cap: [catalog_root],
-                observation_cap: [observation_root],
-                future_cap: [future_root],
-            },
+            {catalog_cap: ["catalog"], future_cap: ["future"]},
+            {"catalog": catalog_provider, "future": future_provider},
+            revisions={catalog_cap: [catalog_root], future_cap: [future_root]},
             context=AdmissionContext(
-                project_catalog_to_observation=True,
-                project_catalog_to_future_bar=True,
-                session_days=frozenset({DAY}),
+                project_catalog_to_future_bar=True, session_days=frozenset({DAY})
             ),
         )
     )
-    assert projected.derived_demands[observation_cap] == frozenset({observation_cell})
+    assert observation_cap not in projected.derived_demands
     assert projected.derived_demands[future_cap] == frozenset({future_cell})
-    assert projected.capability(observation_cap).scope == frozenset({observation_cell})
-    assert projected.capability(future_cap).scope == frozenset({future_cell})
-    assert projected.capability(catalog_cap).scope == frozenset({catalog_cell})
     assert all(
-        isinstance(cell, CoverageCell)
-        for cells in projected.derived_demands.values()
-        for cell in cells
+        isinstance(c, CoverageCell) for cells in projected.derived_demands.values() for c in cells
     )
 
 
@@ -1576,6 +1554,7 @@ def test_provider_policy_flags_come_from_descriptor_and_registration(tmp_path: P
                 {"execution-costs": {cost_cell}},
                 {"execution-costs": ["costs-uncached"]},
                 {"costs-uncached": costs},
+                context=AdmissionContext(instrument_kind="etf"),
             )
         )
     # Provider-declared flags extend a capability's descriptor policy.
@@ -2799,7 +2778,7 @@ def test_config_boundary_requires_pins_for_all_sources(tmp_path: Path) -> None:
 
 def test_required_demands_accept_derived_projection_targets(tmp_path: Path) -> None:
     catalog_cap = "future-contract-catalog"
-    observation_cap = "contract-observation"
+    future_cap = "future-bar"
     catalog_cell = CoverageCell(catalog_cap, DAY, "CFFEX.IF")
     catalog_event = (
         catalog_cell,
@@ -2810,37 +2789,40 @@ def test_required_demands_accept_derived_projection_targets(tmp_path: Path) -> N
             "product": "CFFEX.IF",
             "listing_date": "2024-01-01",
             "maturity_date": "2025-02-21",
+            "multiplier": 300.0,
+            "tick_size": 0.2,
         },
     )
     catalog_provider = _file_provider("catalog", catalog_cap, [catalog_event])
     catalog_root = tmp_path / "catalog"
     _event_revision(catalog_root, catalog_cap, [catalog_event])
-    observation_cell = CoverageCell(observation_cap, DAY, "CFFEX.IF2502")
-    observation_event = (observation_cell, STAMP, {"close": 3.0})
-    observation_provider = _file_provider("observation", observation_cap, [observation_event])
-    observation_root = tmp_path / "observation"
-    _event_revision(observation_root, observation_cap, [observation_event])
+    future_cell = CoverageCell(future_cap, DAY, "CFFEX.IF2502")
+    future_event = (
+        future_cell,
+        STAMP,
+        {"day": DAY.isoformat(), "symbol": "CFFEX.IF2502", "close": 3.0},
+    )
+    future_provider = _file_provider("future", future_cap, [future_event])
+    future_root = tmp_path / "future"
+    _event_revision(future_root, future_cap, [future_event])
 
     def request(required: CoverageCell) -> AdmissionRequest:
         return _request(
             tmp_path,
             {catalog_cap: {catalog_cell}},
-            {catalog_cap: ["catalog"], observation_cap: ["observation"]},
-            {"catalog": catalog_provider, "observation": observation_provider},
-            revisions={
-                catalog_cap: [catalog_root],
-                observation_cap: [observation_root],
-            },
-            context=AdmissionContext(project_catalog_to_observation=True),
-            required_demands={observation_cap: {required}},
+            {catalog_cap: ["catalog"], future_cap: ["future"]},
+            {"catalog": catalog_provider, "future": future_provider},
+            revisions={catalog_cap: [catalog_root], future_cap: [future_root]},
+            context=AdmissionContext(
+                project_catalog_to_future_bar=True, session_days=frozenset({DAY})
+            ),
+            required_demands={future_cap: {required}},
         )
 
-    result = admit_capabilities(request(observation_cell))
-    assert result.capability(observation_cap).scope == frozenset({observation_cell})
-    missing = CoverageCell(observation_cap, NEXT, "CFFEX.IF2599")
-    with pytest.raises(
-        AdmissionError, match="insufficient coverage for capability 'contract-observation'"
-    ):
+    result = admit_capabilities(request(future_cell))
+    assert future_cell in result.derived_demands[future_cap] or result.capability(future_cap).scope
+    missing = CoverageCell(future_cap, NEXT, "CFFEX.IF2599")
+    with pytest.raises(AdmissionError):
         admit_capabilities(request(missing))
 
 

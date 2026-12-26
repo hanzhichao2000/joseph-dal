@@ -27,6 +27,7 @@ from joseph_dal.row_provider import (
     RowProviderError,
     SchemaBump,
     SchemaRegistry,
+    validate_security_status,
 )
 from joseph_dal.row_provider import (
     collect_capability_declarations as _collect_row_declarations,
@@ -54,6 +55,17 @@ DAILY_BARS = CapabilitySchema(
     optional_fields=("adj_close", "dividend", "split", "payment"),
 )
 
+
+SECURITY_STATUS = CapabilitySchema(
+    capability_id="security-status",
+    schema_version="1",
+    fields=("listing_date", "listed", "tradable"),
+    pit_fields=("listing_date", "listed", "tradable"),
+    row_validator=validate_security_status,
+    unique_per_cell=True,
+    require_field_clocks=True,
+    explicit_field_clocks=True,
+)
 
 CORPORATE_ACTION = CapabilitySchema(
     capability_id="corporate-action",
@@ -215,6 +227,7 @@ CONTRACT_DAY_V2 = replace(
         name for name in CONTRACT_DAY.pit_fields if name not in CONTRACT_DAY.optional_fields
     ),
     optional_fields=(),
+    require_field_clocks=True,
 )
 _CATALOG_FIELDS = (*CONTRACT_CATALOG.fields, "multiplier", "tick_size")
 CONTRACT_CATALOG_V2 = CapabilitySchema(
@@ -222,6 +235,7 @@ CONTRACT_CATALOG_V2 = CapabilitySchema(
     schema_version="2",
     fields=_CATALOG_FIELDS,
     pit_fields=_CATALOG_FIELDS,
+    require_field_clocks=True,
 )
 MARGIN_FIELDS = (
     "margin_rate_long",
@@ -241,6 +255,7 @@ EXECUTION_TERMS = CapabilitySchema(
     fields=_TERMS_FIELDS,
     pit_fields=_TERMS_FIELDS,
     optional_fields=MARGIN_FIELDS,
+    require_field_clocks=True,
 )
 FUTURES_V2_SCHEMAS = (CONTRACT_DAY_V2, CONTRACT_CATALOG_V2, EXECUTION_TERMS)
 
@@ -257,6 +272,7 @@ _BAR_FIELDS = ("bar_timestamp", "instrument", "open", "high", "low", "close", "v
 CONTRACT_BARS_5M = CapabilitySchema(
     capability_id="future-bar-minute",
     schema_version="1",
+    require_field_clocks=True,
     fields=_BAR_FIELDS,
     pit_fields=("open", "high", "low", "close", "volume"),
 )
@@ -264,6 +280,7 @@ CONTRACT_BARS_5M = CapabilitySchema(
 SPOT_BAR_MINUTE = CapabilitySchema(
     capability_id="spot-bar-minute",
     schema_version="1",
+    index_field_clocks=True,
     fields=_BAR_FIELDS,
     pit_fields=("open", "high", "low", "close", "volume"),
 )
@@ -463,6 +480,7 @@ _CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
     ),
     "customized-data": CapabilityPolicy(legacy_receipt_roles={"local-daily": "legacy_local"}),
     "corporate-action": CapabilityPolicy(),
+    "security-status": CapabilityPolicy(),
 }
 
 _CAPABILITY_INTERVALS: Mapping[str, IntervalRule] = {
@@ -494,6 +512,7 @@ _CAPABILITY_SHAPES: Mapping[str, DemandShape] = {
     "trading-calendar": _DAY_ONLY,
     "customized-data": _DAY_SYMBOL,
     "corporate-action": _DAY_SYMBOL_EVENT,
+    "security-status": _DAY_SYMBOL,
     "index-constituents": _DAY_SYMBOL_SNAPSHOT,
     "future-member-positions": _DAY_SYMBOL_SNAPSHOT,
     FUTURES_OPEN: _DAY_SYMBOL,
@@ -514,32 +533,26 @@ def _legacy_ids_for(capability_id: str) -> tuple[str, ...]:
     )
 
 
-def _build_capability_registry(futures_v2: bool) -> CapabilityDescriptorRegistry:
-    schemas = {
-        schema.capability_id: schema for schema in default_registry(futures_v2=futures_v2).schemas()
-    }
+def _build_capability_registry() -> CapabilityDescriptorRegistry:
+    schemas = {schema.capability_id: schema for schema in default_registry().schemas()}
     policies = dict(_CAPABILITY_POLICY)
     shapes = dict(_CAPABILITY_SHAPES)
     derived = dict(_CAPABILITY_DERIVED_FROM)
-    if futures_v2:
-        for table in (policies, shapes, derived):
-            table.pop("contract-observation")
-        policies["future-contract-catalog"] = CapabilityPolicy(
-            authority_governed=True,
-            derived_demands=(
-                DerivedDemandRule("future-bar"),
-                DerivedDemandRule("future-bar", relation="catalog_to_future_bar"),
-            ),
-        )
-        policies["execution-terms"] = CapabilityPolicy(
-            authority_governed=True,
-            provider_flags=ProviderPolicyFlags(requires_published_revision=True),
-            policy_rules=(
-                PolicyRule(PolicyPredicate(instrument_kind="futures"), role="futures_terms"),
-            ),
-        )
-        shapes["execution-terms"] = _DAY_ONLY
-        derived["future-bar"] = ("future-contract-catalog",)
+    for table in (policies, shapes, derived):
+        table.pop("contract-observation")
+    policies["future-contract-catalog"] = CapabilityPolicy(
+        authority_governed=True,
+        derived_demands=(DerivedDemandRule("future-bar", relation="catalog_to_future_bar"),),
+    )
+    policies["execution-terms"] = CapabilityPolicy(
+        authority_governed=True,
+        provider_flags=ProviderPolicyFlags(requires_published_revision=True),
+        policy_rules=(
+            PolicyRule(PolicyPredicate(instrument_kind="futures"), role="futures_terms"),
+        ),
+    )
+    shapes["execution-terms"] = _DAY_ONLY
+    derived["future-bar"] = ("future-contract-catalog",)
     expected = set(schemas)
     for name, table in (
         ("policy", policies),
@@ -573,18 +586,15 @@ def _build_capability_registry(futures_v2: bool) -> CapabilityDescriptorRegistry
     return CapabilityDescriptorRegistry(descriptors)
 
 
-def default_registry(*, futures_v2: bool = False) -> SchemaRegistry:
+def default_registry() -> SchemaRegistry:
     """The registry DAL supplies: one schema per capability id it owns."""
     registry = SchemaRegistry()
     registry.register(DAILY_BARS)
     registry.register(LOCAL_DAILY)
     for schema in (
-        *(
-            FUTURES_V2_SCHEMAS
-            if futures_v2
-            else (CONTRACT_DAY, CONTRACT_CATALOG, CONTRACT_OBSERVATION)
-        ),
+        *FUTURES_V2_SCHEMAS,
         CORPORATE_ACTION,
+        SECURITY_STATUS,
         TRADING_CALENDAR,
         EXECUTION_COSTS,
         CONTRACT_BARS_5M,
@@ -621,27 +631,25 @@ def default_registry(*, futures_v2: bool = False) -> SchemaRegistry:
 
 
 @cache
-def _capability_registry(futures_v2: bool) -> CapabilityDescriptorRegistry:
-    return _build_capability_registry(futures_v2)
+def _capability_registry() -> CapabilityDescriptorRegistry:
+    return _build_capability_registry()
 
 
 def default_capability_registry(
-    *, declared: Mapping[str, Any] | Any | None = None, futures_v2: bool = False
+    *, declared: Mapping[str, Any] | Any | None = None
 ) -> CapabilityDescriptorRegistry:
     """The public descriptor registry: built-ins plus optional provider declarations."""
-    registry = _capability_registry(futures_v2)
+    registry = _capability_registry()
     if declared is None:
         return registry
     return registry.with_declarations(declared)
 
 
 def capability_descriptor(
-    capability_id: str, *, futures_v2: bool = False, declared: Mapping[str, Any] | Any | None = None
+    capability_id: str, *, declared: Mapping[str, Any] | Any | None = None
 ) -> CapabilityDescriptor:
     """Look up one capability descriptor; reject retired and undeclared unknown IDs."""
-    return default_capability_registry(declared=declared, futures_v2=futures_v2).for_capability(
-        capability_id
-    )
+    return default_capability_registry(declared=declared).for_capability(capability_id)
 
 
 def capability_descriptor_for_receipt(
@@ -713,12 +721,10 @@ def render_directory() -> str:
 
 def installed_support(
     registrations: Mapping[str, BatchProviderRegistration],
-    *,
-    futures_v2: bool = False,
 ) -> dict[str, list[dict[str, object]]]:
     """Describe only capability declarations in the supplied discovery result."""
     result: dict[str, list[dict[str, object]]] = {
-        schema.capability_id: [] for schema in default_registry(futures_v2=futures_v2).schemas()
+        schema.capability_id: [] for schema in default_registry().schemas()
     }
     for name, registration in sorted(registrations.items()):
         if getattr(registration.provider, "legacy_adapter", None):
@@ -727,7 +733,7 @@ def installed_support(
         for capability in registration.capabilities:
             if capability not in result:
                 continue
-            if futures_v2 and any(
+            if any(
                 schema.capability_id == capability
                 and schema.schema_version != registration.capabilities[capability].schema_version
                 for schema in FUTURES_V2_SCHEMAS

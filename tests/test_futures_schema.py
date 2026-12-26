@@ -19,7 +19,7 @@ STAMP = datetime(2024, 1, 3, 7, tzinfo=UTC)
 
 
 def test_isolated_registry():
-    v2 = default_capability_registry(futures_v2=True)
+    v2 = default_capability_registry()
     assert "margin_rate" not in v2.for_capability("future-bar").schema.fields
     assert "tick_size" in v2.for_capability("future-contract-catalog").schema.required_fields
     assert v2.for_capability("execution-terms").schema_version == "1"
@@ -27,12 +27,11 @@ def test_isolated_registry():
         r.target_capability_id
         for r in v2.for_capability("future-contract-catalog").policy.derived_demands
     } == {"future-bar"}
-    assert default_registry().for_capability("future-bar").schema_version == "1"
-    with pytest.raises(ValueError):
-        default_registry().for_capability("execution-terms")
+    assert default_registry().for_capability("future-bar").schema_version == "2"
+    assert default_registry().for_capability("execution-terms").schema_version == "1"
 
 
-def provider(schema, cell, fetch, *, futures_v2=True):
+def provider(schema, cell, fetch):
     return register_row_provider(
         RowProviderSpec(
             provider_id="demo-" + schema.capability_id,
@@ -42,7 +41,7 @@ def provider(schema, cell, fetch, *, futures_v2=True):
             cell_key=lambda row: cell,
             fetch=fetch,
         ),
-        registry=default_registry(futures_v2=futures_v2),
+        registry=default_registry(),
     )
 
 
@@ -73,7 +72,6 @@ def test_security_and_futures_guard(tmp_path):
         work_dir=tmp_path / "work",
         cache_dir=tmp_path / "cache",
         context=AdmissionContext(instrument_kind="futures"),
-        futures_v2=True,
     )
     with pytest.raises(AdmissionError, match="execution-terms"):
         admit_capabilities(req)
@@ -93,9 +91,7 @@ def test_security_and_futures_guard(tmp_path):
 
 
 def terms_row():
-    return dict.fromkeys(
-        default_registry(futures_v2=True).for_capability("execution-terms").fields, 0.0
-    ) | {
+    return dict.fromkeys(default_registry().for_capability("execution-terms").fields, 0.0) | {
         "day": DAY.isoformat(),
         "symbol": "CFFEX.IF2401",
         "effective_from": DAY.isoformat(),
@@ -129,7 +125,7 @@ def test_bound_terms(tmp_path):
     cat = "future-contract-catalog"
     cap = "execution-terms"
     cell = CoverageCell(cap, DAY, None)
-    registry = default_registry(futures_v2=True)
+    registry = default_registry()
     roster = provider(
         registry.for_capability(cat),
         CoverageCell(cat, DAY, "CFFEX.IF"),
@@ -144,9 +140,7 @@ def test_bound_terms(tmp_path):
     reg = provider(registry.for_capability(cap), cell, fetch)
     from joseph_dal.schemas import installed_support
 
-    assert installed_support({reg.provider_id: reg}, futures_v2=True)[cap] == [
-        {"provider": reg.provider_id}
-    ]
+    assert installed_support({reg.provider_id: reg})[cap] == [{"provider": reg.provider_id}]
     req = AdmissionRequest(
         demands={cap: {cell}},
         sources={cap: [reg.provider_id], cat: [roster.provider_id]},
@@ -158,12 +152,11 @@ def test_bound_terms(tmp_path):
             catalog_products=frozenset({"CFFEX.IF"}),
             session_days=frozenset({DAY}),
         ),
-        futures_v2=True,
     )
     assert cell in admit_capabilities(req).capability(cap).scope
     assert calls == [("CFFEX.IF2401",)]
-    with pytest.raises(AdmissionError, match="futures_v2"):
-        admit_capabilities(replace(req, context=AdmissionContext(), futures_v2=False))
+    with pytest.raises(AdmissionError, match="session_days|binding"):
+        admit_capabilities(replace(req, context=AdmissionContext(), work_dir=tmp_path / "w2"))
 
 
 def test_physical_inputs():
@@ -199,58 +192,489 @@ def test_physical_inputs():
         match([row, row])
 
 
-def test_catalog_cache_and_pins(tmp_path):
+def test_v2_catalog_schema_and_pin_replay(tmp_path):
     cap = "future-contract-catalog"
     cell = CoverageCell(cap, DAY, "CFFEX.IF")
+    schema = default_registry().for_capability(cap)
     calls = []
 
-    def registration(v2):
-        schema = default_registry(futures_v2=v2).for_capability(cap)
+    def fetch(cells):
+        calls.append(1)
+        return [catalog_row()]
 
-        def fetch(cells):
-            calls.append(v2)
-            row = catalog_row()
-            if not v2:
-                del row["multiplier"], row["tick_size"]
-            return [row]
-
-        return provider(schema, cell, fetch, futures_v2=v2)
-
-    old = registration(False)
-    new = registration(True)
+    reg = register_row_provider(
+        RowProviderSpec(
+            provider_id="v2-cat",
+            capability_id=cap,
+            fields=schema.fields,
+            pit_fields=schema.pit_fields,
+            cell_key=lambda row: cell,
+            fetch=fetch,
+        ),
+        registry=default_registry(),
+    )
     req = AdmissionRequest(
         demands={cap: {cell}},
-        sources={cap: [old.provider_id]},
-        providers={old.provider_id: old},
-        work_dir=tmp_path / "legacy",
+        sources={cap: [reg.provider_id]},
+        providers={reg.provider_id: reg},
+        work_dir=tmp_path / "work",
         cache_dir=tmp_path / "cache",
     )
-    legacy = admit_capabilities(req).capability(cap)
+    window = admit_capabilities(req).capability(cap)
+    assert window.candidates[0].result.manifest["schema_version"] == "2"
     replay = replace(
         req,
         cache_dir=None,
         read_policy="strict_local",
         work_dir=tmp_path / "replay",
-        replay_manifests={cap: legacy.candidates[0].result.manifest},
-    )
-    with pytest.raises(AdmissionError, match="schema 2"):
-        admit_capabilities(replace(req, futures_v2=True))
-    fresh = replace(
-        req, providers={new.provider_id: new}, work_dir=tmp_path / "new", futures_v2=True
-    )
-    assert (
-        admit_capabilities(fresh).capability(cap).candidates[0].result.manifest["schema_version"]
-        == "2"
-    )
-    assert (
-        admit_capabilities(replace(fresh, work_dir=tmp_path / "warm"))
-        .capability(cap)
-        .candidates[0]
-        .result.manifest["schema_version"]
-        == "2"
+        replay_manifests={cap: window.candidates[0].result.manifest},
     )
     assert (
         admit_capabilities(replay).capability(cap).candidates[0].result.manifest["schema_version"]
-        == "1"
+        == "2"
     )
-    assert calls == [False, True]
+    legacy_decl = reg.capabilities[cap].model_copy(
+        update={"schema_version": "1", "previous_schema_version": None}
+    )
+    old_reg = replace(reg, capabilities={cap: legacy_decl})
+    with pytest.raises(AdmissionError, match="original lock"):
+        admit_capabilities(
+            replace(req, providers={old_reg.provider_id: old_reg}, work_dir=tmp_path / "old")
+        )
+
+
+def test_unified_v2_registry_without_boolean_switch():
+    import inspect
+
+    from joseph_dal.futures_schema import validate_request
+    from joseph_dal.schemas import capability_descriptor, installed_support
+
+    for fn in (
+        default_registry,
+        default_capability_registry,
+        capability_descriptor,
+        validate_request,
+    ):
+        assert "futures_v2" not in inspect.signature(fn).parameters
+    for cls in (AdmissionRequest,):
+        assert "futures_v2" not in cls.__dataclass_fields__
+        assert "manifest" in cls.__dataclass_fields__
+    from joseph_dal.export import export_window
+    from joseph_dal.file_reader import open_export, open_revision
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+    from joseph_dal.universe_filter import activate_filters
+
+    for fn in (
+        export_window,
+        open_export,
+        open_revision,
+        FuturesUniverseFilter,
+        activate_filters,
+        installed_support,
+    ):
+        assert "futures_v2" not in inspect.signature(fn).parameters
+
+    reg = default_registry()
+    assert reg.for_capability("future-bar").schema_version == "2"
+    assert reg.for_capability("future-contract-catalog").schema_version == "2"
+    assert reg.for_capability("execution-terms").schema_version == "1"
+    with pytest.raises(TypeError):
+        default_registry(futures_v2=True)
+    with pytest.raises(TypeError):
+        installed_support(futures_v2=True)
+    assert reg.for_capability("execution-costs") is not None
+    assert "contract-observation" not in reg
+    with pytest.raises(ValueError, match="future-bar"):
+        default_capability_registry().validate("contract-observation")
+    with pytest.raises(ValueError, match="original lock"):
+        validate_request("future-bar", instrument_kind="futures", version="1")
+
+
+def test_v2_terms_admission_without_switch(tmp_path):
+    from joseph_dal import ContractBinding
+
+    cap = "execution-terms"
+    cell = CoverageCell(cap, DAY, None)
+    schema = default_registry().for_capability(cap)
+    seen_binding = []
+
+    def fetch(cells):
+        from joseph_dal import current_contract_binding
+
+        seen_binding.append(current_contract_binding())
+        return [terms_row()]
+
+    reg = register_row_provider(
+        RowProviderSpec(
+            provider_id="v2-terms",
+            capability_id=cap,
+            fields=schema.fields,
+            pit_fields=schema.pit_fields,
+            cell_key=lambda row: cell,
+            fetch=fetch,
+        ),
+        registry=default_registry(),
+    )
+    binding = ContractBinding({("CFFEX.IF", DAY): ("CFFEX.IF2401",)})
+    req = AdmissionRequest(
+        demands={cap: {cell}},
+        sources={cap: [reg.provider_id]},
+        providers={reg.provider_id: reg},
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+        context=AdmissionContext(instrument_kind="futures", contract_binding=binding),
+    )
+    window = admit_capabilities(req).capability(cap)
+    assert cell in window.scope and window.result.gaps == set()
+    assert seen_binding and all(b == binding for b in seen_binding)
+
+
+def test_v2_rejects_legacy_schema_declaration_before_fetch(tmp_path):
+    cap = "future-bar"
+    cell = CoverageCell(cap, DAY, "CFFEX.IF2401")
+    schema = default_registry().for_capability(cap)
+    calls = []
+    reg = register_row_provider(
+        RowProviderSpec(
+            provider_id="legacy-v1-bars",
+            capability_id=cap,
+            fields=schema.fields,
+            pit_fields=schema.pit_fields,
+            cell_key=lambda row: cell,
+            fetch=lambda cells: calls.append(cells) or [],
+        ),
+        registry=default_registry(),
+    )
+    decl = reg.capabilities[cap].model_copy(
+        update={"schema_version": "1", "previous_schema_version": None}
+    )
+    legacy_reg = replace(reg, capabilities={cap: decl})
+    req = AdmissionRequest(
+        demands={cap: {cell}},
+        sources={cap: [legacy_reg.provider_id]},
+        providers={legacy_reg.provider_id: legacy_reg},
+        work_dir=tmp_path / "work",
+        context=AdmissionContext(instrument_kind="futures"),
+    )
+    with pytest.raises(AdmissionError, match="original lock"):
+        admit_capabilities(req)
+    assert not calls
+
+
+def test_schema_pit_fields_required_despite_empty_provider_pit_fields(tmp_path):
+    from joseph_dal import ContractBinding
+
+    cap = "execution-terms"
+    cell = CoverageCell(cap, DAY, None)
+    schema = default_registry().for_capability(cap)
+    binding = ContractBinding({("CFFEX.IF", DAY): ("CFFEX.IF2401",)})
+
+    def build(fetch, tag):
+        reg = register_row_provider(
+            RowProviderSpec(
+                provider_id="no-pit-" + tag,
+                capability_id=cap,
+                fields=schema.fields,
+                pit_fields=(),
+                cell_key=lambda row: cell,
+                fetch=fetch,
+            ),
+            registry=default_registry(),
+        )
+        return AdmissionRequest(
+            demands={cap: {cell}},
+            sources={cap: [reg.provider_id]},
+            providers={reg.provider_id: reg},
+            work_dir=tmp_path / tag,
+            cache_dir=tmp_path / ("cache-" + tag),
+            context=AdmissionContext(instrument_kind="futures", contract_binding=binding),
+        )
+
+    ok = admit_capabilities(build(lambda cells: [terms_row()], "ok")).capability(cap)
+    assert cell in ok.scope
+    bad_row = terms_row()
+    bad_row.pop("known_at")
+    bad_row.pop("timestamp", None)
+    with pytest.raises((AdmissionError, ValueError)):
+        admit_capabilities(build(lambda cells: [dict(bad_row)], "bad"))
+
+
+def _security_cost_reg():
+    from joseph_dal import current_contract_binding
+
+    cap = "execution-costs"
+    schema = default_registry().for_capability(cap)
+    cell = CoverageCell(cap, DAY, None)
+    calls = []
+
+    def fetch(cells):
+        calls.append(current_contract_binding())
+        return [
+            dict.fromkeys(schema.fields, 0.0)
+            | {
+                "multiplier": 1.0,
+                "day": DAY,
+                "symbol": "SSE.600000",
+                "timestamp": STAMP,
+                "known_at": STAMP,
+            }
+        ]
+
+    reg = register_row_provider(
+        RowProviderSpec(
+            provider_id="sec-costs",
+            capability_id=cap,
+            fields=schema.fields,
+            pit_fields=schema.pit_fields,
+            cell_key=lambda row: cell,
+            fetch=fetch,
+        ),
+        registry=default_registry(),
+    )
+    return reg, cell, calls
+
+
+@pytest.mark.parametrize("kind", ["tradable_spot", "etf", "index"])
+def test_securities_costs_with_explicit_kind_have_zero_catalog_binding(tmp_path, monkeypatch, kind):
+    def forbidden_binding(*args, **kwargs):
+        raise AssertionError("catalog binding must not run for securities costs")
+
+    from joseph_dal import admission
+
+    select = admission.select_preflight
+    preflight_cells = []
+
+    def record_preflight(cells, *args, **kwargs):
+        preflight_cells.extend(cells)
+        return select(cells, *args, **kwargs)
+
+    monkeypatch.setattr(admission, "_resolve_catalog_binding", forbidden_binding)
+    monkeypatch.setattr(admission, "select_preflight", record_preflight)
+    reg, cell, calls = _security_cost_reg()
+    req = AdmissionRequest(
+        demands={"execution-costs": {cell}},
+        sources={"execution-costs": [reg.provider_id]},
+        providers={reg.provider_id: reg},
+        work_dir=tmp_path / kind,
+        cache_dir=tmp_path / ("cache-" + kind),
+        context=AdmissionContext(instrument_kind=kind),
+    )
+    window = admit_capabilities(req).capability("execution-costs")
+    assert cell in window.scope
+    assert calls and all(b is None for b in calls)
+    assert preflight_cells and all(c.capability_id == "execution-costs" for c in preflight_cells)
+
+
+@pytest.mark.parametrize("kind", [None, "futures"])
+def test_futures_or_missing_instrument_kind_costs_rejected_without_fetch(tmp_path, kind):
+    reg, cell, calls = _security_cost_reg()
+    req = AdmissionRequest(
+        demands={"execution-costs": {cell}},
+        sources={"execution-costs": [reg.provider_id]},
+        providers={reg.provider_id: reg},
+        work_dir=tmp_path / str(kind),
+        cache_dir=tmp_path / ("cache-" + str(kind)),
+        context=AdmissionContext(instrument_kind=kind),
+    )
+    with pytest.raises(AdmissionError, match="instrument_kind"):
+        admit_capabilities(req)
+    assert not calls
+
+
+def test_v2_rejects_observation_demand_before_fetch(tmp_path):
+    from joseph_dal.futures_schema import validate_request
+
+    with pytest.raises(ValueError, match="future-bar"):
+        validate_request("contract-observation", instrument_kind="futures", version="1")
+    req = AdmissionRequest(
+        demands={"contract-observation": {CoverageCell("contract-observation", DAY, "CFFEX.IF")}},
+        sources={"contract-observation": ["x"]},
+        providers={},
+        work_dir=tmp_path / "work",
+    )
+    with pytest.raises((AdmissionError, ValueError), match="future-bar"):
+        admit_capabilities(req)
+
+
+def test_manifest_ref_and_config_error_exports():
+    from pathlib import Path
+
+    from joseph_dal import ConfigError, ManifestRef
+
+    assert issubclass(ConfigError, ValueError)
+    ref = ManifestRef(path=Path("bundle.json"), sha256="ab" * 32)
+    assert ref.path == Path("bundle.json") and isinstance(ref.path, Path)
+    req = AdmissionRequest(
+        demands={"execution-costs": {CoverageCell("execution-costs", DAY, None)}},
+        sources={},
+        providers={},
+        work_dir=Path("work"),
+        manifest=ref,
+    )
+    assert req.manifest == ref
+    with pytest.raises(ConfigError):
+        ManifestRef(path="", sha256="ab" * 32)
+    with pytest.raises(ConfigError):
+        ManifestRef(path=123, sha256="ab" * 32)  # type: ignore[arg-type]
+    for bad in ("short", "g" * 64, "a" * 63, 123):
+        with pytest.raises(ConfigError):
+            ManifestRef(path=Path("bundle.json"), sha256=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "field", ["revisions", "replay_manifests", "lake_snapshots", "expected_records"]
+)
+def test_manifest_ref_rejects_legacy_pin_mixing(field):
+    from pathlib import Path
+
+    from joseph_dal import ConfigError, ManifestRef, validate_admission_config
+
+    ref = ManifestRef(path=Path("bundle.json"), sha256="cd" * 32)
+    legacy_value = {field: {"execution-terms": "pin"}}
+    with pytest.raises(ConfigError):
+        AdmissionRequest(
+            demands={"execution-terms": {CoverageCell("execution-terms", DAY, None)}},
+            sources={},
+            providers={},
+            work_dir=Path("work"),
+            manifest=ref,
+            **legacy_value,
+        )
+    with pytest.raises(ConfigError):
+        validate_admission_config(manifest=ref, **legacy_value)
+    # legacy mode without manifest keeps original rules (no ConfigError from manifest mixing)
+    validate_admission_config()
+
+
+def test_manifest_execution_fails_closed_in_package_one(tmp_path):
+    from pathlib import Path
+
+    from joseph_dal import ConfigError, ManifestRef
+
+    ref = ManifestRef(path=Path("bundle.json"), sha256="ef" * 32)
+    reg, cell, calls = _security_cost_reg()
+    req = AdmissionRequest(
+        demands={"execution-costs": {cell}},
+        sources={"execution-costs": [reg.provider_id]},
+        providers={reg.provider_id: reg},
+        work_dir=tmp_path / "work",
+        manifest=ref,
+    )
+    with pytest.raises((ConfigError, AdmissionError), match="manifest"):
+        admit_capabilities(req)
+    assert not calls
+
+
+def test_manifest_ref_module_and_execution_terms_constant_exports():
+    from joseph_dal import EXECUTION_TERMS, ManifestRef
+    from joseph_dal.admission import ManifestRef as AdmissionManifestRef
+
+    assert EXECUTION_TERMS == "execution-terms"
+    assert AdmissionManifestRef is ManifestRef
+
+
+def test_row_memory_source_applies_schema_pit_fields_without_provider_pit_fields():
+    from joseph_dal.memory_batch import admit_memory
+    from joseph_dal.row_registration import RowMemorySource
+
+    cap = "execution-terms"
+    cell = CoverageCell(cap, DAY, None)
+    schema = default_registry().for_capability(cap)
+    row = terms_row()
+    row.pop("known_at", None)
+    row.pop("timestamp", None)
+    spec = RowProviderSpec(
+        provider_id="memory-no-pit",
+        capability_id=cap,
+        fields=schema.fields,
+        pit_fields=(),
+        cell_key=lambda r: cell,
+        fetch=lambda cells: [dict(row)],
+    )
+    reg = register_row_provider(spec, registry=default_registry())
+    source = RowMemorySource(
+        spec,
+        reg.capabilities[cap],
+        reg.provider.row_conditional_fields,
+        reg.provider.row_covered_empty,
+        reg.provider.row_optional_pit_fields,
+        reg.provider.row_schema_fields,
+        schema_pit_fields=schema.pit_fields,
+    )
+    with pytest.raises(ValueError):
+        admit_memory({cell}, source)
+
+
+def test_binding_only_catalog_pin_excluded_only_when_pinned(tmp_path):
+    from test_capability_admission import _event_revision, _file_provider, _request
+
+    from joseph_dal import AdmissionContext, AdmissionError
+    from joseph_dal.admission import admit_capabilities
+
+    cat_cap = "future-contract-catalog"
+    day = DAY
+    stamp = STAMP
+    cat_cell = CoverageCell(cat_cap, day, "CFFEX.IF")
+    cat_event = (
+        cat_cell,
+        stamp,
+        {
+            "day": day.isoformat(),
+            "symbol": "CFFEX.IF2502",
+            "product": "CFFEX.IF",
+            "listing_date": "2024-01-01",
+            "maturity_date": "2025-02-21",
+            "multiplier": 300.0,
+            "tick_size": 0.2,
+            "known_at": stamp.isoformat(),
+        },
+    )
+    cat_provider = _file_provider("catalog", cat_cap, [cat_event])
+    cat_root = tmp_path / "catalog"
+    _event_revision(cat_root, cat_cap, [cat_event])
+    bar_cell = CoverageCell("future-bar", day, "CFFEX.IF2502")
+    bar_event = (
+        bar_cell,
+        stamp,
+        {
+            "day": day.isoformat(),
+            "symbol": "CFFEX.IF2502",
+            "close": 3.0,
+            "known_at": stamp.isoformat(),
+        },
+    )
+    bar_provider = _file_provider("future", "future-bar", [bar_event])
+    bar_root = tmp_path / "future"
+    _event_revision(bar_root, "future-bar", [bar_event])
+    sources = {cat_cap: ["catalog"], "future-bar": ["future"]}
+    providers = {"catalog": cat_provider, "future": bar_provider}
+    context = AdmissionContext(
+        session_days=frozenset({day}), cutoff=stamp, instrument_kind="futures"
+    )
+
+    with pytest.raises(
+        AdmissionError,
+        match="explicit replay requires pins for all sources and no cache_dir.*future-contract-catalog",
+    ):
+        admit_capabilities(
+            _request(
+                tmp_path / "unpinned",
+                {"future-bar": {bar_cell}},
+                sources,
+                providers,
+                revisions={"future-bar": [bar_root]},
+                context=context,
+            )
+        )
+
+    result = admit_capabilities(
+        _request(
+            tmp_path / "pinned",
+            {"future-bar": {bar_cell}},
+            sources,
+            providers,
+            revisions={cat_cap: [cat_root], "future-bar": [bar_root]},
+            context=context,
+        )
+    )
+    assert result.capability("future-bar").scope == frozenset({bar_cell})

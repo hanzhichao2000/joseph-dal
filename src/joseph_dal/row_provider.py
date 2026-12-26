@@ -641,6 +641,11 @@ class CapabilityDescriptorRegistry:
             raise ValueError(retired)
         if capability_id in self.descriptors_by_id:
             return capability_id
+        if capability_id == "contract-observation":
+            raise ValueError(
+                "retired capability 'contract-observation'; use 'future-bar' "
+                "(legacy replay in the original lock)"
+            )
         raise ValueError(f"unknown capability {capability_id!r}")
 
     def with_declarations(
@@ -761,6 +766,31 @@ def _clocked_fields(row: Row, stamp: datetime, fields: Iterable[str]) -> Row:
     return {**row, "availability": effective}
 
 
+def _schema_clocked_fields(
+    capability: str, row: Row, cutoff: datetime, *, index_context: bool = False
+) -> None:
+    """Validate schema-required clocks against the actual consumer cutoff."""
+    from joseph_dal.schemas import default_registry
+
+    try:
+        schema = default_registry().for_capability(capability)
+    except ValueError:
+        return
+    if not schema.require_field_clocks and not (
+        schema.index_field_clocks and (index_context or row.get("asset_type") == "INDEX")
+    ):
+        return
+    fields = set(schema.pit_fields) & set(row)
+    if schema.explicit_field_clocks:
+        clocks = row.get("field_known_at")
+        if not isinstance(clocks, Mapping):
+            raise ValueError(f"{capability}: field_known_at required")
+        for name in fields:
+            if row[name] is not None and name not in clocks:
+                raise ValueError(f"{capability}: field_known_at missing for {name}")
+    _clocked_fields(row, cutoff, fields)
+
+
 class SchemaReaderMissing(RowProviderError):
     """An admitted previous schema has no registered compatible reader."""
 
@@ -822,8 +852,17 @@ class CapabilitySchema:
     conditional_fields: tuple[str, ...] = ()
     optional_pit_fields: tuple[str, ...] = ()
     optional_fields: tuple[str, ...] = ()
+    require_field_clocks: bool = False
+    index_field_clocks: bool = False
+    explicit_field_clocks: bool = False
+    row_validator: Callable[[CoverageCell, Mapping[str, Any]], None] | None = None
+    unique_per_cell: bool = False
 
     def __post_init__(self) -> None:
+        if self.row_validator is not None and not callable(self.row_validator):
+            raise RowProviderError("schema row_validator must be callable")
+        if type(self.unique_per_cell) is not bool:
+            raise RowProviderError("schema unique_per_cell must be a bool")
         if not self.capability_id.strip() or not self.schema_version.strip():
             raise RowProviderError("capability schema requires an id and a schema version")
         _check_names(self.fields, owner=self.capability_id, label="fields")
@@ -946,6 +985,17 @@ class RowProviderSpec:
     auth_source: Callable[[], Mapping[str, Any]] | None = None
     transports: tuple[Transport, ...] = ("live", "file")
     supported_intervals: tuple[int, ...] = ()
+    evidence_type: str = "receipt"
+    evidence_ref: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.evidence_type not in ("receipt", "snapshot"):
+            raise RowProviderError(f"unsupported provider evidence_type {self.evidence_type!r}")
+        if not isinstance(self.evidence_ref, Mapping) or any(
+            not isinstance(key, str) for key in self.evidence_ref
+        ):
+            raise RowProviderError("provider evidence_ref must be a string-keyed mapping")
+        object.__setattr__(self, "evidence_ref", MappingProxyType(dict(self.evidence_ref)))
 
     @property
     def source(self) -> str:
@@ -1098,6 +1148,8 @@ class SchemaRegistry:
                 raise RowProviderError(
                     f"{owner} requires corporate-action fields {sorted(required)}"
                 )
+        if spec.capability_id == "security-status" and set(spec.fields) != set(schema.fields):
+            raise RowProviderError(f"{owner} requires all security-status fields")
         undeclared = set(spec.fields) - set(schema.fields)
         if undeclared:
             raise RowProviderError(
@@ -1138,6 +1190,21 @@ class SchemaRegistry:
         return spec
 
 
+def validate_security_status(
+    cell: CoverageCell, row: Mapping[str, Any], *, owner: str = "security-status"
+) -> None:
+    """Validate the typed state for one security and session."""
+    listing = row.get("listing_date")
+    if type(listing) is not date:
+        raise RowProviderError(f"{owner} requires listing_date as date")
+    if type(row.get("listed")) is not bool or type(row.get("tradable")) is not bool:
+        raise RowProviderError(f"{owner} requires listed and tradable as bool")
+    if cell.day is None or (cell.day < listing and (row["listed"] or row["tradable"])):
+        raise RowProviderError(f"{owner} requires explicit unlisted, untradable pre-listing status")
+    if not row["listed"] and row["tradable"]:
+        raise RowProviderError(f"{owner} cannot be tradable while unlisted")
+
+
 def check_missing(
     spec: RowProviderSpec, cell: CoverageCell, row: Row, *, conditional_fields: tuple[str, ...] = ()
 ) -> tuple[str, ...]:
@@ -1147,6 +1214,8 @@ def check_missing(
     """
     row = normalize_row(spec, row)
     owner = f"row provider {spec.provider_id!r} row for {cell}"
+    if spec.capability_id == "security-status":
+        validate_security_status(cell, row, owner=owner)
     if spec.capability_id == "execution-terms" or (
         spec.capability_id == "future-contract-catalog" and "tick_size" in spec.fields
     ):
@@ -1281,8 +1350,18 @@ def missing_required_fields(
     return tuple(gaps)
 
 
-def normalize_row(spec: RowProviderSpec, row: Row) -> Row:
-    """Normalize contract-day NaN amount before either storage or memory admission."""
+def normalize_row(spec: RowProviderSpec | CapabilitySchema, row: Row) -> Row:
+    """Normalize supported values before either storage or memory admission."""
+    if spec.capability_id == "corporate-action":
+        result = dict(row)
+        for name in ("publication_date", "record_date", "ex_date", "payment_date"):
+            value = result.get(name)
+            if isinstance(value, str):
+                try:
+                    result[name] = date.fromisoformat(value)
+                except ValueError:
+                    pass  # The existing event validator reports invalid dates.
+        return result
     amount = row.get("amount")
     if spec.capability_id == "future-bar" and isinstance(amount, float) and isnan(amount):
         return {**row, "amount": None}

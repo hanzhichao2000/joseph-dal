@@ -30,7 +30,6 @@ from joseph_dal.universe_filter import (
     NormalNull,
     Receipt,
     Resolved,
-    admitted_catalog,
     admitted_observations,
 )
 
@@ -204,9 +203,9 @@ def _required_fields(marker: str, config: dict[str, Any]) -> set[str]:
 class FuturesUniverseFilter:
     selectors = ("%1", "@1", "$1", "*1")
 
-    def __init__(self, *, futures_v2: bool = False) -> None:
-        self._daily = futures_v2
-        self._catalog = daily_catalog if futures_v2 else admitted_catalog
+    def __init__(self) -> None:
+        self._daily = True
+        self._catalog = daily_catalog
 
     def ranked_window(
         self,

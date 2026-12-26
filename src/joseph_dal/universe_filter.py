@@ -259,7 +259,7 @@ def admitted_observations(result: Any, cells: frozenset[Any]) -> tuple[list[Any]
     return rows, tuple(sorted(identities))
 
 
-def activate_filters(names: list[str], *, futures_v2: bool = False) -> dict[str, Any]:
+def activate_filters(names: list[str]) -> dict[str, Any]:
     entries = list(entry_points(group=ENTRY_POINT_GROUP))
     if len(set(names)) != len(names):
         raise ValueError("duplicate Universe plugin activation")
@@ -272,7 +272,7 @@ def activate_filters(names: list[str], *, futures_v2: bool = False) -> dict[str,
 
             if matches:
                 raise ValueError(f"Universe plugin {name!r} missing or duplicated")
-            plugin = FuturesUniverseFilter(futures_v2=futures_v2)
+            plugin = FuturesUniverseFilter()
         else:
             if len(matches) != 1:
                 raise ValueError(f"Universe plugin {name!r} missing or duplicated")

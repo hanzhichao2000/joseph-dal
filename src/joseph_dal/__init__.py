@@ -27,6 +27,7 @@ from joseph_dal.capability_ids import (
     CORPORATE_ACTION,
     CUSTOMIZED_DATA,
     EXECUTION_COSTS,
+    EXECUTION_TERMS,
     FUTURE_BAR,
     FUTURE_BAR_MINUTE,
     FUTURE_CONTRACT_AUTHORITY,
@@ -35,12 +36,14 @@ from joseph_dal.capability_ids import (
     FUTURES_OPEN,
     INDEX_CONSTITUENTS,
     RETIRED_CAPABILITY_IDS,
+    SECURITY_STATUS,
     SPOT_BAR,
     SPOT_BAR_MINUTE,
     TRADING_CALENDAR,
 )
 from joseph_dal.contract_binding import (
     ContractBinding,
+    ManifestRef,
     contract_binding_scope,
     current_contract_binding,
 )
@@ -49,6 +52,7 @@ from joseph_dal.coverage import CoverageCell
 from joseph_dal.daily_inputs import DailyObservation, DailyReport, prepare_daily
 from joseph_dal.demand import DailyInput, DailyPlan, DailyWindow, MarketException, plan_daily
 from joseph_dal.exceptions import (
+    ConfigError,
     DalHostError,
     LiveTransportRefused,
     ProviderDiscoveryError,
@@ -57,6 +61,10 @@ from joseph_dal.exceptions import (
 )
 from joseph_dal.function_source import LocalResult, LocalSource, local, replay_local
 from joseph_dal.host import admit, discover_providers, locate
+from joseph_dal.manifest_replay import (
+    role_from_preflight_manifest,
+    write_bundle_manifest,
+)
 from joseph_dal.memory_batch import (
     MEMORY_MODE,
     MemoryPreflight,
@@ -64,6 +72,7 @@ from joseph_dal.memory_batch import (
     MemorySource,
     admit_memory,
 )
+from joseph_dal.physical_member import PhysicalMemberDemand, PhysicalMemberProof
 from joseph_dal.protocols import (
     PROVIDER_ENTRY_POINT_GROUP,
     AuthDeclaring,
@@ -107,6 +116,7 @@ __all__ = [
     "CORPORATE_ACTION",
     "CUSTOMIZED_DATA",
     "EXECUTION_COSTS",
+    "EXECUTION_TERMS",
     "FUTURES_OPEN",
     "FUTURE_BAR",
     "FUTURE_BAR_MINUTE",
@@ -117,6 +127,7 @@ __all__ = [
     "MEMORY_MODE",
     "PROVIDER_ENTRY_POINT_GROUP",
     "RETIRED_CAPABILITY_IDS",
+    "SECURITY_STATUS",
     "SPOT_BAR",
     "SPOT_BAR_MINUTE",
     "TRADING_CALENDAR",
@@ -135,6 +146,7 @@ __all__ = [
     "CapabilityDescriptor",
     "CapabilityDescriptorRegistry",
     "CapabilityPolicy",
+    "ConfigError",
     "ContractBinding",
     "CoverageCell",
     "DailyInput",
@@ -150,10 +162,13 @@ __all__ = [
     "LiveTransportRefused",
     "LocalResult",
     "LocalSource",
+    "ManifestRef",
     "MarketException",
     "MemoryPreflight",
     "MemoryRevision",
     "MemorySource",
+    "PhysicalMemberDemand",
+    "PhysicalMemberProof",
     "PolicyPredicate",
     "PolicyRule",
     "Preflight",
@@ -198,9 +213,11 @@ __all__ = [
     "resolve_capability_id",
     "resolve_expected_record",
     "revision_identity",
+    "role_from_preflight_manifest",
     "select_preflight",
     "validate_admission_config",
     "validate_capability_id",
     "validate_capability_keys",
     "verify_revision",
+    "write_bundle_manifest",
 ]

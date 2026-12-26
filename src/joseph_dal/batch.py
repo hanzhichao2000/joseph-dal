@@ -734,8 +734,8 @@ class _BatchSource:
             coverage = self.coverage(revision)
             if not isinstance(value, frozenset) or not value <= coverage.cells:
                 raise ValueError("invalid empty coverage proof")
-            has_manifest = any(f.path == _MANIFEST_PATH for f in revision.record.files)
-            if has_manifest or self.legacy_adapter is None:
+            declared = {f.path for f in revision.record.files}
+            if _MANIFEST_PATH in declared or "row-format.json" in declared:
                 manifest = read_partition_manifest(revision)
                 proven = manifest.empty_cells
                 if self.legacy_adapter is not None and self.legacy_capability_id:
@@ -753,9 +753,13 @@ class _BatchSource:
                     )
                 if not value <= proven:
                     raise ValueError("invalid empty coverage proof")
+            elif value and not (
+                self.registration.trusted_local and self.legacy_adapter is not None
+            ):
+                raise ValueError("invalid empty coverage proof")
             return value
-        except Exception as exc:  # noqa: BLE001
-            raise self._failed("empty coverage proof", exc) from None
+        except Exception as exc:
+            raise DalHostError(f"{self._failed('empty coverage proof', exc)}: {exc}") from exc
 
     def iter_events(
         self, revision: AdmittedRevision, capability: str
@@ -1013,6 +1017,7 @@ def select_preflight(
                         registration.provider.row_covered_empty,
                         registration.provider.row_optional_pit_fields,
                         registration.provider.row_schema_fields,
+                        schema_pit_fields=registration.provider.row_schema_pit_fields,
                     )
                 try:
                     with (

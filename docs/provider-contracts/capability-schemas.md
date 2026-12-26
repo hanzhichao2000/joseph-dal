@@ -11,21 +11,28 @@ exchange-qualified symbol as its instrument identity and adds no asset-type dime
 <!-- registry-directory:start -->
 | Capability | Version | Fields and point-in-time rules |
 | --- | --- | --- |
-| `contract-observation` | `1` | `open_interest` (known_at), `volume` (known_at), `close` (known_at) |
 | `corporate-action` | `1` | `event_id` (with row), `event_type` (known_at), `publication_date` (known_at), `record_date` (known_at), `ex_date` (known_at), `payment_date` (known_at), `cash_dividend` (known_at), `currency` (known_at), `conversion_ratio` (known_at) |
 | `customized-data` | `local-daily-v2` | `payload` (with row) |
 | `execution-costs` | `1` | `rate` (known_at), `fixed_per_lot` (known_at), `multiplier` (known_at), `close_rate` (known_at), `close_today_rate` (known_at), `close_fixed_per_lot` (known_at), `close_today_fixed_per_lot` (known_at) |
-| `future-bar` | `1` | `product` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at), `open_interest` (known_at), `settle` (known_at), `amount` (known_at), `amount_basis` (with row), `amount_derived_from` (with row), `amount_estimator` (with row), `amount_estimator_version` (with row), `amount_exact` (with row), `listing_date` (known_at), `maturity_date` (known_at), `multiplier` (known_at), `margin_rate` (known_at), `margin_rate_long` (known_at), `margin_rate_short` (known_at), `hedge_margin_rate_long` (known_at), `hedge_margin_rate_short` (known_at) |
+| `execution-terms` | `1` | `effective_from` (known_at), `effective_to` (known_at), `rate` (known_at), `fixed_per_lot` (known_at), `close_rate` (known_at), `close_today_rate` (known_at), `close_fixed_per_lot` (known_at), `close_today_fixed_per_lot` (known_at), `margin_rate_long` (known_at), `margin_rate_short` (known_at), `hedge_margin_rate_long` (known_at), `hedge_margin_rate_short` (known_at) |
+| `future-bar` | `2` | `product` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at), `open_interest` (known_at), `settle` (known_at), `amount` (known_at), `amount_basis` (with row), `amount_derived_from` (with row), `amount_estimator` (with row), `amount_estimator_version` (with row), `amount_exact` (with row) |
 | `future-bar-minute` | `1` | `bar_timestamp` (with row), `instrument` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at) |
 | `future-contract-authority` | `1` | `observed_at` (known_at), `fields` (known_at) |
-| `future-contract-catalog` | `1` | `product` (known_at), `listing_date` (known_at), `maturity_date` (known_at) |
+| `future-contract-catalog` | `2` | `product` (known_at), `listing_date` (known_at), `maturity_date` (known_at), `multiplier` (known_at), `tick_size` (known_at) |
 | `future-member-positions` | `1` | `observed_at` (known_at), `report_at` (known_at), `available_at` (known_at), `availability_evidence_sha256` (known_at), `evidence_sha256` (known_at), `long` (known_at), `short` (known_at) |
 | `futures_open` | `1` | `day` (with row), `subject` (with row), `symbol` (with row), `timestamp` (known_at), `known_at` (known_at), `session_open` (known_at), `tradable` (known_at), `capacity` (known_at), `price` (known_at) |
 | `index-constituents` | `1` | `provider_code` (with row), `membership` (known_at), `weights` (known_at) |
+| `security-status` | `1` | `listing_date` (known_at), `listed` (known_at), `tradable` (known_at) |
 | `spot-bar` | `1` | `open` (with row), `high` (with row), `low` (with row), `close` (known_at), `adj_close` (known_at), `volume` (with row), `amount` (known_at), `dividend` (with row), `split` (with row), `payment` (with row), `tradable` (with row), `asset_type` (with row) |
 | `spot-bar-minute` | `1` | `bar_timestamp` (with row), `instrument` (with row), `open` (known_at), `high` (known_at), `low` (known_at), `close` (known_at), `volume` (known_at) |
 | `trading-calendar` | `1` | `is_trading` (known_at) |
 <!-- registry-directory:end -->
+
+`security-status` covers each requested `(day, symbol)` with exactly one row. Its
+`listing_date` is a date and `listed` and `tradable` are booleans. Before listing,
+both flags must be false; an unlisted security cannot be tradable. Each field has
+its own timezone-aware `field_known_at` clock; row-level `known_at` cannot replace
+those field clocks. Missing status is not an unlisted status.
 
 `RETIRED_CAPABILITY_IDS` names retired vocabulary without a canonical replacement
 (`futures_bars`, `research-decision-clock`, `research-futures-day`). New configuration,
@@ -55,6 +62,13 @@ fields for `spot-bar`. Their explicit field availability or row `known_at` must 
 than the event time; ordinary spot v1 field rules remain unchanged. Index values and clocks
 are never inferred from a symbol or filled in when absent. Index rows must not carry
 schema fields that the provider did not declare; non-schema metadata remains available.
+
+For current futures bars, contract catalogs, execution terms, futures minute bars,
+and index minute rows, every supplied schema point-in-time field requires a
+timezone-aware `field_known_at`, `availability`, or row `known_at` clock. The provider's `pit_fields`
+declaration cannot disable this rule. A cutoff supplied to admission or reading
+is checked against those field clocks; row-level `known_at` remains available to
+schemas that allow it as a fallback.
 
 For the bar capabilities the row key `timestamp` is the availability time of the bar
 and `bar_timestamp` is the bar's own (bar-end) label; they are different values.
@@ -142,14 +156,115 @@ its reader has no cutoff interface. `spot-bar` remains an independent capability
 close and its availability must be supplied by the provider when known, and consumers must
 not apply the same adjustment twice.
 
-## Opt-in futures schemas
+## Futures schemas, retirement and legacy replay
 
-Use `default_registry(futures_v2=True)` for row registration and pass
-`futures_v2=True` to `default_capability_registry`, `installed_support`,
-`validate_admission_config` and `AdmissionRequest` for the same run. The table above
-describes the default registry. Keep the original registry, reader, source and fixed
-manifest together for legacy replay. A v1 bar or catalog revision cannot fill a v2
-cache gap. Coverage keys remain capability, day, symbol and interval.
+`default_registry()` registers the schemas in the table above directly; there is
+no `futures_v2` boolean switch on `default_registry`, `default_capability_registry`,
+`installed_support`, `validate_admission_config`, `AdmissionRequest` or
+`FuturesUniverseFilter`. Callers passing the removed `futures_v2` keyword now
+get `TypeError`, and installing from `main` after this change drops v1 futures
+readability (pin the original lock for legacy replay). Candidate locks use this
+unified vocabulary; existing deployments keep their original dependency lock
+and default configuration.
+
+`contract-observation` is retired from the current registry and capability
+vocabulary; V2 admission refuses it before fetching and points to `future-bar`
+projection and catalog-derived selection. Legacy futures `execution-costs` rows
+or v1 bar/catalog rows relabelled with a new `schema_version` are refused by
+schema version and field checks. Keep the original lock environment, original
+registry, reader, source and fixed manifest together for legacy replay; V2
+consumption rejects old `schema_version` pins and does not decode them as v2. A
+v1 bar or catalog revision cannot fill a v2 cache gap. Coverage keys remain
+capability, day, symbol and interval. Futures daily terms use `execution-terms`
+and `trading_inputs`; legacy futures `execution-costs` is not the V2 terms path.
+
+Securities daily `execution-costs` remains available for `instrument_kind` in
+`tradable_spot`, `etf` or `index` (declared via
+`AdmissionContext(instrument_kind=...)`) with zero futures catalog binding. A
+missing, ambiguous or `futures` `instrument_kind` for `execution-costs` is
+refused before fetching.
+
+For replay of an externally pinned manifest, `AdmissionRequest(manifest=...)` and
+`validate_admission_config(..., manifest=...)` accept a `ManifestRef(path, sha256)`
+(`joseph_dal.ManifestRef`) or an equivalent mapping with `path` and a 64-hex
+`sha256`. `manifest` cannot be combined with non-empty `revisions`,
+`replay_manifests`, `lake_snapshots` or `expected_records`; invalid shapes or
+such combinations raise `joseph_dal.ConfigError` (a `ValueError`) during config
+validation, before admission. Omitting `manifest` keeps the existing pinning
+rules. Manifest mode refuses `authority` receipts and the `live` read policy.
+
+A manifest bundle is a JSON object with exactly two top-level keys: `version`
+whose value is the integer `1` (booleans, strings and other integers are refused)
+and `roles` which must be a mapping; a bare top-level role map or unknown version
+is refused. Keys of `roles` are canonical capability role IDs (for example
+`future-bar`, `future-contract-catalog`, `execution-terms`, `spot-bar`,
+`trading-calendar`). Every role has exactly one configured source provider in
+`AdmissionRequest.sources` and exactly one of two mutually exclusive reference
+forms:
+
+- Receipt role: only a non-empty `revisions` list. Every item has `root`
+  (absolute path or a path relative to the manifest file directory),
+  `revision_id`, `content_digest` and `scope` (canonical coverage cell objects
+  with `day`, `symbol`, `capability_id`, and `interval` when applicable).
+- Snapshot pin role: exactly `pin` (64-char lowercase hex snapshot digest),
+  `root` (snapshot root, absolute or relative to the manifest file directory)
+  and `scope` (non-empty canonical coverage cells). A role containing both
+  `revisions` and snapshot pin keys, or missing any of the three keys, fails
+  before data access.
+
+A single bundle may mix receipt roles and snapshot pin roles under different
+capability role keys; each role is verified and replayed through its own pinned
+channel and each role keeps its own single source.
+
+Provider configuration requirements per role kind are checked before trading:
+
+- Receipt role: the single configured provider for that role capability declares
+  the pinned `capability_id`, `source` and `schema_version`, supplies coverage for
+  the pinned receipts and decodes those revisions normally. Legacy receipt pin
+  and authority rules do not override manifest receipt references.
+- Snapshot pin role: the single configured provider must be a file-only
+  `RowProviderSpec` provider declaring `evidence_type="snapshot"` and
+  `transports=("file",)` whose declared row fields match `snapshot_layout` for
+  `pin` and `root`. If the provider `evidence_ref` or `provider_settings` entry
+  carries `root`/`pin`, both must match the manifest snapshot role's `root` and
+  `pin` exactly; provider settings locate the pinned snapshot only and cannot
+  substitute a different pin. Each capability's snapshot proof, verification and
+  `lake_snapshot` provenance apply only to that capability's role; a snapshot pin
+  on one role never exempts or annotates receipt roles in the same request. Write one with
+`joseph_dal.write_bundle_manifest(path, roles)` and convert a successful
+preflight manifest with `joseph_dal.role_from_preflight_manifest(doc)`.
+
+Admission first checks the external `sha256` against the manifest file bytes,
+then independently admits every pinned revision receipt from its own `root`
+(verifying every recorded file digest and partition evidence), matches
+`revision_id`, `content_digest`, capability, source and schema version, and checks
+each declared fixed `scope` against verified receipt coverage. It never trusts a
+manifest to prove its own contents and never falls back to a cache revision,
+provider setting or newer local publication: inner preflights always run in
+`strict_local` mode with `cache_dir=None` and never dispatch or construct a live
+client. Role keys must match their revision capabilities; missing demanded
+roles, missing reference fields, out-of-scope requests or digest mismatches fail
+before data access or trading.
+
+For each request DAL verifies `requested` is within the role's fixed covered
+scope, then takes `scope & requested` on an in-memory copy of each entry. The
+bundle file and parent entries are never modified, so overlapping subrange
+requests read the same rows, identities and explicit empty evidence from the
+same pinned revisions. Fixed manifest roles skip product auto-binding and
+catalog-binding demand expansion; inner preflights run with ambient
+`ContextVar` `contract_binding` cleared and explicit row-trimming bindings
+dropped, and admitted windows and `open_export`/`open_revision`/`read_export`
+replay keep that isolation so an outer `IF`-only binding never trims stored
+multi-product scope. Non-fixed requests keep their existing binding and pin
+rules.
+
+Snapshot pin roles verify the pin against the snapshot manifest digest and leaf
+content through the existing snapshot proof path, so a provider's configured
+`root`/`pin` can only locate the matching pinned snapshot and cannot replace the
+manifest reference. Context `cutoff` is passed to snapshot admission checks
+(catalog completeness, event and field clocks must be no later than cutoff), and
+on manifest windows a caller-supplied read `cutoff` can only tighten the
+admission `context.cutoff` ceiling, never relax it.
 
 - `future-bar` v2 retains product, OHLC, volume, open interest, settlement, amount
   and the existing conditional amount evidence. It drops the eight optional v1 fields.
@@ -175,3 +290,13 @@ cache gap. Coverage keys remain capability, day, symbol and interval.
 Use `AdmissionContext(instrument_kind="futures")` for futures. Securities using
 daily `execution-costs` v1 declare `tradable_spot`, `etf` or `index` on that
 capability to avoid a futures catalog request. This does not alter securities fees.
+
+Fixed manifest requests may supply `PhysicalMemberDemand(day, product, symbol, cutoff)`
+in `AdmissionRequest.physical_member_demands` together with `execution-terms`. DAL
+verifies the existing catalog role's complete fixed storage before projecting only
+requested members into `AdmissionResult.physical_member_proofs` and terms. A proof
+is not a complete or empty product roster. Each member's cutoff applies to its
+source field clocks and its catalog `multiplier` and `tick_size`. The proof's
+`known_at` is the original timezone-aware catalog row clock; it must be present
+and no later than the cutoff. No new pin or caller-supplied binding can substitute
+for this evidence.

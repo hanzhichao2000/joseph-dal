@@ -235,7 +235,7 @@ def make_catalog_lake_export(
     from joseph_dal.row_registration import register_row_provider
     from joseph_dal.schemas import default_registry
 
-    registry = default_registry(futures_v2=True)
+    registry = default_registry()
     schema = registry.for_capability("future-contract-catalog")
     clocks = {CAT_D1: CAT_CLOCK1, CAT_D2: CAT_CLOCK2}
 
@@ -293,7 +293,6 @@ def make_catalog_lake_export(
         providers=providers_map(calendar_provider()) | {source: reg},
         sources={"trading-calendar": ["fixture-cal"]},
         lake_dir=lake_root / "_staging" / (stage_name or source),
-        futures_v2=True,
     )
     rids = {rev["record"]["revision_id"] for ch in doc["chunks"] for rev in ch["revisions"]}
     return LakeExport(doc, {r: CAT_FETCH_AT for r in rids}, "UTC", "fraction", "v1", "identity")
@@ -318,19 +317,21 @@ def test_catalog_covered_empty_roundtrip(tmp_path):
 
 
 def test_catalog_covered_empty_requires_completeness(tmp_path):
+    from joseph_dal.exceptions import DalHostError
+
     for mode in ("none", "non_empty"):
         root = tmp_path / mode
         root.mkdir()
-        item = make_catalog_lake_export(
-            root,
-            "src-a",
-            CAT_D1,
-            CAT_D2,
-            {CAT_D2},
-            {CAT_D1},
-            completeness_mode=mode,
-        )
-        with pytest.raises(ValueError, match="completeness"):
+        with pytest.raises((ValueError, DalHostError)) as info:
+            item = make_catalog_lake_export(
+                root,
+                "src-a",
+                CAT_D1,
+                CAT_D2,
+                {CAT_D2},
+                {CAT_D1},
+                completeness_mode=mode,
+            )
             publish_snapshot(
                 root,
                 [item],
@@ -338,6 +339,14 @@ def test_catalog_covered_empty_requires_completeness(tmp_path):
                 cutover=Cutover("CN", "future-contract-catalog", None, CAT_D2, "src-a", "src-a"),
                 parent=None,
             )
+        chain = []
+        seen = set()
+        cur: BaseException | None = info.value
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            chain.append(str(cur))
+            cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        assert "completeness" in "\n".join(chain)
         assert not list(root.glob("*.json"))
 
 
@@ -431,3 +440,61 @@ def test_catalog_covered_empty_tamper_refused(tmp_path):
     next((root / "objects").rglob("*.parquet")).write_bytes(b"tampered")
     with pytest.raises(ValueError):
         read_snapshot(root, pin, [CAT_C1, CAT_C2])
+
+
+def test_leaf_unknown_source_and_conflicting_source_rejected(tmp_path):
+    root = tmp_path / "lake"
+    root.mkdir()
+    early = batch(root / "s1", "early", D, D)
+    rogue = batch(root / "s2", "rogue", E, E)
+    with pytest.raises(ValueError, match="unknown source"):
+        publish_snapshot(
+            root,
+            [early, rogue],
+            DEMAND,
+            cutover=POLICY,
+            parent=None,
+        )
+    assert current_snapshot(root) is None
+
+
+def test_compare_deliveries_separates_raw_digest_and_business_rows(tmp_path):
+    from joseph_dal.lake_snapshot import compare_deliveries
+
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    root_a.mkdir()
+    root_b.mkdir()
+    items_a = [batch(root_a / "x", "early", D, D), batch(root_a / "y", "late", D, E)]
+    items_b = [
+        replace(item, timezone="Asia/Shanghai")
+        for item in (batch(root_b / "x", "early", D, D), batch(root_b / "y", "late", D, E))
+    ]
+    pin_a = publish(root_a, items_a)
+    pin_b = publish(root_b, items_b)
+    assert pin_a != pin_b
+
+    cmp = compare_deliveries(root_a, pin_a, pin_b, DEMAND, other_root=root_b)
+    assert cmp.raw_digest_equal is False
+    assert cmp.unit_semantics_equal is True
+    assert cmp.business_equal is True
+
+    same = compare_deliveries(root_a, pin_a, pin_a, DEMAND)
+    assert same.raw_digest_equal is True and same.business_equal is True
+
+    root_c = tmp_path / "c-root"
+    root_c.mkdir()
+    items_c = [
+        replace(item, units="basis_point", source_units="basis_point")
+        for item in (batch(root_c / "x", "early", D, D), batch(root_c / "y", "late", D, E))
+    ]
+    pin_c = publish(root_c, items_c)
+    units_cmp = compare_deliveries(root_a, pin_a, pin_c, DEMAND, other_root=root_c)
+    assert units_cmp.raw_digest_equal is False
+    assert units_cmp.unit_semantics_equal is False
+    assert units_cmp.business_equal is False
+
+    manifest_b = root_b / f"{pin_b}.json"
+    manifest_b.write_bytes(manifest_b.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="digest"):
+        compare_deliveries(root_a, pin_a, pin_b, DEMAND, other_root=root_b)

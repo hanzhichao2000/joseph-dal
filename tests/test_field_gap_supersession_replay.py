@@ -2,13 +2,14 @@ import json
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
+from conftest import v1_test_registry
 
 from joseph_dal.batch import select_preflight
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import GapError, SourceSpec, preflight
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
-from joseph_dal.schemas import CONTRACT_DAY, default_registry
+from joseph_dal.schemas import CONTRACT_DAY
 from joseph_dal.streaming import open_stream
 from joseph_dal.verify import admit_receipt_file
 
@@ -62,7 +63,7 @@ def _registration(fetch):
         ),
         fetch=fetch,
     )
-    return register_row_provider(spec, registry=default_registry())
+    return register_row_provider(spec, registry=v1_test_registry())
 
 
 def _run(fetch, tmp_path):

@@ -66,6 +66,7 @@ class MemoryPreflight(PreflightResult):
     """
 
     _rows: tuple[tuple[datetime, str], ...] = ()
+    _cells: tuple[CoverageCell, ...] = ()
 
     @property
     def rows(self) -> tuple[tuple[datetime, Mapping[str, Any]], ...]:
@@ -201,7 +202,9 @@ def admit_memory(demand: Iterable[CoverageCell], source: MemorySource) -> Memory
         "rows": len(rows),
         "covered_empty": _cells(empty),
     }
-    return MemoryPreflight((revision,), [], manifest, frozenset(), rows)
+    return MemoryPreflight(
+        (revision,), [], manifest, frozenset(), rows, tuple(cell for _, _, cell, _ in collected)
+    )
 
 
 def _cells(cells: Iterable[CoverageCell]) -> list[dict[str, str | int | None]]:

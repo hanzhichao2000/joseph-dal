@@ -87,8 +87,10 @@ src/joseph_dal/journal.py
 src/joseph_dal/lake_admission.py
 src/joseph_dal/lake_snapshot.py
 src/joseph_dal/legacy_adapter.py
+src/joseph_dal/manifest_replay.py
 src/joseph_dal/memory_batch.py
 src/joseph_dal/partitioned.py
+src/joseph_dal/physical_member.py
 src/joseph_dal/pit_availability.py
 src/joseph_dal/preflight.py
 src/joseph_dal/preflight_cache.py
@@ -132,6 +134,7 @@ tests/test_capability_context_validation.py
 tests/test_capability_ids.py
 tests/test_capability_retired_and_projection.py
 tests/test_catalog_coverage_complete.py
+tests/test_catalog_empty_proof.py
 tests/test_cli.py
 tests/test_cnequity_acquisition.py
 tests/test_cnequity_coverage.py
@@ -192,9 +195,13 @@ tests/test_legacy_pin_incompatible.py
 tests/test_local.py
 tests/test_local_rows.py
 tests/test_manifest_persisted_on_gap.py
+tests/test_manifest_replay.py
 tests/test_memory_batch.py
 tests/test_minute_interval_declaration.py
 tests/test_partitioned.py
+tests/test_physical_member.py
+tests/test_pit_clock_preserve.py
+tests/test_pit_cutoff_policy.py
 tests/test_pit_markers_carried.py
 tests/test_preflight.py
 tests/test_preflight_api.py
@@ -227,6 +234,7 @@ tests/test_row_provider.py
 tests/test_row_registration.py
 tests/test_row_store.py
 tests/test_schema_gate.py
+tests/test_security_status_fixed_scan.py
 tests/test_selection_contract.py
 tests/test_selection_explain.py
 tests/test_shared_schemas.py

@@ -16,10 +16,26 @@ SHARED = (
     "future-contract-catalog",
     "trading-calendar",
     "execution-costs",
-    "contract-observation",
+    "execution-terms",
     "future-bar-minute",
     "spot-bar-minute",
+    "security-status",
 )
+
+
+def test_security_status_descriptor():
+    from joseph_dal import SECURITY_STATUS
+    from joseph_dal.schemas import capability_descriptor
+
+    descriptor = capability_descriptor(SECURITY_STATUS)
+    assert descriptor.schema.schema_version == "1"
+    assert descriptor.schema.fields == ("listing_date", "listed", "tradable")
+    assert descriptor.schema.pit_fields == descriptor.schema.fields
+    assert descriptor.schema.row_validator is not None
+    assert descriptor.schema.unique_per_cell is True
+    assert descriptor.demand_shape.dimensions == ("day", "symbol")
+
+
 CATALOG = Path(__file__).parents[1] / "docs" / "provider-contracts" / "capability-schemas.md"
 
 
@@ -29,6 +45,7 @@ def test_registry_owns_one_schema_per_shared_capability():
         assert registry.for_capability(capability).capability_id == capability
     assert registry.for_capability("spot-bar-minute").capability_id == "spot-bar-minute"
     assert "index-bar-minute" not in registry
+    assert "contract-observation" not in registry
     with pytest.raises(RowProviderError, match="already has a DAL schema"):
         registry.register(schemas.CONTRACT_DAY)
 
@@ -41,8 +58,10 @@ def test_existing_spot_v1_field_clocks_remain_unchanged():
 
 def test_contract_day_carries_point_in_time_amount_and_its_basis():
     schema = default_registry().for_capability("future-bar")
-    assert {"amount", "amount_basis", "amount_derived_from"} <= set(schema.fields)
-    assert {"amount", "multiplier", "margin_rate"} <= set(schema.pit_fields)
+    assert {"amount", "amount_basis"} <= set(schema.fields)
+    assert "margin_rate" not in schema.fields and "multiplier" not in schema.fields
+    assert "amount" in schema.pit_fields
+    assert {"amount_basis"} <= set(schema.conditional_fields)
     assert schemas.AMOUNT_BASES == ("vendor_reported", "estimated")
     assert schemas.AMOUNT_ESTIMATOR_INPUTS == ("volume", "multiplier", "high", "low", "close")
 
@@ -67,53 +86,16 @@ def test_catalog_states_amount_basis_estimator_and_exclusion_rule():
 
 def test_contract_day_fields_and_pit_fields_are_pinned():
     schema = default_registry().for_capability("future-bar")
-    assert schema.schema_version == "1"
-    assert schema.fields == (
-        "product",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "open_interest",
-        "settle",
-        "amount",
-        "amount_basis",
-        "amount_derived_from",
-        "amount_estimator",
-        "amount_estimator_version",
-        "amount_exact",
-        "listing_date",
-        "maturity_date",
-        "multiplier",
-        "margin_rate",
-        "margin_rate_long",
-        "margin_rate_short",
-        "hedge_margin_rate_long",
-        "hedge_margin_rate_short",
-    )
-    assert schema.pit_fields == (
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "open_interest",
-        "settle",
-        "amount",
-        "listing_date",
-        "maturity_date",
-        "multiplier",
-        "margin_rate",
-        "margin_rate_long",
-        "margin_rate_short",
-        "hedge_margin_rate_long",
-        "hedge_margin_rate_short",
-    )
+    assert schema.schema_version == "2"
+    assert schema.fields == schemas.CONTRACT_DAY_V2.fields
+    assert schema.pit_fields == schemas.CONTRACT_DAY_V2.pit_fields
+    assert "margin_rate" not in schema.fields and "multiplier" not in schema.fields
 
 
 def test_missing_name_lists_round_trip_through_the_parquet_row_store(tmp_path):
-    registry = default_registry()
+    from conftest import v1_test_registry
+
+    registry = v1_test_registry()
     schema = registry.for_capability("future-bar")
     spec = RowProviderSpec(
         provider_id="fixture",

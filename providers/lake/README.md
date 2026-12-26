@@ -41,8 +41,8 @@ name = "lake_execution_terms"
 providers = discover_batch_providers(
     [joseph_dal_lake],
     provider_ids={name},
-    schemas=default_registry(futures_v2=True),
-    provider_settings={name: {"root": str(root), "pin": pin, "futures_v2": True}},
+    schemas=default_registry(),
+    provider_settings={name: {"root": str(root), "pin": pin}},
 )
 ```
 

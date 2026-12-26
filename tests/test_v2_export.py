@@ -1,4 +1,5 @@
 from contextlib import closing
+from dataclasses import replace
 
 import pytest
 from test_export import calendar_provider, providers_map
@@ -43,7 +44,7 @@ def snapshot(root, cap):
     }[cap]
     symbol = None if cap == "execution-terms" else row.get("subject", row["symbol"])
     cell = CoverageCell(cap, DAY, symbol)
-    schema = default_registry(futures_v2=True).for_capability(cap)
+    schema = default_registry().for_capability(cap)
     binding = (
         ContractBinding(by_product_day={("CFFEX.IF", DAY): ("CFFEX.IF2401",)})
         if cap == "execution-terms"
@@ -66,17 +67,14 @@ def snapshot(root, cap):
         sources={"trading-calendar": ["fixture-cal"]},
         lake_dir=root / "batch",
         contract_binding=binding,
-        futures_v2=True,
     )
     revision = doc["chunks"][0]["revisions"][0]
-    with pytest.raises(ValueError):
-        open_export(doc)
-    with closing(open_export(doc, futures_v2=True)) as stream:
+    with closing(open_export(doc)) as stream:
         assert stream.next()["symbol"] == row["symbol"]
         assert stream.peek() is None
-    with closing(open_revision(revision["root"], provider_id="offline", futures_v2=True)) as stream:
+    with closing(open_revision(revision["root"], provider_id="offline")) as stream:
         assert stream.next()["symbol"] == row["symbol"]
-    readers = load_local_readers({"offline": doc}, futures_v2=True)
+    readers = load_local_readers({"offline": doc})
     assert readers["offline"].capabilities[cap].schema_version == schema.schema_version
     batch = LakeExport(
         doc, {revision["record"]["revision_id"]: STAMP}, "UTC", "fraction", "v1", "identity"
@@ -109,21 +107,19 @@ def test_v2_round_trip(tmp_path, cap, field, value):
 def test_export_requires_matching_registry(tmp_path):
     cap = "future-contract-catalog"
     cell = CoverageCell(cap, DAY, "CFFEX.IF")
-    for opt_in in (True, False):
-        schema = default_registry(futures_v2=opt_in).for_capability(cap)
-        reg = provider(
-            schema, cell, lambda cells: pytest.fail("unexpected fetch"), futures_v2=opt_in
+    schema = default_registry().for_capability(cap)
+    reg = provider(schema, cell, lambda cells: pytest.fail("unexpected fetch"))
+    legacy_decl = reg.capabilities[cap].model_copy(update={"schema_version": "1"})
+    legacy_reg = replace(reg, capabilities={cap: legacy_decl})
+    with pytest.raises(ValueError, match="requires"):
+        export_window(
+            legacy_reg.provider_id,
+            cap,
+            start=DAY,
+            end=DAY,
+            providers=providers_map(calendar_provider()) | {legacy_reg.provider_id: legacy_reg},
+            symbols=[cell.symbol],
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=tmp_path / "batch",
         )
-        with pytest.raises(ValueError, match="requires"):
-            export_window(
-                reg.provider_id,
-                cap,
-                start=DAY,
-                end=DAY,
-                providers=providers_map(calendar_provider()) | {reg.provider_id: reg},
-                symbols=[cell.symbol],
-                sources={"trading-calendar": ["fixture-cal"]},
-                lake_dir=tmp_path / "batch",
-                futures_v2=not opt_in,
-            )
     assert not (tmp_path / "batch").exists()

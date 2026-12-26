@@ -21,6 +21,7 @@ from typing import Any, cast
 
 from joseph_api import RevisionRecord
 
+from joseph_dal import manifest_replay as m
 from joseph_dal._cache_store import retire_corrupt
 from joseph_dal.batch import (
     BatchProviderRegistration,
@@ -30,7 +31,13 @@ from joseph_dal.batch import (
 )
 from joseph_dal.cache_policy import CachePolicy, check_uncached_features, resolve_cache_policy
 from joseph_dal.capability_ids import retired_replacement
-from joseph_dal.contract_binding import ContractBinding, is_canonical_product_name
+from joseph_dal.contract_binding import (
+    ContractBinding,
+    ManifestRef,
+    _resolve_catalog_binding,
+    check_manifest_pin,
+    is_canonical_product_name,
+)
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.daily_selection import DailyPlan, DailyViews, needs_daily_catalog
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
@@ -38,12 +45,19 @@ from joseph_dal.futures_schema import (
     _BINDING_BAR_CAPABILITIES,
     _BINDING_CATALOG_CAPABILITY,
     _binding_products,
-    _canonical_contract_symbol,
+    _canonical_contract_symbol,  # noqa: F401 - kept for callers importing from admission
     _is_canonical_product_cell_symbol,
     _needs_auto_binding,
     validate_request,
 )
 from joseph_dal.lake_admission import LakeChecks, LakePin
+from joseph_dal.physical_member import (
+    PhysicalMemberDemand,
+    PhysicalMemberProof,
+    prepare_member_proofs,
+    validate_member_request,
+    verify_member_terms,
+)
 from joseph_dal.preflight import (
     GapError,
     LegacyIntervalError,
@@ -210,8 +224,19 @@ class AdmissionRequest:
     allow_partial: bool = False
     required_demands: Mapping[str, Iterable[CoverageCell]] | None = None
     persist_manifest: bool = False
-    futures_v2: bool = False
+    manifest: ManifestRef | None = None
     lake_snapshots: Mapping[str, LakePin] = field(default_factory=dict)
+    physical_member_demands: tuple[PhysicalMemberDemand, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.manifest is not None:
+            pins = (
+                self.revisions,
+                self.replay_manifests,
+                self.lake_snapshots,
+                self.expected_records,
+            )
+            object.__setattr__(self, "manifest", check_manifest_pin(self.manifest, pins))
 
 
 @dataclass(frozen=True)
@@ -284,6 +309,7 @@ class AdmittedWindow:
     context: AdmissionContext | None = None
     catalog_binding: Mapping[str, Any] | None = None
     lake_snapshot: str | None = None
+    isolate_binding: bool = False
 
     def _selections(
         self, requested: frozenset[CoverageCell]
@@ -471,7 +497,72 @@ class AdmittedWindow:
                 raise ValueError("assumed replay times cannot establish cutoff availability")
             if cutoff is not None and stamp > cutoff:
                 continue
+            if cutoff is not None and isinstance(row, Mapping):
+                from joseph_dal.row_provider import _schema_clocked_fields
+
+                _schema_clocked_fields(
+                    self.capability_id,
+                    dict(row),
+                    cutoff,
+                    index_context=self.context is not None
+                    and self.context.instrument_kind == "index",
+                )
             yield stamp, row
+
+    def _effective_cutoff(self, cutoff: datetime | None) -> datetime | None:
+        admitted = self.context.cutoff if self.context is not None else None
+        if cutoff is None:
+            return admitted
+        return min(cutoff, admitted) if admitted is not None else cutoff
+
+    def _check_cutoff_rows(
+        self, cells: Iterable[CoverageCell] | None, cutoff: datetime | None
+    ) -> None:
+        if cutoff is None:
+            return
+        from joseph_dal.row_provider import _schema_clocked_fields
+        from joseph_dal.schemas import default_registry
+        from joseph_dal.streaming import _decode_scoped
+
+        schema = default_registry().for_capability(self.capability_id)
+        index_context = self.context is not None and self.context.instrument_kind == "index"
+        if not schema.require_field_clocks and not (schema.index_field_clocks and index_context):
+            return
+        if any(candidate.daily_views is not None for candidate in self.candidates):
+            return
+        requested = self.scope if cells is None else self._check_requested(cells)
+        late: set[CoverageCell] = set()
+        visible: set[CoverageCell] = set()
+        for candidate, scope in self._selections(requested):
+            result = candidate.result
+            if _is_memory(result):
+                result = cast(Any, result)
+                events = (
+                    (cell, stamp, row)
+                    for cell, (stamp, row) in zip(result._cells, result.events(), strict=True)
+                )
+            else:
+                events = (
+                    event
+                    for scoped in result.revisions
+                    for event in _decode_scoped(
+                        scoped.provider, scoped.revision, self.capability_id, scoped.scope & scope
+                    )
+                )
+            for cell, stamp, row in events:
+                if cell not in scope:
+                    continue
+                if not isinstance(row, Mapping):
+                    raise TypeError("point-in-time row must be a mapping")
+                _schema_clocked_fields(
+                    self.capability_id, dict(row), cutoff, index_context=index_context
+                )
+                if stamp > cutoff:
+                    late.add(cell)
+                    continue
+                visible.add(cell)
+        if missing := late - visible:
+            raise ValueError(f"no row available by cutoff for {len(missing)} cells")
 
     def _memory_events(
         self,
@@ -488,15 +579,30 @@ class AdmittedWindow:
         *,
         cutoff: datetime | None = None,
     ) -> Iterator[tuple[datetime, Any]]:
+        cutoff = self._effective_cutoff(cutoff)
+        if cells is not None:
+            cells = frozenset(cells)
+        self._check_cutoff_rows(cells, cutoff)
         if self.mode == "memory":
             yield from self._memory_events(cells, cutoff=cutoff)
             return
         requested = self.scope if cells is None else self._check_requested(cells)
         result = self._combined_result(self._selections(requested))
-        stream: Stream[Any, Any] = open_stream(result.revisions, self.capability_id, cutoff=cutoff)
+        stream: Stream[Any, Any] = m.window_stream_for(self, result, cutoff)
         try:
             while (stamp := stream.peek()) is not None:
-                yield stamp, stream.next()
+                row = stream.next()
+                if cutoff is not None and isinstance(row, Mapping):
+                    from joseph_dal.row_provider import _schema_clocked_fields
+
+                    _schema_clocked_fields(
+                        self.capability_id,
+                        dict(row),
+                        cutoff,
+                        index_context=self.context is not None
+                        and self.context.instrument_kind == "index",
+                    )
+                yield stamp, row
         finally:
             stream.close()
 
@@ -512,12 +618,22 @@ class AdmittedWindow:
     def open_stream(
         self, cells: Iterable[CoverageCell] | None = None, *, cutoff: datetime | None = None
     ) -> Stream[Any, Any] | _MemoryEventStream:
+        cutoff = self._effective_cutoff(cutoff)
+        if cells is not None:
+            cells = frozenset(cells)
+        self._check_cutoff_rows(cells, cutoff)
         if self.mode == "memory":
             self._validate_memory_read(cells, cutoff)
             return _MemoryEventStream(self._memory_rows(cutoff))
+        if (
+            cutoff is not None
+            and self.context is not None
+            and self.context.instrument_kind == "index"
+        ):
+            return _MemoryEventStream(self.iter_events(cells, cutoff=cutoff))
         requested = self.scope if cells is None else self._check_requested(cells)
         result = self._combined_result(self._selections(requested))
-        return open_stream(result.revisions, self.capability_id, cutoff=cutoff)
+        return m.window_stream_for(self, result, cutoff)
 
     def provenance_for(self, cells: Iterable[CoverageCell] | None = None) -> dict[str, Any]:
         requested = self.scope if cells is None else self._check_requested(cells)
@@ -657,8 +773,14 @@ class AdmissionResult:
     windows: Mapping[str, AdmittedWindow]
     derived_demands: Mapping[str, frozenset[CoverageCell]] = field(default_factory=dict)
     authority: AuthorityContext | None = None
+    physical_member_proofs: Mapping[tuple[date, str, str, datetime], PhysicalMemberProof] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "physical_member_proofs", MappingProxyType(dict(self.physical_member_proofs))
+        )
         object.__setattr__(self, "capabilities", MappingProxyType(dict(self.capabilities)))
         object.__setattr__(self, "windows", MappingProxyType(dict(self.windows)))
         object.__setattr__(self, "derived_demands", MappingProxyType(dict(self.derived_demands)))
@@ -1448,183 +1570,6 @@ def _catalog_rows_from_results(
     return rows
 
 
-def _resolve_catalog_binding(
-    *,
-    request: AdmissionRequest,
-    capability: str,
-    context: AdmissionContext,
-    products: set[str],
-    revision_paths: Mapping[str, tuple[Path, ...]],
-    manifest_maps: Mapping[str, Mapping[str, Any]],
-    resolved_expected: Mapping[str, RevisionRecord],
-    provider_ids: Sequence[str],
-    validated_sources: Mapping[str, tuple[str, ...]],
-    corporate_actions: bool = False,
-    contract_authority: bool = False,
-    demand_days: Iterable[date] | None = None,
-    catalog_pairs: frozenset[tuple[str, date]] | None = None,
-    lake: LakeChecks | None = None,
-    catalog_results: list[PreflightResult] | None = None,
-) -> tuple[ContractBinding, dict[str, Any]]:
-    session_days = context.session_days
-    catalog_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
-    catalog_manifest = manifest_maps.get(_BINDING_CATALOG_CAPABILITY)
-    pairs_set = (
-        catalog_pairs
-        if catalog_pairs is not None
-        else frozenset(
-            (product, day)
-            for day in (set(demand_days) if demand_days is not None else set(session_days or ()))
-            for product in products
-        )
-    )
-    if request.read_policy == "strict_local" and not catalog_pins and catalog_manifest is None:
-        catalog_cells = frozenset(
-            CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product) for product, day in pairs_set
-        )
-        raise GapError(
-            catalog_cells,
-            payload={
-                "type": "catalog_binding_gap",
-                "reason": "strict_local catalog binding requires catalog pins or a replay manifest",
-                "target_capability_id": capability,
-                "catalog_capability_id": _BINDING_CATALOG_CAPABILITY,
-                "catalog_cells": _cells(catalog_cells),
-            },
-        )
-    if not session_days:
-        raise AdmissionError(
-            f"capability {capability!r}: catalog contract binding requires "
-            "context.session_days for T-dated catalog days (or an explicit contract_binding)"
-        )
-    binding_days = set(demand_days) if demand_days is not None else set(session_days)
-    uncovered_days = sorted(binding_days - set(session_days))
-    if uncovered_days:
-        raise AdmissionError(
-            f"capability {capability!r}: context.session_days does not cover demanded "
-            f"binding days: {[day.isoformat() for day in uncovered_days]}"
-        )
-    if not products:
-        raise AdmissionError(
-            f"capability {capability!r}: cannot infer product for catalog contract binding; "
-            "standalone costs require product cells, catalog cells, physical contracts, "
-            "scope or a selector"
-        )
-    if not provider_ids or _BINDING_CATALOG_CAPABILITY not in validated_sources:
-        raise AdmissionError(
-            f"capability {capability!r}: configure a {_BINDING_CATALOG_CAPABILITY} source "
-            "to resolve contract binding"
-        )
-    catalog_cells = frozenset(
-        CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
-        for product, day in sorted(pairs_set)
-    )
-    effective_cat_manifest: Mapping[str, Any] | None = catalog_manifest
-    manifest_narrowed = False
-    if catalog_manifest is not None:
-        _validate_catalog_binding_manifest(catalog_manifest)
-        manifest_gap = _catalog_manifest_gap(
-            catalog_manifest, catalog_cells, target_capability=capability
-        )
-        if manifest_gap is not None:
-            raise manifest_gap
-        effective_cat_manifest, manifest_narrowed = _narrow_catalog_manifest(
-            catalog_manifest, catalog_cells
-        )
-    selected_cat, cat_result = select_preflight(
-        catalog_cells,
-        list(provider_ids),
-        request.providers,
-        work_dir=request.work_dir / f"{capability}-catalog-binding",
-        cache_dir=None if (catalog_pins or catalog_manifest is not None) else request.cache_dir,
-        revisions=catalog_pins,
-        manifest=effective_cat_manifest,
-        read_policy=request.read_policy,
-        allow_partial=False,
-        persist_manifest=request.persist_manifest,
-        expected_record=resolved_expected.get(_BINDING_CATALOG_CAPABILITY),
-        provider_settings=request.provider_settings,
-        corporate_actions=corporate_actions,
-        contract_authority=contract_authority,
-    )
-    buckets: dict[tuple[str, date], list[str]] = {pair: [] for pair in pairs_set}
-    if lake is not None:
-        lake.verify(_BINDING_CATALOG_CAPABILITY, cat_result, catalog_cells, context.cutoff)
-    rows = _catalog_rows_from_results((cat_result,), _BINDING_CATALOG_CAPABILITY)
-    for cell_day, cell_symbol, row in rows:
-        product = row.get("product")
-        symbol = row.get("symbol")
-        raw_day = row.get("day")
-        try:
-            row_day = date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
-        except ValueError:
-            row_day = None
-        day = cell_day if cell_day is not None else row_day
-        if (
-            not isinstance(product, str)
-            or not product
-            or not isinstance(symbol, str)
-            or not symbol
-            or type(day) is not date
-            or (cell_symbol is not None and product != cell_symbol)
-            or (cell_day is not None and row_day is not None and row_day != cell_day)
-        ):
-            raise AdmissionError(
-                f"invalid catalog row in {_BINDING_CATALOG_CAPABILITY!r} admission"
-            )
-        key = (product, day)
-        if key not in buckets:
-            raise AdmissionError(
-                f"catalog row ({product!r}, {day}) is outside requested binding scope"
-            )
-        physical = _canonical_contract_symbol(symbol, product)
-        if physical not in buckets[key]:
-            buckets[key].append(physical)
-    binding = ContractBinding(
-        by_product_day={key: tuple(sorted(values)) for key, values in buckets.items()}
-    )
-    revision_entries: list[dict[str, Any]] = []
-    raw_revisions = cat_result.manifest.get("revisions", ())
-    if isinstance(raw_revisions, Sequence) and not isinstance(raw_revisions, (str, bytes)):
-        for item in raw_revisions:
-            if not isinstance(item, Mapping) or not isinstance(item.get("record"), Mapping):
-                continue
-            record = item["record"]
-            revision_entries.append(
-                {
-                    "revision_id": record.get("revision_id"),
-                    "source": record.get("source"),
-                    "schema_version": record.get("schema_version"),
-                    "content_digest": record.get("content_digest"),
-                    "scope": item.get("scope", []),
-                }
-            )
-    revision_entries.sort(
-        key=lambda item: (str(item["revision_id"] or ""), str(item["content_digest"] or ""))
-    )
-    info = {
-        "catalog": {
-            "capability_id": _BINDING_CATALOG_CAPABILITY,
-            "provider": selected_cat,
-            "source": cat_result.manifest.get("source"),
-            "schema_version": cat_result.manifest.get("schema_version"),
-            "read_policy": cat_result.manifest.get("read_policy"),
-            "demand": cat_result.manifest.get("demand", []),
-            "revisions": revision_entries,
-            "source_counters": cat_result.manifest.get("source_counters", {}),
-            "pass_counts": cat_result.manifest.get("pass_counts", {}),
-            "host_counters": cat_result.manifest.get("host_counters", {}),
-        },
-        "binding": binding.summary(),
-    }
-    if catalog_manifest is not None:
-        info["catalog"]["original_manifest_demand"] = catalog_manifest.get("demand", [])
-        info["catalog"]["manifest_narrowed"] = manifest_narrowed
-    if catalog_results is not None:
-        catalog_results.append(cat_result)
-    return binding, json.loads(json.dumps(info))
-
-
 def _project_catalog_demands(
     capability: str,
     window: AdmittedWindow,
@@ -1646,12 +1591,7 @@ def _project_catalog_demands(
                 )
         elif rule.relation == "catalog_to_future_bar" and context.project_catalog_to_future_bar:
             active.append(
-                (
-                    rule.target_capability_id,
-                    rule.day_field,
-                    rule.symbol_field,
-                    rule.product_field,
-                )
+                (rule.target_capability_id, rule.day_field, rule.symbol_field, rule.product_field)
             )
     if not active:
         return {}
@@ -1845,8 +1785,9 @@ def _validate_candidate_result(
             len(receipts) != 1 or (legacy_id is not None and receipts != {legacy_id})
         ):
             raise AdmissionError(f"capability {capability!r}: index source identity mismatch")
-        if lake.pins:
-            lake.verify(capability, candidate.result, requested, context.cutoff)
+        if capability in lake.pins or request.manifest is not None:
+            if capability in lake.pins:
+                lake.verify(capability, candidate.result, requested, context.cutoff)
             continue
         published_only = getattr(registration.provider, "published_only", False) is True
         expects_authority = policy.requires_authority_lineage and (
@@ -1933,13 +1874,7 @@ def _pinned_partial_preflight(
         contract_authority=contract_authority,
     )
     cache_dir = work_dir / capability
-    source = _BatchSource(
-        registration,
-        declaration,
-        "strict_local",
-        work_dir,
-        cache_dir,
-    )
+    source = _BatchSource(registration, declaration, "strict_local", work_dir, cache_dir)
     source._check_offline_methods(cached=False)
     spec = SourceSpec(source, revisions=revision_paths)
     result = _preflight(
@@ -1973,10 +1908,14 @@ def validate_admission_config(
     corporate_actions: bool = False,
     authority_capability: str = "future-contract-authority",
     declared: Any | None = None,
-    futures_v2: bool = False,
+    manifest: Any = None,
+    lake_snapshots: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate new admission configuration boundaries before data access."""
-    registry = default_capability_registry(declared=declared, futures_v2=futures_v2)
+    if manifest is not None:
+        pins = (revisions, replay_manifests, lake_snapshots, expected_records)
+        check_manifest_pin(manifest, pins)
+    registry = default_capability_registry(declared=declared)
     authority_capability = registry.validate(authority_capability)
     source_map: dict[str, Sequence[str]] = {}
     for capability, provider_ids in (sources or {}).items():
@@ -2104,10 +2043,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     """Admit grouped capability demands through one validation sequence."""
     if not isinstance(request, AdmissionRequest):
         raise TypeError("admission requires an AdmissionRequest")
-    if type(request.futures_v2) is not bool:
-        raise AdmissionError("futures_v2 must be a boolean")
     declared = _declared_ids(request)
-    registry = default_capability_registry(declared=declared, futures_v2=request.futures_v2)
+    registry = default_capability_registry(declared=declared)
     if not isinstance(request.demands, Mapping) or not request.demands:
         raise AdmissionError("admission requires grouped capability demands")
     if not isinstance(request.sources, Mapping) or not request.sources:
@@ -2143,7 +2080,11 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 )
         validated_sources[canonical] = ids
 
-    lake = LakeChecks(request, validated_sources)
+    validate_member_request(request)
+    original_request = request
+    bundle = m.load_bundle_plan(request, registry, validated_sources) if request.manifest else None
+    member_proofs, member_binding = prepare_member_proofs(request, bundle, validated_sources)
+    lake = m.bundle_lake_checks(request, bundle, registry, validated_sources, LakeChecks)
     request = lake.request
     revision_raw: dict[str, Any] = {}
     for capability, value in request.revisions.items():
@@ -2215,7 +2156,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     )
     market_pins = (revision_paths.keys() | manifest_raw.keys()) - excluded_market_pins
     if market_pins:
-        missing = sorted(set(validated_sources) - {authority_capability} - market_pins)
+        missing = sorted(set(validated_sources) - excluded_market_pins - market_pins)
         if missing:
             raise AdmissionError(
                 "explicit replay requires pins for all sources and no cache_dir: "
@@ -2409,7 +2350,6 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     validate_request(
                         capability,
                         instrument_kind=context.instrument_kind,
-                        futures_v2=request.futures_v2,
                         version=getattr(
                             registration.capabilities.get(capability), "schema_version", None
                         ),
@@ -2430,7 +2370,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     provider_id,
                     policy,
                     expected_record=resolved_expected.get(capability),
-                    pinned_revisions=capability in revision_paths or capability in manifest_maps,
+                    pinned_revisions=bundle is not None
+                    or capability in (revision_paths | manifest_maps),
                     corporate_actions=corporate,
                     contract_authority=flags.enabled("authority_receipt"),
                 )
@@ -2549,17 +2490,15 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     binding_pairs_by_cap: dict[str, frozenset[tuple[str, date]]] = {}
     for capability in ordered:
         explicit_cells = frozenset(normalized_demands.get(capability, ()))
-        if not explicit_cells:
+        if bundle is not None or not explicit_cells:
             continue
         context = _context_for(request, capability)
-        if not needs_daily_catalog(
-            request.futures_v2, capability, explicit_cells
-        ) and not _needs_auto_binding(
+        fixed_decl = m.declared_fixed(request.providers, validated_sources.get(capability, ()))
+        if not needs_daily_catalog(capability, explicit_cells) and not _needs_auto_binding(
             capability,
             context,
             explicit_cells,
-            futures_v2=request.futures_v2,
-            pinned=capability in revision_paths,
+            pinned=capability in revision_paths or fixed_decl,
             manifest=None if lake.pins else manifest_maps.get(capability),
         ):
             continue
@@ -2611,6 +2550,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 raise manifest_gap
         binding_pairs_by_cap[capability] = pairs
 
+    if bundle is not None:
+        ordered.sort(key=lambda c: c != _BINDING_CATALOG_CAPABILITY)
     capabilities: dict[str, CapabilityAdmission] = {}
     windows: dict[str, AdmittedWindow] = {}
     derived_demands: dict[str, frozenset[CoverageCell]] = {}
@@ -2639,7 +2580,11 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         requested = frozenset(cells)
         expected_record = resolved_expected.get(capability)
         pinned = capability in revision_paths
-        manifest = manifest_maps.get(capability)
+        manifest = (
+            bundle.receipt_manifest(capability, requested)
+            if bundle
+            else manifest_maps.get(capability)
+        )
         if expected_record is None and (pinned or manifest is not None) and len(provider_ids) == 1:
             registration = request.providers[provider_ids[0]]
             declaration = registration.capabilities.get(capability)
@@ -2655,18 +2600,25 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         primary_provider = provider_ids[0]
         primary_flags = effective_flags[capability, primary_provider]
         corporate = active_corporate[capability, primary_provider]
+        fixed_decl = m.declared_fixed(request.providers, provider_ids)
+        runner = (
+            m.fixed_preflight if bundle is not None or fixed_decl or pinned else select_preflight
+        )
+        eff_cache = (
+            (request.cache_dir or capability_work / "cache")
+            if bundle is not None
+            else request.cache_dir
+        )
         try:
             daily_plan = None
             target_binding = context.contract_binding
             binding_info: dict[str, Any] | None = None
-            if needs_daily_catalog(
-                request.futures_v2, capability, requested
-            ) or _needs_auto_binding(
+            need_daily = needs_daily_catalog(capability, requested) and bundle is None
+            if need_daily or _needs_auto_binding(
                 capability,
                 context,
                 requested,
-                futures_v2=request.futures_v2,
-                pinned=pinned,
+                pinned=pinned or fixed_decl or bundle is not None,
                 manifest=None if lake.pins else manifest,
             ):
                 if not context.session_days:
@@ -2717,7 +2669,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                         ).enabled("authority_receipt"),
                     )
                     binding_cache[cache_key] = (target_binding, binding_info)
-                if request.futures_v2 and capability == "future-bar":
+                if capability == "future-bar":
                     if (
                         context.contract_binding is not None
                         and context.contract_binding != target_binding
@@ -2744,14 +2696,10 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                         catalog_binding_provenance=binding_info,
                     )
                     candidates.append(
-                        AdmittedCandidate(
-                            provider_id,
-                            result,
-                            frozenset(result.gaps),
-                        )
+                        AdmittedCandidate(provider_id, result, frozenset(result.gaps))
                     )
                 elif manifest is not None:
-                    selected, result = select_preflight(
+                    selected, result = runner(
                         requested,
                         provider_ids,
                         request.providers,
@@ -2774,7 +2722,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     empty_fallback: AdmittedCandidate | None = None
                     for provider_id in provider_ids:
                         provider_flags = effective_flags[capability, provider_id]
-                        selected, result = select_preflight(
+                        selected, result = runner(
                             requested,
                             [provider_id],
                             request.providers,
@@ -2828,18 +2776,18 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                                 )
                             )
             else:
-                selected, result = select_preflight(
+                selected, result = runner(
                     requested,
                     provider_ids,
                     request.providers,
                     work_dir=capability_work,
-                    cache_dir=None if (pinned or manifest is not None) else request.cache_dir,
+                    cache_dir=None if (pinned or manifest is not None) else eff_cache,
                     revisions=revision_paths.get(capability, ()),
                     manifest=manifest,
                     persist_manifest=request.persist_manifest,
                     expected_record=expected_record,
                     provider_settings=request.provider_settings,
-                    read_policy=request.read_policy,
+                    read_policy="local_first" if bundle is not None else request.read_policy,
                     corporate_actions=corporate,
                     contract_authority=primary_flags.enabled("authority_receipt"),
                     contract_binding=target_binding,
@@ -2903,6 +2851,60 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 else descriptor.schema_version
             )
         )
+        if (
+            context.cutoff is not None
+            and descriptor.schema is not None
+            and (descriptor.schema.require_field_clocks or descriptor.schema.index_field_clocks)
+        ):
+            try:
+                from joseph_dal.row_provider import _schema_clocked_fields
+                from joseph_dal.streaming import _decode_scoped
+
+                visible = set()
+                late = set()
+                for candidate in candidates:
+                    result = candidate.result
+                    if _is_memory(result):
+                        result = cast(Any, result)
+                        events = (
+                            (cell, stamp, row)
+                            for cell, (stamp, row) in zip(
+                                result._cells, result.events(), strict=True
+                            )
+                        )
+                    else:
+                        events = (
+                            event
+                            for scoped in result.revisions
+                            for event in _decode_scoped(
+                                scoped.provider, scoped.revision, capability, scoped.scope
+                            )
+                        )
+                    for cell, stamp, row in events:
+                        if cell not in requested:
+                            continue
+                        if stamp > context.cutoff and daily_plan is not None:
+                            late.add(cell)
+                            continue
+                        if not isinstance(row, Mapping):
+                            raise TypeError("point-in-time row must be a mapping")
+                        _schema_clocked_fields(
+                            capability,
+                            dict(row),
+                            context.cutoff,
+                            index_context=context.instrument_kind == "index",
+                        )
+                        if stamp > context.cutoff:
+                            late.add(cell)
+                            continue
+                        visible.add(cell)
+                late_only = late - visible
+                if late_only and daily_plan is None:
+                    raise ValueError(f"no row available by cutoff for {len(late_only)} cells")
+            except (ValueError, TypeError) as exc:
+                raise AdmissionError(
+                    f"{capability}: point-in-time validation failed: {exc}"
+                ) from exc
         if daily_plan is not None:
             candidates = daily_plan.project(request, candidates)
             requested = daily_plan.requested
@@ -2915,9 +2917,25 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             expected_record=expected_record,
             source=source_name,
             schema_version=schema_version,
-            context=context,
+            context=(
+                replace(context, contract_binding=member_binding)
+                if member_binding is not None and capability == "execution-terms"
+                else m.manifest_terms_context(
+                    context,
+                    _context_for(original_request, capability),
+                    windows.get(_BINDING_CATALOG_CAPABILITY),
+                    requested,
+                    _BINDING_CATALOG_CAPABILITY,
+                )
+                if bundle is not None and capability == "execution-terms"
+                else context
+            ),
             catalog_binding=binding_info,
-            lake_snapshot=lake.pins[capability].digest if lake.pins else None,
+            lake_snapshot=lake.provenance_for(capability).get("lake_snapshot"),
+            isolate_binding=bundle is not None,
+        )
+        verify_member_terms(
+            window, request.physical_member_demands if capability == "execution-terms" else ()
         )
         if context.scope is not None:
             if any(cell.capability_id != capability for cell in context.scope):
@@ -2971,10 +2989,11 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 f"insufficient coverage for capability {canonical!r}: "
                 f"{len(missing_required)} missing cells"
             ) from GapError(missing_required)
-    lake.finish(derived_demands)
+    m.finish_lake_scope(request, bundle, lake, derived_demands, validated_sources)
     return AdmissionResult(
         capabilities=capabilities,
         windows=windows,
         derived_demands=derived_demands,
         authority=authority,
+        physical_member_proofs=member_proofs,
     )

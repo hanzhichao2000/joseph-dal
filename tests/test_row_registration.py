@@ -2,6 +2,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from conftest import v1_test_registry
 
 from joseph_dal.batch import _BatchSource
 from joseph_dal.coverage import CoverageCell
@@ -391,7 +392,6 @@ def test_amount_admission_on_cached_and_memory_paths(tmp_path, cache, variant):
 
     from joseph_dal.batch import select_preflight
     from joseph_dal.exceptions import DalHostError
-    from joseph_dal.schemas import default_registry
 
     cell = CoverageCell("future-bar", date(2024, 1, 2), "AAA")
     fields = (
@@ -435,7 +435,7 @@ def test_amount_admission_on_cached_and_memory_paths(tmp_path, cache, variant):
         return [row]
 
     spec = RowProviderSpec("fixture", "future-bar", fields, ("amount",), lambda value: cell, fetch)
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=v1_test_registry())
 
     def run():
         return select_preflight(
@@ -479,7 +479,6 @@ def test_amount_admission_on_cached_and_memory_paths(tmp_path, cache, variant):
 def test_estimated_amount_refuses_each_missing_applicable_label(tmp_path, field, cache):
     from joseph_dal.batch import select_preflight
     from joseph_dal.exceptions import DalHostError
-    from joseph_dal.schemas import default_registry
 
     cell = CoverageCell("future-bar", date(2024, 1, 2), "AAA")
     fields = (
@@ -502,7 +501,7 @@ def test_estimated_amount_refuses_each_missing_applicable_label(tmp_path, field,
     spec = RowProviderSpec(
         "fixture", "future-bar", fields, ("amount",), lambda value: cell, lambda cells: [row]
     )
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=v1_test_registry())
     with pytest.raises((RowProviderError, DalHostError), match="amount|acquisition"):
         select_preflight(
             {cell},
@@ -533,7 +532,6 @@ def test_empty_only_memory_fetch_yields_no_events(tmp_path):
 
 
 def test_nested_fields_use_stable_encoding_across_different_keys(tmp_path):
-    from joseph_dal.schemas import default_registry
 
     cell = CoverageCell("future-contract-authority", CELL_A.day, CELL_A.symbol)
     fields = ("observed_at", "fields")
@@ -555,7 +553,7 @@ def test_nested_fields_use_stable_encoding_across_different_keys(tmp_path):
         lambda row: cell,
         lambda demand: rows,
     )
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=v1_test_registry())
     roots = tuple(reg.provider().acquire(frozenset({cell}), target_dir=tmp_path))
     rev = (
         preflight({cell}, SourceSpec(reg.provider, revisions=roots), persist_manifest=False)
@@ -580,7 +578,6 @@ def test_nested_fields_use_stable_encoding_across_different_keys(tmp_path):
 def test_non_estimate_rejects_stale_estimator_metadata(tmp_path, cache, basis, field, value):
     from joseph_dal.batch import select_preflight
     from joseph_dal.exceptions import DalHostError
-    from joseph_dal.schemas import default_registry
 
     cell = CoverageCell("future-bar", date(2024, 1, 2), "AAA")
     fields = (
@@ -605,7 +602,7 @@ def test_non_estimate_rejects_stale_estimator_metadata(tmp_path, cache, basis, f
     spec = RowProviderSpec(
         "fixture", "future-bar", fields, ("amount",), lambda row: cell, lambda demand: [row]
     )
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=v1_test_registry())
     with pytest.raises((RowProviderError, DalHostError), match="amount|acquisition"):
         select_preflight(
             {cell},
@@ -644,7 +641,6 @@ def test_acquisition_destination_distinguishes_typed_payload(tmp_path):
 def test_absent_optional_weight_requires_diagnostic_on_both_paths(tmp_path, cache, diagnostic):
     from joseph_dal.batch import select_preflight
     from joseph_dal.exceptions import DalHostError
-    from joseph_dal.schemas import default_registry
 
     cell = CoverageCell("index-constituents", date(2024, 1, 2), "INDEX")
     row = {"weights": None}
@@ -658,7 +654,7 @@ def test_absent_optional_weight_requires_diagnostic_on_both_paths(tmp_path, cach
         lambda row: cell,
         lambda demand: [row],
     )
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=v1_test_registry())
 
     def run():
         return select_preflight(
@@ -708,7 +704,6 @@ def test_empty_only_acquisition_distinguishes_none_and_empty_symbol(tmp_path):
 def test_contract_day_nan_amount_without_diagnostic_is_refused(tmp_path, cache):
     from joseph_dal.batch import select_preflight
     from joseph_dal.exceptions import DalHostError
-    from joseph_dal.schemas import default_registry
 
     cell = CoverageCell("future-bar", date(2024, 1, 2), "AAA")
     spec = RowProviderSpec(
@@ -719,7 +714,7 @@ def test_contract_day_nan_amount_without_diagnostic_is_refused(tmp_path, cache):
         lambda row: cell,
         lambda demand: [{"amount": float("nan"), "amount_basis": None}],
     )
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=v1_test_registry())
     with pytest.raises((RowProviderError, DalHostError), match="missing diagnostic|acquisition"):
         select_preflight(
             {cell},

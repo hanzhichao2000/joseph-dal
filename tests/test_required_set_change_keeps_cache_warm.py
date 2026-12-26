@@ -98,7 +98,7 @@ def test_promoting_field_to_required_requeries_only_lacking_rows(tmp_path, monke
         ),
         fetch=fetch,
     )
-    reg = register_row_provider(spec, registry=default_registry())
+    reg = register_row_provider(spec, registry=_registry_with_optional_settle(True))
     cache_dir = tmp_path / "cache"
 
     first = select_preflight(

@@ -57,10 +57,10 @@ def _revision(root: Path, events: list[tuple[CoverageCell, datetime, dict[str, A
     files = (RevisionFile(path="data", size=len(payload), digest=sha256(payload).hexdigest()),)
     record = RevisionRecord(
         capability_id=capability,
-        schema_version="1",
+        schema_version="2",
         source="fixture",
         revision_id="r1",
-        content_digest=RevisionRecord.compute_content_digest(capability, "1", "fixture", files),
+        content_digest=RevisionRecord.compute_content_digest(capability, "2", "fixture", files),
         files=files,
     )
     (root / "receipt.json").write_text(record.to_json())
@@ -71,7 +71,7 @@ def _provider(capability: str, events: list[tuple[CoverageCell, datetime, dict[s
     cells = frozenset(cell for cell, _, _ in events)
     declaration = CapabilityDeclaration(
         capability_id=capability,
-        schema_version="1",
+        schema_version="2",
         source="fixture",
         history_mode="by_date",
     )
@@ -119,7 +119,7 @@ def _provider(capability: str, events: list[tuple[CoverageCell, datetime, dict[s
 
         @staticmethod
         def admit_schema_version(version: str) -> None:
-            if version != "1":
+            if version != "2":
                 raise ValueError("unsupported schema version")
 
         def acquire(self, demand: frozenset[CoverageCell], *, target_dir: Path) -> Any:
@@ -163,95 +163,66 @@ def test_retired_capability_vocabulary_is_exported_and_rejected() -> None:
         assert "use" not in str(exc.value)
 
 
-def test_derived_session_days_restricts_only_named_projection_target(
-    tmp_path: Path,
-) -> None:
-    catalog = "future-contract-catalog"
-    observation = "contract-observation"
-    future = "future-bar"
-    events = []
-    for day in (DAY, NEXT):
-        events.append(
-            (
-                CoverageCell(catalog, day, "CFFEX.IF"),
-                datetime.combine(day, datetime.min.time(), UTC),
-                {
-                    "day": day.isoformat(),
-                    "symbol": "CFFEX.IF2502",
-                    "product": "CFFEX.IF",
-                    "listing_date": "2024-01-01",
-                    "maturity_date": "2025-02-21",
-                },
-            )
-        )
-    provider = _provider(catalog, events)
-    root = _revision(tmp_path / "catalog", events)
-    demand = {cell for cell, _, _ in events}
+def test_derived_session_days_targets_v2_future_bar_only(tmp_path: Path) -> None:
+    from joseph_dal.admission import AdmissionContext as AC
 
-    def admit(context: AdmissionContext, name: str) -> Any:
-        return admit_capabilities(
+    future = "future-bar"
+    ctx = AC(
+        project_catalog_to_future_bar=True,
+        session_days=frozenset({DAY, NEXT}),
+        derived_session_days={future: frozenset({DAY})},
+    )
+    catalog = "future-contract-catalog"
+    events = [
+        (
+            CoverageCell(catalog, day, "CFFEX.IF"),
+            datetime.combine(day, datetime.min.time(), UTC),
+            {
+                "day": day.isoformat(),
+                "symbol": "CFFEX.IF2502",
+                "product": "CFFEX.IF",
+                "listing_date": "2024-01-01",
+                "maturity_date": "2025-02-21",
+            },
+        )
+        for day in (DAY, NEXT)
+    ]
+    root = _revision(tmp_path / "catalog", events)
+    for name, context, days in (
+        ("filtered", ctx, (DAY,)),
+        ("default", AC(project_catalog_to_future_bar=True, session_days=frozenset({DAY})), (DAY,)),
+        (
+            "empty",
+            AC(
+                project_catalog_to_future_bar=True,
+                session_days=frozenset({NEXT}),
+                derived_session_days={},
+            ),
+            (NEXT,),
+        ),
+        ("unrestricted", AC(project_catalog_to_future_bar=True), (DAY, NEXT)),
+    ):
+        result = admit_capabilities(
             AdmissionRequest(
-                demands={catalog: demand},
+                demands={catalog: {cell for cell, _, _ in events}},
                 sources={catalog: ["catalog"]},
-                providers={"catalog": provider},
+                providers={"catalog": _provider(catalog, events)},
                 work_dir=tmp_path / name,
                 base_dir=tmp_path,
                 revisions={catalog: [root]},
                 context=context,
             )
         )
-
-    observation_cells = {CoverageCell(observation, day, "CFFEX.IF2502") for day in (DAY, NEXT)}
-    mixed = admit(
-        AdmissionContext(
+        assert result.derived_demands == {
+            future: frozenset(CoverageCell(future, day, "CFFEX.IF2502") for day in days)
+        }
+    with pytest.raises(
+        (AdmissionError, ValueError), match="contract-observation|derived target|retired"
+    ):
+        AC(
             project_catalog_to_observation=True,
-            project_catalog_to_future_bar=True,
-            session_days=frozenset({DAY, NEXT}),
-            derived_session_days={future: frozenset({DAY})},
-        ),
-        "mixed",
-    )
-    assert mixed.derived_demands == {
-        observation: frozenset(observation_cells),
-        future: frozenset({CoverageCell(future, DAY, "CFFEX.IF2502")}),
-    }
-    default = admit(
-        AdmissionContext(
-            project_catalog_to_observation=True,
-            project_catalog_to_future_bar=True,
-            session_days=frozenset({DAY}),
-        ),
-        "default",
-    )
-    assert default.derived_demands == {
-        observation: frozenset({CoverageCell(observation, DAY, "CFFEX.IF2502")}),
-        future: frozenset({CoverageCell(future, DAY, "CFFEX.IF2502")}),
-    }
-    empty_mapping = admit(
-        AdmissionContext(
-            project_catalog_to_observation=True,
-            project_catalog_to_future_bar=True,
-            session_days=frozenset({NEXT}),
-            derived_session_days={},
-        ),
-        "empty-mapping",
-    )
-    assert empty_mapping.derived_demands == {
-        observation: frozenset({CoverageCell(observation, NEXT, "CFFEX.IF2502")}),
-        future: frozenset({CoverageCell(future, NEXT, "CFFEX.IF2502")}),
-    }
-    observation_only = admit(
-        AdmissionContext(
-            project_catalog_to_observation=True,
-            project_catalog_to_future_bar=True,
-            derived_session_days={observation: frozenset({DAY})},
-        ),
-        "observation-only",
-    )
-    assert observation_only.derived_demands == {
-        observation: frozenset({CoverageCell(observation, DAY, "CFFEX.IF2502")}),
-        future: frozenset({CoverageCell(future, day, "CFFEX.IF2502") for day in (DAY, NEXT)}),
-    }
+            derived_session_days={"contract-observation": frozenset({DAY})},
+        )
 
 
 def test_derived_session_days_validates_targets_and_dates() -> None:
@@ -261,8 +232,10 @@ def test_derived_session_days_validates_targets_and_dates() -> None:
     ):
         AdmissionContext(derived_session_days={"spot-bar": frozenset({DAY})})
     with pytest.raises(AdmissionError, match="derived_session_days must contain dates"):
-        AdmissionContext(derived_session_days={"contract-observation": {"2024-01-02"}})
+        AdmissionContext(derived_session_days={"future-bar": {"2024-01-02"}})
     with pytest.raises(AdmissionError, match="derived_session_days must be a mapping"):
-        AdmissionContext(derived_session_days=[("contract-observation", frozenset({DAY}))])
+        AdmissionContext(derived_session_days=[("future-bar", frozenset({DAY}))])
+    with pytest.raises((AdmissionError, ValueError)):
+        AdmissionContext(derived_session_days={"contract-observation": frozenset({DAY})})
     with pytest.raises(AdmissionError, match="retired capability 'futures_bars' is unsupported"):
         AdmissionContext(derived_session_days={"futures_bars": frozenset({DAY})})

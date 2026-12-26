@@ -31,6 +31,7 @@ from joseph_dal.row_provider import (
     SchemaReaderMissing,
     SchemaRegistry,
     _clocked_fields,
+    _schema_clocked_fields,
     check_missing,
     iter_cells,
 )
@@ -105,6 +106,7 @@ def _fetch(
     *,
     optional_pit_fields: tuple[str, ...] = (),
     schema_fields: tuple[str, ...] = (),
+    schema_pit_fields: tuple[str, ...] = (),
 ) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell], dict[CoverageCell, datetime]]:
     validate_intervals(spec, demand)
     result = spec.fetch(demand)
@@ -115,7 +117,19 @@ def _fetch(
     else:
         rows, empty = result, frozenset()
     pairs = list(iter_cells(spec, rows))
-    from joseph_dal.schemas import CONTRACT_DAY, CONTRACT_DAY_V2, FUTURES_V2_SCHEMAS
+    from joseph_dal.schemas import (
+        CONTRACT_DAY,
+        CONTRACT_DAY_V2,
+        FUTURES_V2_SCHEMAS,
+        default_registry,
+    )
+
+    try:
+        clock_schema = default_registry().for_capability(spec.capability_id)
+    except ValueError:
+        clock_schema = None
+    if clock_schema is not None and clock_schema.fields != schema_fields:
+        clock_schema = None
 
     current = next(
         (
@@ -145,6 +159,12 @@ def _fetch(
         fields = (
             set(spec.pit_fields) if optional_enabled or spec.capability_id == "spot-bar" else set()
         )
+        if not spec.pit_fields and spec.capability_id in (
+            "future-bar",
+            "future-contract-catalog",
+            "execution-terms",
+        ):
+            fields.update(set(schema_pit_fields) & set(spec.fields))
         if current is not None:
             fields.update(set(current.pit_fields) & set(spec.fields))
             if current is CONTRACT_DAY_V2:
@@ -155,18 +175,30 @@ def _fetch(
                     )
         if is_index:
             fields.update(set(spec.fields) - {"asset_type", "tradable"})
+        if clock_schema is not None and clock_schema.require_field_clocks:
+            fields.update(set(schema_pit_fields) & set(spec.fields))
         if fields:
             if row.get("availability_basis") == "assumed":
                 raise RowProviderError("assumed availability cannot support point-in-time fields")
             if (
-                spec.capability_id == "spot-bar"
+                (
+                    spec.capability_id == "spot-bar"
+                    or (clock_schema is not None and clock_schema.require_field_clocks)
+                )
                 and row.get("timestamp") is None
                 and row.get("known_at") is not None
             ):
                 row = {**row, "timestamp": row["known_at"]}
-            row = _clocked_fields(row, _timestamp(cell, row), fields)
+            _schema_clocked_fields(spec.capability_id, row, _timestamp(cell, row))
+            validated = _clocked_fields(row, _timestamp(cell, row), fields)
+            if clock_schema is None or not (
+                clock_schema.require_field_clocks or (clock_schema.index_field_clocks and is_index)
+            ):
+                row = validated
         checked.append((cell, row))
     pairs = checked
+    if spec.capability_id == "security-status" and len({cell for cell, _ in pairs}) != len(pairs):
+        raise RowProviderError("duplicate security-status coverage cell")
     if spec.capability_id == "corporate-action":
         identities = [(cell, row.get("event_id")) for cell, row in pairs]
         if any(not isinstance(event_id, str) or not event_id.strip() for _, event_id in identities):
@@ -177,6 +209,8 @@ def _fetch(
         raise RowProviderError(f"row provider {spec.provider_id!r} returned an unrequested cell")
     if attestation is not None:
         empty |= frozenset(attestation(demand, tuple(row for _, row in pairs)))
+    if spec.capability_id == "security-status" and empty:
+        raise RowProviderError("security-status requires a row for every covered cell")
     if (
         any(not isinstance(cell, CoverageCell) for cell in empty)
         or not empty <= demand
@@ -192,6 +226,8 @@ def _fetch(
         )
     ):
         raise RowProviderError("invalid catalog completeness evidence")
+    if spec.capability_id == "future-contract-catalog" and not empty <= set(completeness):
+        raise RowProviderError("catalog completeness evidence missing for covered empty cells")
     return pairs, empty, completeness
 
 
@@ -210,7 +246,9 @@ class RowMemorySource:
         | None = None,
         optional_pit_fields: tuple[str, ...] = (),
         schema_fields: tuple[str, ...] = (),
+        schema_pit_fields: tuple[str, ...] = (),
     ) -> None:
+        self.schema_pit_fields = schema_pit_fields
         self.schema_fields = schema_fields
         self.optional_pit_fields = optional_pit_fields
         self.spec, self.declaration = spec, declaration
@@ -230,6 +268,7 @@ class RowMemorySource:
             self.attestation,
             optional_pit_fields=self.optional_pit_fields,
             schema_fields=self.schema_fields,
+            schema_pit_fields=self.schema_pit_fields,
         )
         for cell, row in pairs:
             missing = check_missing(spec, cell, row, conditional_fields=self.conditional_fields)
@@ -300,12 +339,15 @@ def register_row_provider(
         receipt_name = "receipt.json"
         cache_default = spec.cache_default
         row_spec = spec
+        evidence_type = spec.evidence_type
+        evidence_ref = spec.evidence_ref
         row_covered_empty = (
             staticmethod(empty_attestation) if empty_attestation is not None else None
         )
         row_conditional_fields = schema.conditional_fields
         row_optional_pit_fields = schema.optional_pit_fields
         row_schema_fields = schema.fields
+        row_schema_pit_fields = schema.pit_fields
 
         capabilities = (
             CapabilityDeclaration(
@@ -368,6 +410,9 @@ def register_row_provider(
         def covered_empty(revision: AdmittedRevision) -> frozenset[CoverageCell]:
             from joseph_dal.partitioned import read_partition_manifest
 
+            declared = {f.path for f in revision.record.files}
+            if "partitions.json" not in declared and "row-format.json" not in declared:
+                return frozenset()
             return read_partition_manifest(revision).empty_cells
 
         @staticmethod
@@ -400,6 +445,7 @@ def register_row_provider(
                 covered_empty,
                 optional_pit_fields=schema.optional_pit_fields,
                 schema_fields=schema.fields,
+                schema_pit_fields=schema.pit_fields,
             )
             if not pairs and not empty:
                 return

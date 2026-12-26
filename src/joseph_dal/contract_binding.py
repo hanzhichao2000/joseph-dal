@@ -9,18 +9,69 @@ share the same binding without changing the fetch protocol signature.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Iterator, Mapping
+import re
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
 from hashlib import sha256
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from joseph_api import RevisionRecord
+
+    from joseph_dal.admission import AdmissionContext, AdmissionRequest
+    from joseph_dal.lake_admission import LakeChecks
+    from joseph_dal.preflight import PreflightResult
 
 from joseph_api.symbol_utils import validate_symbol_contract
 
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.exceptions import ConfigError
+
+
+@dataclass(frozen=True)
+class ManifestRef:
+    """External pin for one fixed manifest file and its role references."""
+
+    path: Path
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, (str, Path)) or not str(self.path).strip():
+            raise ConfigError("manifest path must be a non-empty path")
+        path = Path(self.path)
+        if str(path) == ".":
+            raise ConfigError("manifest path must name a manifest file")
+        if (
+            not isinstance(self.sha256, str)
+            or re.fullmatch(r"[0-9a-fA-F]{64}", self.sha256) is None
+        ):
+            raise ConfigError("manifest sha256 must be a 64-character hex digest")
+        object.__setattr__(self, "path", path)
+
+
+def coerce_manifest_ref(value: Any) -> ManifestRef:
+    if isinstance(value, ManifestRef):
+        return value
+    if isinstance(value, Mapping):
+        if set(value) != {"path", "sha256"}:
+            raise ConfigError("manifest requires exactly path and sha256")
+        return ManifestRef(path=value["path"], sha256=value["sha256"])
+    raise ConfigError("manifest must be a ManifestRef or a path/sha256 mapping")
+
+
+def check_manifest_pin(value: Any, pins: tuple[Any, Any, Any, Any]) -> ManifestRef:
+    """Validate one manifest ref and its exclusivity against the four legacy pin slots."""
+    ref = coerce_manifest_ref(value)
+    names = ("revisions", "replay_manifests", "lake_snapshots", "expected_records")
+    mixed = [name for name, item in zip(names, pins, strict=True) if item]
+    if mixed:
+        raise ConfigError("manifest cannot be combined with " + ", ".join(mixed))
+    return ref
 
 
 def is_canonical_product_name(value: Any) -> bool:
@@ -140,3 +191,203 @@ def contract_binding_scope(
         yield binding
     finally:
         _CURRENT_BINDING.reset(token)
+
+
+def _resolve_catalog_binding(
+    *,
+    request: AdmissionRequest,
+    capability: str,
+    context: AdmissionContext,
+    products: set[str],
+    revision_paths: Mapping[str, tuple[Path, ...]],
+    manifest_maps: Mapping[str, Mapping[str, Any]],
+    resolved_expected: Mapping[str, RevisionRecord],
+    provider_ids: Sequence[str],
+    validated_sources: Mapping[str, tuple[str, ...]],
+    corporate_actions: bool = False,
+    contract_authority: bool = False,
+    demand_days: Iterable[date] | None = None,
+    catalog_pairs: frozenset[tuple[str, date]] | None = None,
+    lake: LakeChecks | None = None,
+    catalog_results: list[PreflightResult] | None = None,
+) -> tuple[ContractBinding, dict[str, Any]]:
+    from datetime import date
+
+    from joseph_dal.admission import (
+        AdmissionError,
+        _catalog_manifest_gap,
+        _catalog_rows_from_results,
+        _narrow_catalog_manifest,
+        _validate_catalog_binding_manifest,
+    )
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.futures_schema import (
+        _BINDING_CATALOG_CAPABILITY,
+        _canonical_contract_symbol,
+    )
+    from joseph_dal.preflight import GapError, _cells
+
+    session_days = context.session_days
+    catalog_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
+    catalog_manifest = manifest_maps.get(_BINDING_CATALOG_CAPABILITY)
+    pairs_set = (
+        catalog_pairs
+        if catalog_pairs is not None
+        else frozenset(
+            (product, day)
+            for day in (set(demand_days) if demand_days is not None else set(session_days or ()))
+            for product in products
+        )
+    )
+    if request.read_policy == "strict_local" and not catalog_pins and catalog_manifest is None:
+        catalog_cells = frozenset(
+            CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product) for product, day in pairs_set
+        )
+        raise GapError(
+            catalog_cells,
+            payload={
+                "type": "catalog_binding_gap",
+                "reason": "strict_local catalog binding requires catalog pins or a replay manifest",
+                "target_capability_id": capability,
+                "catalog_capability_id": _BINDING_CATALOG_CAPABILITY,
+                "catalog_cells": _cells(catalog_cells),
+            },
+        )
+    if not session_days:
+        raise AdmissionError(
+            f"capability {capability!r}: catalog contract binding requires "
+            "context.session_days for T-dated catalog days (or an explicit contract_binding)"
+        )
+    binding_days = set(demand_days) if demand_days is not None else set(session_days)
+    uncovered_days = sorted(binding_days - set(session_days))
+    if uncovered_days:
+        raise AdmissionError(
+            f"capability {capability!r}: context.session_days does not cover demanded "
+            f"binding days: {[day.isoformat() for day in uncovered_days]}"
+        )
+    if not products:
+        raise AdmissionError(
+            f"capability {capability!r}: cannot infer product for catalog contract binding; "
+            "standalone costs require product cells, catalog cells, physical contracts, "
+            "scope or a selector"
+        )
+    if not provider_ids or _BINDING_CATALOG_CAPABILITY not in validated_sources:
+        raise AdmissionError(
+            f"capability {capability!r}: configure a {_BINDING_CATALOG_CAPABILITY} source "
+            "to resolve contract binding"
+        )
+    catalog_cells = frozenset(
+        CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
+        for product, day in sorted(pairs_set)
+    )
+    effective_cat_manifest: Mapping[str, Any] | None = catalog_manifest
+    manifest_narrowed = False
+    if catalog_manifest is not None:
+        _validate_catalog_binding_manifest(catalog_manifest)
+        manifest_gap = _catalog_manifest_gap(
+            catalog_manifest, catalog_cells, target_capability=capability
+        )
+        if manifest_gap is not None:
+            raise manifest_gap
+        effective_cat_manifest, manifest_narrowed = _narrow_catalog_manifest(
+            catalog_manifest, catalog_cells
+        )
+    selected_cat, cat_result = select_preflight(
+        catalog_cells,
+        list(provider_ids),
+        request.providers,
+        work_dir=request.work_dir / f"{capability}-catalog-binding",
+        cache_dir=None if (catalog_pins or catalog_manifest is not None) else request.cache_dir,
+        revisions=catalog_pins,
+        manifest=effective_cat_manifest,
+        read_policy=request.read_policy,
+        allow_partial=False,
+        persist_manifest=request.persist_manifest,
+        expected_record=resolved_expected.get(_BINDING_CATALOG_CAPABILITY),
+        provider_settings=request.provider_settings,
+        corporate_actions=corporate_actions,
+        contract_authority=contract_authority,
+    )
+    buckets: dict[tuple[str, date], list[str]] = {pair: [] for pair in pairs_set}
+    if lake is not None:
+        lake.verify(_BINDING_CATALOG_CAPABILITY, cat_result, catalog_cells, context.cutoff)
+    rows = _catalog_rows_from_results((cat_result,), _BINDING_CATALOG_CAPABILITY)
+    for cell_day, cell_symbol, row in rows:
+        if context.cutoff is not None:
+            from joseph_dal.row_provider import _schema_clocked_fields
+
+            try:
+                _schema_clocked_fields(_BINDING_CATALOG_CAPABILITY, dict(row), context.cutoff)
+            except (ValueError, TypeError) as exc:
+                raise AdmissionError(f"catalog point-in-time validation failed: {exc}") from exc
+        product = row.get("product")
+        symbol = row.get("symbol")
+        raw_day = row.get("day")
+        try:
+            row_day = date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
+        except ValueError:
+            row_day = None
+        day = cell_day if cell_day is not None else row_day
+        if (
+            not isinstance(product, str)
+            or not product
+            or not isinstance(symbol, str)
+            or not symbol
+            or type(day) is not date
+            or (cell_symbol is not None and product != cell_symbol)
+            or (cell_day is not None and row_day is not None and row_day != cell_day)
+        ):
+            raise AdmissionError(
+                f"invalid catalog row in {_BINDING_CATALOG_CAPABILITY!r} admission"
+            )
+        key = (product, day)
+        if key not in buckets:
+            raise AdmissionError(
+                f"catalog row ({product!r}, {day}) is outside requested binding scope"
+            )
+        physical = _canonical_contract_symbol(symbol, product)
+        if physical not in buckets[key]:
+            buckets[key].append(physical)
+    binding = ContractBinding(
+        by_product_day={key: tuple(sorted(values)) for key, values in buckets.items()}
+    )
+    revision_entries: list[dict[str, Any]] = []
+    raw_revisions = cat_result.manifest.get("revisions", ())
+    if isinstance(raw_revisions, Sequence) and not isinstance(raw_revisions, (str, bytes)):
+        for item in raw_revisions:
+            if not isinstance(item, Mapping) or not isinstance(item.get("record"), Mapping):
+                continue
+            record = item["record"]
+            revision_entries.append(
+                {
+                    "revision_id": record.get("revision_id"),
+                    "source": record.get("source"),
+                    "schema_version": record.get("schema_version"),
+                    "content_digest": record.get("content_digest"),
+                    "scope": item.get("scope", []),
+                }
+            )
+    revision_entries.sort(
+        key=lambda item: (str(item["revision_id"] or ""), str(item["content_digest"] or ""))
+    )
+    info = {
+        "catalog": {
+            "capability_id": _BINDING_CATALOG_CAPABILITY,
+            "provider": selected_cat,
+            "source": cat_result.manifest.get("source"),
+            "schema_version": cat_result.manifest.get("schema_version"),
+            "read_policy": cat_result.manifest.get("read_policy"),
+            "demand": cat_result.manifest.get("demand", []),
+            "revisions": revision_entries,
+            "source_counters": cat_result.manifest.get("source_counters", {}),
+            "pass_counts": cat_result.manifest.get("pass_counts", {}),
+            "host_counters": cat_result.manifest.get("host_counters", {}),
+        },
+        "binding": binding.summary(),
+    }
+    if catalog_manifest is not None:
+        info["catalog"]["original_manifest_demand"] = catalog_manifest.get("demand", [])
+        info["catalog"]["manifest_narrowed"] = manifest_narrowed
+    if catalog_results is not None:
+        catalog_results.append(cat_result)
+    return binding, json.loads(json.dumps(info))

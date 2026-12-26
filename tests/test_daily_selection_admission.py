@@ -15,7 +15,7 @@ CAT = "future-contract-catalog"
 
 
 def make_request(tmp_path, calls, *, partial=False, late=False):
-    registry = default_registry(futures_v2=True)
+    registry = default_registry()
 
     def catalog(cells):
         assert cells == {CELL}
@@ -85,7 +85,6 @@ def make_request(tmp_path, calls, *, partial=False, late=False):
         cache_dir=tmp_path / "cache",
         context=AdmissionContext(session_days=frozenset({PREV}), cutoff=CUTOFF),
         allow_partial=False,
-        futures_v2=True,
     )
 
 
@@ -160,9 +159,7 @@ def test_daily_replay(tmp_path):
         "cutoff": CUTOFF,
     }
     assert (
-        FuturesUniverseFilter(futures_v2=True)
-        .resolve(DAY, PREV, inputs, "CFFEX.IF$1", "i", {})
-        .contract
+        FuturesUniverseFilter().resolve(DAY, PREV, inputs, "CFFEX.IF$1", "i", {}).contract
         == B.symbol
     )
 

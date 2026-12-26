@@ -2,13 +2,14 @@ import json
 from datetime import UTC, date, datetime
 
 import pytest
+from conftest import v1_test_registry
 
 from joseph_dal.batch import select_preflight
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import GapError, SourceSpec, preflight
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
-from joseph_dal.schemas import CONTRACT_DAY, default_registry
+from joseph_dal.schemas import CONTRACT_DAY
 from joseph_dal.streaming import open_stream
 
 DAY1 = date(2024, 1, 2)
@@ -66,7 +67,7 @@ def test_null_required_field_takes_one_requery_then_fails_closed(tmp_path):
         ]
 
     spec = _spec(fetch)
-    registration = register_row_provider(spec, registry=default_registry())
+    registration = register_row_provider(spec, registry=v1_test_registry())
     c1 = CoverageCell("spot-bar", DAY1, "AAA")
     c2 = CoverageCell("spot-bar", DAY2, "AAA")
     work = tmp_path / "work"
@@ -151,7 +152,7 @@ def test_optional_absence_does_not_requery_or_fail(tmp_path):
         cell_key=lambda row: CoverageCell("future-bar", date.fromisoformat(row["day"]), "IF"),
         fetch=fetch,
     )
-    registration = register_row_provider(spec, registry=default_registry())
+    registration = register_row_provider(spec, registry=v1_test_registry())
     cell = CoverageCell("future-bar", DAY1, "IF")
     result = select_preflight(
         [cell],
@@ -200,7 +201,7 @@ def test_product_cell_missing_required_field_matches_consumer_shape(tmp_path):
         ),
         fetch=fetch,
     )
-    registration = register_row_provider(spec, registry=default_registry())
+    registration = register_row_provider(spec, registry=v1_test_registry())
     product_cell = CoverageCell("spot-bar", DAY1, "CFFEX.IF")
     with pytest.raises(GapError) as caught:
         select_preflight(
@@ -220,7 +221,7 @@ def test_explicit_pin_reads_weak_rows_without_requery(tmp_path):
         return [_bar_row(DAY1, "AAA", close=None, missing=["close"]) for _ in cells]
 
     spec = _spec(fetch)
-    registration = register_row_provider(spec, registry=default_registry())
+    registration = register_row_provider(spec, registry=v1_test_registry())
     cell = CoverageCell("spot-bar", DAY1, "AAA")
     provider = registration.provider()
     (tmp_path / "pub").mkdir()
@@ -242,3 +243,69 @@ def test_explicit_pin_reads_weak_rows_without_requery(tmp_path):
         stream.close()
     assert len(rows) == 1
     assert rows[0]["close"] is None
+
+
+def test_v1_preflight_field_gap_ignores_plugin_reported_schema_override(tmp_path):
+    cap = "future-bar"
+    row = {
+        "day": DAY1.isoformat(),
+        "symbol": "IF2401",
+        "product": "CFFEX.IF",
+        "timestamp": STAMP,
+        "known_at": STAMP,
+        "open": None,
+        "high": 10.5,
+        "low": 9.5,
+        "close": 10.0,
+        "volume": 5.0,
+        "open_interest": 3.0,
+        "settle": 10.0,
+        "amount": 50.0,
+        "amount_basis": "vendor_reported",
+        "amount_derived_from": None,
+        "amount_estimator": None,
+        "amount_estimator_version": None,
+        "amount_exact": None,
+        "missing": ["open"],
+    }
+    fields = tuple(
+        n
+        for n in CONTRACT_DAY.fields
+        if n
+        not in (
+            "listing_date",
+            "maturity_date",
+            "multiplier",
+            "margin_rate",
+            "margin_rate_long",
+            "margin_rate_short",
+            "hedge_margin_rate_long",
+            "hedge_margin_rate_short",
+        )
+    )
+    spec = RowProviderSpec(
+        provider_id="lying-field-schema",
+        capability_id=cap,
+        fields=fields,
+        pit_fields=(),
+        cell_key=lambda r: CoverageCell(cap, date.fromisoformat(r["day"]), r["product"]),
+        fetch=lambda cells: [row],
+    )
+    registration = register_row_provider(spec, registry=v1_test_registry())
+    provider_cls = registration.provider
+    provider_cls.row_schema_fields = ("close",)
+    provider_cls.row_optional_fields = ("open",)
+    provider_cls.row_conditional_fields = ()
+    provider_cls.row_schema_version = "99"
+
+    cell = CoverageCell(cap, DAY1, "CFFEX.IF")
+    with pytest.raises(GapError) as caught:
+        select_preflight(
+            [cell],
+            [spec.provider_id],
+            {spec.provider_id: registration},
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+        )
+    entries = caught.value.payload.get("field_gaps", [])
+    assert any("open" in entry.get("missing_fields", ()) for entry in entries)

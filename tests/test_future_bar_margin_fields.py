@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from conftest import v1_test_registry
 
 from joseph_dal.batch import select_preflight
 from joseph_dal.coverage import CoverageCell
@@ -83,7 +84,7 @@ def _rows(row, fields, tmp_path: Path, pit_fields=()):
         cell_key=lambda r: CoverageCell("future-bar", date.fromisoformat(r["day"]), r["product"]),
         fetch=lambda cells: [row],
     )
-    registration = register_row_provider(spec, registry=default_registry())
+    registration = register_row_provider(spec, registry=v1_test_registry())
     result = select_preflight(
         [CELL],
         [registration.provider_id],
@@ -112,7 +113,7 @@ def test_schema_lists_the_four_margin_rates_as_optional_point_in_time_fields():
     assert CONTRACT_DAY.schema_version == "1"
     assert "margin_rate" in CONTRACT_DAY.pit_fields
     future_bar = next(
-        line for line in render_directory().splitlines() if line.startswith("| `future-bar` ")
+        line for line in render_directory().splitlines() if line.startswith("| `execution-terms` ")
     )
     for name in MARGIN_FIELDS:
         assert f"`{name}` (known_at)" in future_bar
