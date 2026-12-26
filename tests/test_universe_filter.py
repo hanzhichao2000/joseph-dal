@@ -1,15 +1,86 @@
+import hashlib
 import json
-from datetime import date
+from datetime import UTC, date, datetime
 from importlib import import_module
 from importlib.metadata import EntryPoint
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from installed_universe_scenario import LocalProvider, publish
+from joseph_api import RevisionFile, RevisionRecord
 
-from joseph_dal import CoverageCell, discover_batch_providers
+from joseph_dal import CapabilityDeclaration, CoverageCell, discover_batch_providers
+from joseph_dal.coverage import CatalogCompleteness, Coverage
 from joseph_dal.preflight import GapError
 from joseph_dal.universe_filter import DataDemand, preflight_demands
+
+PREV = date(2024, 1, 2)
+CUTOFF = datetime(2024, 1, 3, 8, tzinfo=UTC)
+
+
+class LocalProvider:
+    provider_id = "fixture"
+    transports = ("file",)
+    capabilities = tuple(
+        CapabilityDeclaration(
+            capability_id=cap, source="fixture", schema_version="1", history_mode="by_date"
+        )
+        for cap in ("future-contract-catalog", "contract-observation")
+    )
+
+    @staticmethod
+    def compatible(revision):
+        return True
+
+    @staticmethod
+    def coverage(revision):
+        data = json.loads(revision.read_bytes("data"))
+        cells = frozenset(
+            CoverageCell(revision.record.capability_id, PREV, symbol) for symbol in data["cells"]
+        )
+        evidence = (
+            tuple(
+                CatalogCompleteness(
+                    cell,
+                    revision.record.revision_id,
+                    revision.record.content_digest,
+                    datetime.fromisoformat(data["complete_known_at"]),
+                )
+                for cell in cells
+            )
+            if data.get("complete", False)
+            else ()
+        )
+        return Coverage(
+            "fixture",
+            "1",
+            cells,
+            True,
+            complete=data.get("complete", False),
+            catalog_completeness=evidence,
+        )
+
+    @staticmethod
+    def iter_events(revision, capability):
+        data = json.loads(revision.read_bytes("data"))
+        for row in data["rows"]:
+            yield CoverageCell(capability, PREV, row["symbol"]), CUTOFF, row
+
+
+def publish(root, capability, payload):
+    root.mkdir()
+    data = json.dumps(payload).encode()
+    (root / "data").write_bytes(data)
+    files = (RevisionFile(path="data", size=len(data), digest=hashlib.sha256(data).hexdigest()),)
+    record = RevisionRecord(
+        capability_id=capability,
+        schema_version="1",
+        source="fixture",
+        revision_id=root.name,
+        content_digest=RevisionRecord.compute_content_digest(capability, "1", "fixture", files),
+        files=files,
+    )
+    (root / "receipt.json").write_text(record.to_json())
+    return root
 
 
 def test_only_activated_entry_points_are_loaded(monkeypatch):
