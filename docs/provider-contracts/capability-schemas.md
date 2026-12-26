@@ -79,7 +79,14 @@ A decoded row's `timestamp`, when present, is the UTC ISO-8601 string of the str
 
 ## `future-bar.amount`
 
-`amount` is the day's turnover in currency units and is point-in-time. Each row
+`amount` is the day's turnover in currency units (`CNY` for CFFEX) and is
+point-in-time. Providers normalize turnover to the contract currency unit before
+delivery. Units live in provenance (`unit`/`units`, plus `source_units`,
+`transform` and `conversion_version` when native units were converted);
+`amount_basis` records only the value's basis and never expresses units. Vendor
+turnover reported in `万元` must therefore be converted by the provider
+(`amount * 10000`, with `source_units="万元"` and `units="CNY"`) before delivery;
+consumers read `amount` directly and must not multiply by 10,000 again. Each row
 records its basis in `amount_basis`:
 
 - `vendor_reported`: the vendor reported turnover. This is the preferred basis.
@@ -279,6 +286,14 @@ admission `context.cutoff` ceiling, never relax it.
   `rate` and `fixed_per_lot` for opening, plus the same fields prefixed by `close_`
   and `close_today_`. Fixed amounts are currency per lot. Rates are fractions from
   zero to one. Keep source units with the publication. Record actual zero fees explicitly.
+  The six rate and fixed-fee fields are not optional (only the four margin fields
+  are in `optional_fields`): a `None` value, a field named in `missing`, or a
+  missing field clock fails row validation and file preflight admission, and
+  `trading_inputs` rejects it as missing. Until a plugin normalizes unavailable
+  non-margin fee or fixed-cost quotes into values with clocks, its rows carrying
+  `None` on these fields are refused; consumers must never convert a null fee to
+  zero silently, which would conflate an unavailable quote with a real zero fee
+  or a close-today-free charge.
 - Use `joseph_dal.futures_schema.trading_inputs` with admitted catalog and terms rows,
   physical `symbol`, `day`, timezone-aware `cutoff` and `account`. It requires
   `margin_rate_long` and `margin_rate_short` for `speculative` or their `hedge_`
