@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-dal-tiingo"
-version = "0.1.1"
+version = "0.1.2"
 description = "Tiingo daily provider for joseph-dal"
 requires-python = ">=3.11"
 dependencies = ["joseph-dal"]
