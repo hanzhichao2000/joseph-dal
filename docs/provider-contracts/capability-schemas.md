@@ -315,3 +315,9 @@ source field clocks and its catalog `multiplier` and `tick_size`. The proof's
 `known_at` is the original timezone-aware catalog row clock; it must be present
 and no later than the cutoff. No new pin or caller-supplied binding can substitute
 for this evidence.
+
+Failed file preflight manifests retain the outer host error type. For bounded
+numeric futures validation diagnostics, `error_reason` records the capability,
+physical symbol, day and invalid field. Export failure entries include the same
+safe reason in their error text. Other provider exception details are redacted;
+field gaps continue to describe coverage rather than these validation failures.

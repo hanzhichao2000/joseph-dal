@@ -42,6 +42,7 @@ from joseph_dal.exceptions import (
     ProviderDiscoveryError,
     UnsupportedDemand,
 )
+from joseph_dal.futures_schema import safe_validation_reason
 from joseph_dal.host import (
     _construct_declaring,
     _refuse_mixed_provider,
@@ -65,6 +66,7 @@ from joseph_dal.protocols import (
     Transport,
 )
 from joseph_dal.row_provider import (
+    RowProviderError,
     RowProviderFactory,
     RowProviderSpec,
     SchemaReaderMissing,
@@ -824,7 +826,8 @@ class _BatchSource:
         except (GapError, UnsupportedDemand):
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._failed("acquisition", exc) from None
+            failure = self._failed("acquisition", exc)
+            raise failure from failure.__cause__
         _check_cache_namespace(self.target_dir)
         namespace = self.target_dir.resolve()
         if any(
@@ -839,9 +842,15 @@ class _BatchSource:
         yield from sorted(self.target_dir / root.name for root in roots)
 
     def _failed(self, operation: str, error: Exception) -> DalHostError:
-        return DalHostError(
+        failure = DalHostError(
             f"provider {self.registration.provider_id!r} failed {operation} ({type(error).__name__})"
         )
+        reason = safe_validation_reason(error)
+        if reason is not None:
+            safe = RowProviderError(reason)
+            failure = DalHostError(f"{failure}: {safe}")
+            failure.__cause__ = safe
+        return failure
 
 
 def select_preflight(

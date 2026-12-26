@@ -1086,3 +1086,42 @@ def test_select_preflight_rejects_non_bool_persist_manifest_without_matching_pro
             work_dir=tmp_path,
             persist_manifest=value,
         )
+
+
+@pytest.mark.parametrize(
+    "detail, safe",
+    [
+        ("execution-terms CFFEX.IF2611 2026-11-02: invalid fixed_per_lot", True),
+        ("execution-terms CFFEX.IF2611 2026-11-02: invalid fixed_per_lot token=secret", False),
+        ("execution-terms CFFEX.IF2611 2026-11-02: invalid secret", False),
+        ("execution-terms CFFEX.IF2611 2026-99-02: invalid fixed_per_lot", False),
+        ("future-contract-catalog CFFEX.IF2611 2026-11-02: invalid fixed_per_lot", False),
+    ],
+)
+def test_acquisition_diagnostic_is_bounded(plugins, tmp_path, monkeypatch, detail, safe):
+    from joseph_dal.row_provider import RowProviderError
+
+    modules, _ = plugins
+    preferred = modules[0].DAL_PROVIDERS["preferred"]
+
+    def invalid(self, demand, **kwargs):
+        raise RowProviderError(detail)
+
+    monkeypatch.setattr(preferred, "acquire", invalid)
+    with pytest.raises(DalHostError) as caught:
+        select_preflight(
+            {CELL},
+            ["preferred"],
+            discover_batch_providers(modules),
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+        )
+    manifest = json.loads((tmp_path / "work" / "manifest.json").read_text())
+    assert (detail in str(caught.value)) is safe
+    assert manifest.get("error_reason") == (detail if safe else None)
+    assert "secret" not in str(caught.value)
+    if safe:
+        assert type(caught.value.__cause__) is RowProviderError
+        assert str(caught.value.__cause__) == detail
+    else:
+        assert caught.value.__cause__ is None

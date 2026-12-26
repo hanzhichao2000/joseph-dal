@@ -36,7 +36,8 @@ from joseph_dal.contract_binding import (
 )
 from joseph_dal.counters import CounterSink, source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell, coverage_gaps
-from joseph_dal.exceptions import RevisionVerificationError
+from joseph_dal.exceptions import DalHostError, RevisionVerificationError
+from joseph_dal.futures_schema import safe_validation_reason
 from joseph_dal.journal import Cell, RequestJournal
 from joseph_dal.pit_availability import PitTally
 from joseph_dal.verify import AdmittedRevision, admit_revision
@@ -2033,6 +2034,10 @@ def _preflight(
         manifest["status"] = "failure"
         try:
             manifest["error"] = type(exc).__name__
+            if isinstance(exc, DalHostError) and exc.__cause__ is not None:
+                reason = safe_validation_reason(exc.__cause__)
+                if reason is not None:
+                    manifest["error_reason"] = reason
             manifest["gaps"] = _cells(remaining)
             if isinstance(exc, GapError):
                 exc.gaps = frozenset(remaining)
