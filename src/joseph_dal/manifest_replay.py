@@ -79,13 +79,13 @@ def fixed_preflight(*args: Any, **kwargs: Any) -> Any:
             cap = next(iter(capabilities))
             spec = getattr(providers[provider_ids[0]].provider, "row_spec", None)
             if spec is not None and spec.evidence_type == "snapshot":
-                work_dir = Path(kwargs["work_dir"])
+                base_dir = Path(kwargs.get("cache_dir") or kwargs["work_dir"])
                 kwargs["revisions"] = snapshot_revisions(
                     cap,
                     requested,
                     provider_ids[0],
                     providers,
-                    work_dir / "snapshot-revisions",
+                    base_dir / "snapshot-revisions" / cap,
                 )
                 kwargs["cache_dir"] = None
                 kwargs["manifest"] = None
@@ -500,20 +500,24 @@ def verify_snapshot_role_scopes(
         if role is None or role.kind != "snapshot":
             continue
         provider_ids = list(validated_sources[cap])
-        work_dir = request.work_dir / cap / "snapshot-scope-verify"
+        base_dir = Path(request.cache_dir or request.work_dir)
         roots = snapshot_revisions(
-            cap, pin.scope, provider_ids[0], request.providers, work_dir / "revisions"
+            cap,
+            pin.scope,
+            provider_ids[0],
+            request.providers,
+            base_dir / "snapshot-revisions" / cap,
         )
         try:
             _selected, result = fixed_preflight(
                 pin.scope,
                 provider_ids,
                 request.providers,
-                work_dir=work_dir / "preflight",
+                work_dir=request.work_dir / cap / "snapshot-scope-verify",
                 cache_dir=None,
                 revisions=roots,
                 manifest=None,
-                persist_manifest=request.persist_manifest,
+                persist_manifest=False,
                 provider_settings=request.provider_settings,
                 read_policy="strict_local",
             )
