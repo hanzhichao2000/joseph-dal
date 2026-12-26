@@ -1,3 +1,4 @@
+import copy
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -6,14 +7,18 @@ from datetime import UTC, date, datetime
 import pytest
 from test_export import calendar_provider, make_row_provider, providers_map
 
+from joseph_dal import lake_snapshot
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.export import export_window
 from joseph_dal.lake_snapshot import (
     Cutover,
     LakeExport,
+    _clear_snapshot_pure_cache,
+    _snapshot_inputs,
     current_snapshot,
     publish_snapshot,
     read_snapshot,
+    snapshot_inputs,
 )
 
 D = date(2024, 1, 31)
@@ -57,6 +62,25 @@ def inputs(tmp_path):
 
 def publish(root, inputs, parent=None):
     return publish_snapshot(root, inputs, DEMAND, cutover=POLICY, parent=parent)
+
+
+@pytest.fixture(autouse=True)
+def isolated_process_cache():
+    _clear_snapshot_pure_cache()
+    yield
+    _clear_snapshot_pure_cache()
+
+
+def track_select(monkeypatch):
+    original = lake_snapshot._select
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lake_snapshot, "_select", counted)
+    return calls
 
 
 def test_cutover_correction_and_read_only_rollback(tmp_path, inputs):
@@ -498,3 +522,111 @@ def test_compare_deliveries_separates_raw_digest_and_business_rows(tmp_path):
     manifest_b.write_bytes(manifest_b.read_bytes() + b" ")
     with pytest.raises(ValueError, match="digest"):
         compare_deliveries(root_a, pin_a, pin_b, DEMAND, other_root=root_b)
+
+
+def test_pure_cache_full_scope_reads_select_once(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    calls = track_select(monkeypatch)
+    first = read_snapshot(tmp_path, pin, DEMAND)
+    second = read_snapshot(tmp_path, pin, DEMAND)
+    assert second == first
+    assert [r["close"] for r in second] == [41, 11]
+    assert snapshot_inputs(tmp_path, pin, DEMAND) == (second, {})
+    assert len(calls) == 1
+
+
+def test_pure_cache_subset_reads_bypass_cache(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    calls = track_select(monkeypatch)
+    assert len(read_snapshot(tmp_path, pin, [DEMAND[1]])) == 1
+    assert len(read_snapshot(tmp_path, pin, [DEMAND[1]])) == 1
+    assert len(calls) == 2
+    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
+    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
+    assert len(calls) == 3
+    assert len(read_snapshot(tmp_path, pin, [DEMAND[1]])) == 1
+    assert len(calls) == 4
+
+
+def test_pure_cache_rows_are_caller_safe(tmp_path, inputs):
+    pin = publish(tmp_path, inputs)
+    first = read_snapshot(tmp_path, pin, DEMAND)
+    pristine = copy.deepcopy(first)
+    first[0]["close"] = -1.0
+    first[0]["availability"]["close"] = "forged"
+    first[0]["known_at"] = "forged"
+    first.pop()
+    assert read_snapshot(tmp_path, pin, DEMAND) == pristine
+
+
+def test_pure_cache_keeps_catalog_clocks_and_covered_empty(tmp_path):
+    root = tmp_path / "lake"
+    root.mkdir()
+    item = make_catalog_lake_export(root, "src-a", CAT_D1, CAT_D2, {CAT_D2}, {CAT_D1})
+    pin = publish_snapshot(
+        root,
+        [item],
+        [CAT_C1, CAT_C2],
+        cutover=Cutover("CN", "future-contract-catalog", None, CAT_D2, "src-a", "src-a"),
+        parent=None,
+    )
+    demand = [CAT_C1, CAT_C2]
+    rows, clocks, empty = _snapshot_inputs(root, pin, demand)
+    expected_clocks = {CAT_C1: CAT_CLOCK1, CAT_C2: CAT_CLOCK2}
+    assert clocks == expected_clocks
+    assert empty == frozenset({CAT_C1})
+    clocks.clear()
+    assert _snapshot_inputs(root, pin, demand) == (rows, expected_clocks, empty)
+
+
+@pytest.mark.parametrize(
+    ("damage", "match"), [("parquet", "changed"), ("manifest", "digest"), ("deleted", "changed")]
+)
+def test_cache_identity_tamper_fails_closed(tmp_path, inputs, monkeypatch, damage, match):
+    pin = publish(tmp_path, inputs)
+    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
+    calls = track_select(monkeypatch)
+    if damage == "manifest":
+        manifest = tmp_path / f"{pin}.json"
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+    else:
+        parquet = next((tmp_path / "objects").rglob("*.parquet"))
+        if damage == "deleted":
+            parquet.unlink()
+        else:
+            parquet.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match=match):
+        read_snapshot(tmp_path, pin, DEMAND)
+    assert calls == []
+
+
+def test_cache_identity_replaced_root_fails_closed(tmp_path, monkeypatch):
+    root = tmp_path / "lake"
+    root.mkdir()
+    pin = publish(root, [batch(root / "a", "early", D, D), batch(root / "b", "late", D, E)])
+    first = read_snapshot(root, pin, DEMAND)
+    calls = track_select(monkeypatch)
+    moved = tmp_path / "moved"
+    root.rename(moved)
+    shutil.copytree(moved, root)
+    with pytest.raises(ValueError, match="changed"):
+        read_snapshot(root, pin, DEMAND)
+    assert calls == []
+    assert read_snapshot(root, pin, DEMAND) == first
+    assert len(calls) == 1
+
+
+def test_cache_eviction_forces_fresh_verified_load(tmp_path, inputs, monkeypatch):
+    assert lake_snapshot._PURE_CACHE_CAPACITY == 32
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_CAPACITY", 1)
+    pin = publish(tmp_path, inputs)
+    newer = publish(tmp_path, [inputs[0], batch(tmp_path / "c", "late", E, E, 20)], pin)
+    rows = read_snapshot(tmp_path, pin, DEMAND)
+    calls = track_select(monkeypatch)
+    newer_rows = read_snapshot(tmp_path, newer, DEMAND)
+    assert read_snapshot(tmp_path, newer, DEMAND) == newer_rows
+    assert len(calls) == 1
+    assert read_snapshot(tmp_path, pin, DEMAND) == rows
+    assert len(calls) == 2
+    assert read_snapshot(tmp_path, newer, DEMAND) == newer_rows
+    assert len(calls) == 3
