@@ -204,8 +204,9 @@ For `execution-terms`, use a separate library root per product and include
 mapping uses ISO dates as keys and timezone-aware ISO timestamps as values; it
 must cover every retained parent day as well as every requested day. The catalog
 is read from the fixed digest using the file provider and checked before the
-planner compares days or execution reuses a batch. An empty or unknown catalog
-currently causes a gap rather than implying an empty terms day. Strict-local
+planner compares days or execution reuses a batch. An explicitly covered empty
+catalog produces an empty roster; unknown coverage remains a gap. An empty roster
+alone does not establish pre-listing status or fill an execution-terms day. Strict-local
 may materialize this fixed catalog locally but never invokes a live provider.
 Existing terms plans without the binding must be replanned. Catalog identity
 validation checks consistency with the admitted product and exchange; it does

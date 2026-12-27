@@ -30,6 +30,7 @@ from joseph_dal.lake_snapshot import (
     publish_snapshot,
     read_snapshot,
 )
+from joseph_dal.partitioned import read_partition_manifest
 from joseph_dal.preflight import _persist
 from joseph_dal.schemas import default_registry
 from joseph_dal.universe_filter import admitted_catalog
@@ -188,9 +189,17 @@ def _terms_rosters(
                     replay_manifests={cell.capability_id: manifest},
                 )
             )
-            rows, _ = admitted_catalog(replay.capability(cell.capability_id).result, cell, cutoff)
+            catalog = replay.capability(cell.capability_id).result
+            rows, _ = admitted_catalog(catalog, cell, cutoff)
             if not rows:
-                raise ValueError(f"catalog roster empty or unknown for {product} {day}")
+                revisions = [item for item in catalog.revisions if cell in item.scope]
+                if (
+                    len(revisions) != 1
+                    or cell not in read_partition_manifest(revisions[0].revision).empty_cells
+                ):
+                    raise ValueError(f"catalog roster empty or unknown for {product} {day}")
+                result[day] = ()
+                continue
             identities: dict[str, str] = {}
             for row in rows:
                 if row.get("product") != product or row.get("day") != day:

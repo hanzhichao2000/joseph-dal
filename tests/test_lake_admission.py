@@ -920,3 +920,79 @@ def test_catalog_binding_isolation_restores_on_error():
             assert current_contract_binding() is None
             raise RuntimeError("fixture failure")
         assert current_contract_binding() is active
+
+
+def test_terms_roster_accepts_verified_covered_empty(tmp_path, monkeypatch):
+    from joseph_dal_lake.backfill import _terms_rosters
+
+    from joseph_dal import CoverageCell
+
+    req, empty, populated, pin = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    root = req.lake_snapshots["future-contract-catalog"].root
+    request = {
+        "exchange": "CFFEX",
+        "catalog_binding": {
+            "product": empty.symbol,
+            "root": str(root),
+            "digest": pin,
+            "cutoffs": {
+                empty.day.isoformat(): CAT_EMPTY_CUT.isoformat(),
+                populated.day.isoformat(): CAT_EMPTY_CUT.isoformat(),
+            },
+        },
+    }
+    scope = frozenset(
+        CoverageCell("execution-terms", cell.day, None) for cell in (empty, populated)
+    )
+    rosters = _terms_rosters(request, scope)
+    assert rosters[empty.day] == ()
+    assert rosters[populated.day] == ("CFFEX.ZZ2401",)
+
+
+def test_terms_roster_missing_catalog_day_is_not_empty(tmp_path, monkeypatch):
+    from joseph_dal_lake.backfill import _terms_rosters
+
+    from joseph_dal import CoverageCell
+
+    req, empty, _, pin = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    absent_day = empty.day - timedelta(days=1)
+    request = {
+        "exchange": "CFFEX",
+        "catalog_binding": {
+            "product": empty.symbol,
+            "root": str(req.lake_snapshots["future-contract-catalog"].root),
+            "digest": pin,
+            "cutoffs": {absent_day.isoformat(): CAT_EMPTY_CUT.isoformat()},
+        },
+    }
+    with pytest.raises((ValueError, RuntimeError)):
+        _terms_rosters(request, frozenset({CoverageCell("execution-terms", absent_day, None)}))
+
+
+def test_terms_roster_refuses_empty_stream_without_empty_proof(tmp_path, monkeypatch):
+    from joseph_dal_lake import backfill
+
+    from joseph_dal import CoverageCell
+
+    req, _, populated, pin = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    root = req.lake_snapshots["future-contract-catalog"].root
+    request = {
+        "exchange": "CFFEX",
+        "catalog_binding": {
+            "product": populated.symbol,
+            "root": str(root),
+            "digest": pin,
+            "cutoffs": {populated.day.isoformat(): CAT_EMPTY_CUT.isoformat()},
+        },
+    }
+    original = backfill.admitted_catalog
+
+    def empty_stream(*args):
+        _, identities = original(*args)
+        return [], identities
+
+    monkeypatch.setattr(backfill, "admitted_catalog", empty_stream)
+    with pytest.raises(ValueError, match="empty or unknown"):
+        backfill._terms_rosters(
+            request, frozenset({CoverageCell("execution-terms", populated.day, None)})
+        )
