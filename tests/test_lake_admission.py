@@ -849,3 +849,74 @@ def test_inferred_lake_pin_finish_requires_exact_scope(tmp_path, monkeypatch):
     )
     checks.verify(CAT, full, scope, req.context.cutoff)
     checks.finish({})
+
+
+def test_catalog_cutoff_groups_replay_from_same_snapshot(tmp_path, monkeypatch):
+    from joseph_dal.contract_binding import (
+        ContractBinding,
+        contract_binding_scope,
+        current_contract_binding,
+    )
+    from joseph_dal.lake_admission import LakeRows
+
+    req, empty, populated, digest = _covered_empty_catalog_request(tmp_path, monkeypatch)
+    cap = "future-contract-catalog"
+    original_pin = req.lake_snapshots[cap]
+    cutoffs = {empty: CAT_EMPTY_CUT, populated: CAT_EMPTY_CUT + timedelta(hours=1)}
+    calls = []
+    original_fetch = LakeRows.__call__
+
+    def counted(reader, cells):
+        calls.append(cells)
+        return original_fetch(reader, cells)
+
+    monkeypatch.setattr(LakeRows, "__call__", counted)
+    active = ContractBinding(by_day={empty.day: ("CFFEX.IF2401",)})
+    groups = {}
+    with contract_binding_scope(active):
+        with contract_binding_scope(None):
+            for index, (cell, cutoff) in enumerate(cutoffs.items()):
+                scope = frozenset({cell})
+                group = replace(
+                    req,
+                    demands={cap: scope},
+                    context=replace(req.context, cutoff=cutoff),
+                    lake_snapshots={cap: LakePin(original_pin.root, digest, scope)},
+                    work_dir=tmp_path / f"group-{index}" / "work",
+                    cache_dir=tmp_path / f"group-{index}" / "cache",
+                )
+                materialized = admit_capabilities(group)
+                manifest = materialized.capability(cap).candidates[0].result.manifest
+                before_replay = len(calls)
+                replay = admit_capabilities(
+                    replace(
+                        group,
+                        read_policy="strict_local",
+                        replay_manifests={cap: manifest},
+                        work_dir=tmp_path / f"group-{index}" / "replay",
+                        cache_dir=None,
+                    )
+                )
+                assert len(calls) == before_replay
+                assert replay.provenance[cap]["lake_snapshot"] == digest
+                groups[cell] = list(replay.capability(cap).events({cell}, cutoff=cutoff))
+        assert current_contract_binding() is active
+    assert set(groups) == original_pin.scope
+    assert groups[empty] == []
+    assert len(groups[populated]) == 1
+    assert len(calls) == len(cutoffs)
+
+
+def test_catalog_binding_isolation_restores_on_error():
+    from joseph_dal.contract_binding import (
+        ContractBinding,
+        contract_binding_scope,
+        current_contract_binding,
+    )
+
+    active = ContractBinding(by_day={})
+    with contract_binding_scope(active):
+        with pytest.raises(RuntimeError, match="fixture failure"), contract_binding_scope(None):
+            assert current_contract_binding() is None
+            raise RuntimeError("fixture failure")
+        assert current_contract_binding() is active

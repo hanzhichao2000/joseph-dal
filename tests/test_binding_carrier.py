@@ -419,3 +419,20 @@ def test_open_stream_filters_unbound_rows_when_binding_active(tmp_path):
     assert [row["symbol"] for row in rows] == [CONTRACTS[1]]
     # Explicit pin read without binding scope still returns full stored rows.
     assert len(_drain(reg.provider, result.revisions)) == 2
+
+
+def test_catalog_contract_identity_validates_alias_product_and_month():
+    from joseph_dal import canonical_futures_contract
+
+    assert canonical_futures_contract("CFFEX.IF", "IF2401.CFE") == "CFFEX.IF2401"
+    assert canonical_futures_contract("CFFEX.IF", "CFFEX.IF2401") == "CFFEX.IF2401"
+    assert canonical_futures_contract("SHFE.rb", "SHFE.rb2405") == "SHFE.rb2405"
+    for product, symbol in (
+        ("CFFEX.IF", "CFFEX.IH2401"),
+        ("CFFEX.IF", "SHFE.IF2401"),
+        ("CFFEX.IF", "CFFEX.IF2413"),
+        ("CFFEX.IF", "CFFEX.IF2400"),
+        ("CFFEX.IF", "IF2401"),
+    ):
+        with pytest.raises(ValueError):
+            canonical_futures_contract(product, symbol)

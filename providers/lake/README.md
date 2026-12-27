@@ -195,9 +195,21 @@ Planning reads and verifies the current parent and returns a stable plan with it
 pin and missing cells. Each batch groups identical symbol rosters on consecutive
 calendar days within one month; different rosters and date gaps split batches.
 It never expands a sparse request to extra symbols or dates. Execution requires explicit
-acquisition authorization. Strict-local does not load providers or acquire data;
-it reads and validates the full existing parent and reports remaining cells.
+acquisition authorization. Strict-local does not acquire external data; it reads
+and validates the full existing parent and reports remaining cells.
 An already covered request reads back the full scope and returns its pin.
+
+For `execution-terms`, use a separate library root per product and include
+`catalog_binding` with `product`, `root`, `digest`, and `cutoffs`. The cutoff
+mapping uses ISO dates as keys and timezone-aware ISO timestamps as values; it
+must cover every retained parent day as well as every requested day. The catalog
+is read from the fixed digest using the file provider and checked before the
+planner compares days or execution reuses a batch. An empty or unknown catalog
+currently causes a gap rather than implying an empty terms day. Strict-local
+may materialize this fixed catalog locally but never invokes a live provider.
+Existing terms plans without the binding must be replanned. Catalog identity
+validation checks consistency with the admitted product and exchange; it does
+not independently establish historical listing status.
 
 The root writer lock covers parent validation, acquisition and publication.
 Execution refuses stale or modified plans. It validates saved batch identities,
