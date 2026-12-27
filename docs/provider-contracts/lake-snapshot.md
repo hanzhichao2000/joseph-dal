@@ -163,3 +163,12 @@ back to verified registrations on disk even while a writer holds the lock, and
 rebuilds commit schema, rows, `user_version` and completion marker in one
 transaction. Pins without completed registration remain undiscoverable. Reads
 through `read_snapshot` and the `lake_*` factories are unchanged.
+
+The process-local snapshot cache is an optimization for an exact full-scope
+request with one supported capability, keyed by resolved root, pin, capability
+and schema version. A hit checks file and directory identities and returns
+isolated copies. A changed or missing tracked file evicts the entry and fails
+closed; it does not silently serve the cached rows. Other scopes are verified
+normally. After a change, restore the immutable pinned files and retry so the
+cache can be rebuilt by verifying the pin and its objects. A changed object
+cannot be repaired by trusting the cache or by changing `CURRENT`.

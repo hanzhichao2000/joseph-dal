@@ -151,6 +151,34 @@ def _day(value: Any) -> date:
     raise ValueError("expected calendar date")
 
 
+def _numeric_validation_fields(*, terms: bool) -> tuple[str, ...]:
+    return EXECUTION_TERMS.fields[2:] if terms else ("multiplier", "tick_size")
+
+
+def safe_validation_reason(error: BaseException) -> str | None:
+    """Return only bounded futures numeric validation diagnostics."""
+    if type(error) is not RowProviderError:
+        return None
+    message = str(error)
+    match = re.fullmatch(
+        r"(execution-terms|future-contract-catalog) "
+        r"([A-Z0-9]{1,12}\.[A-Z0-9]{1,16}) "
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}): invalid ([a-z][a-z0-9_]{0,63})",
+        message,
+    )
+    if match is None:
+        return None
+    capability, symbol, day, field = match.groups()
+    fields = _numeric_validation_fields(terms=capability == EXECUTION_TERMS.capability_id)
+    try:
+        valid_day = date.fromisoformat(day).isoformat() == day
+    except ValueError:
+        return None
+    if field not in fields or not valid_day or not _is_physical_contract_symbol(symbol):
+        return None
+    return message
+
+
 def validate_trading_row(row: Mapping[str, Any], day: date | None, *, terms: bool) -> None:
     """Reject out-of-period rows, invalid ratios and ambiguous physical identities."""
     symbol = row.get("symbol")
@@ -170,7 +198,7 @@ def validate_trading_row(row: Mapping[str, Any], day: date | None, *, terms: boo
             raise ValueError
     except ValueError:
         raise RowProviderError(f"{owner}: invalid day or {first}/{last}") from None
-    for name in EXECUTION_TERMS.fields[2:] if terms else ("multiplier", "tick_size"):
+    for name in _numeric_validation_fields(terms=terms):
         value = row.get(name)
         if value is None and name in MARGIN_FIELDS:
             continue

@@ -591,3 +591,31 @@ def test_unsupported_minute_interval_refused_before_calendar_calls(tmp_path):
             lake_dir=tmp_path / "lake",
         )
     assert minute.calls == [] and cal.calls == []
+
+
+def test_failed_export_records_safe_row_diagnostic(tmp_path):
+    from joseph_dal.row_provider import RowProviderError
+
+    detail = "execution-terms CFFEX.IF2611 2026-11-02: invalid fixed_per_lot"
+
+    def invalid(*args, **kwargs):
+        raise RowProviderError(detail)
+
+    bars = make_row_provider("fix-bars", "spot-bar", fetch=invalid)
+    cal = calendar_provider()
+    lake = tmp_path / "lake"
+    with pytest.raises(DalHostError):
+        export_window(
+            "fix-bars",
+            "spot-bar",
+            start=PAST_WEEK,
+            end=PAST_WEEK,
+            symbols=["AAA"],
+            providers=providers_map(bars, cal),
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=lake,
+        )
+    manifest = json.loads((lake / "export-manifest.json").read_text())
+    assert detail in manifest["chunks"][0]["error"]
+    assert manifest["chunks"][0]["status"] == "failure"
+    assert not list(namespace(lake, "fix-bars").rglob("receipt.json"))
