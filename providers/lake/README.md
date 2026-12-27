@@ -157,3 +157,63 @@ joseph-dal-lake ROOT register-leaf feed_b/CN/SSE/spot-bar \
 joseph-dal-lake ROOT discover --market CN --capability spot-bar
 joseph-dal-lake ROOT rebuild-index
 ```
+
+### Explicit backfill
+
+Backfill plans a single leaf from a JSON request. Create the library root first.
+The request declares the exact cells (including capability, ISO day, symbol and
+interval), provider ID, exact receipt source, leaf coordinates and layout. It
+also supplies the normal `dal.providers` and `dal.sources` configuration used by
+`joseph-dal export`. Request files and printed plans must not contain secrets;
+configure credentials through the provider's environment instead.
+
+```json
+{
+  "source_family": "feed_a", "market": "CN", "exchange": "SSE",
+  "source": "feed_a-v1", "provider": "feed_a", "capability": "spot-bar",
+  "cells": [
+    {"capability_id": "spot-bar", "day": "2024-01-02", "symbol": "AAA", "interval": null},
+    {"capability_id": "spot-bar", "day": "2024-02-01", "symbol": "AAA", "interval": null}
+  ],
+  "timezone": "UTC", "units": "fraction", "transform": "v1",
+  "symbol_mapping": "identity",
+  "dal": {"sources": {"trading-calendar": ["calendar_provider"]}}
+}
+```
+
+Use layout values matching the provider's actual data; minute data also needs
+`interval` and `session_open`. Optional `source_units` and `instrument_kind` are
+passed through. Add any required provider settings and calendar source to `dal`.
+
+```sh
+joseph-dal-lake ROOT backfill-plan request.json > plan.json
+joseph-dal-lake ROOT backfill-execute plan.json --strict-local
+joseph-dal-lake ROOT backfill-execute plan.json --authorize-acquisition
+```
+
+Planning reads and verifies the current parent and returns a stable plan with its
+pin and missing cells. Each batch groups identical symbol rosters on consecutive
+calendar days within one month; different rosters and date gaps split batches.
+It never expands a sparse request to extra symbols or dates. Execution requires explicit
+acquisition authorization. Strict-local does not load providers or acquire data;
+it reads and validates the full existing parent and reports remaining cells.
+An already covered request reads back the full scope and returns its pin.
+
+The root writer lock covers parent validation, acquisition and publication.
+Execution refuses stale or modified plans. It validates saved batch identities,
+receipts, contents and coverage before acquiring any missing batches. A failed
+run can resume with the same plan: completed verified batches are reused; the
+published snapshot retains the complete parent scope plus the requested scope.
+After success, make a new plan for a subsequent run. Staging remains inside the
+leaf and is not itself a published registration. The command validates the
+complete published snapshot before returning its pin.
+
+For newly created revisions, the DAL records a UTC timestamp when the provider's
+acquisition returns. Evidence is durably stored in a plan-specific sidecar outside
+the provider cache, so a failed run can reuse its acquired revisions. A cache hit
+is never assigned a new acquisition time. To use pre-existing cached revisions,
+set optional `acquisition_log` in the request to a JSON file mapping revision IDs
+to their original UTC acquisition times, such as `{ "revision-id":
+"2024-01-02T10:00:00+00:00" }`. Missing, conflicting or non-UTC evidence fails
+closed. The file may be supplied before the run or updated by the producer during
+export; it is read after each export. Verified checkpoints retain their timestamps.

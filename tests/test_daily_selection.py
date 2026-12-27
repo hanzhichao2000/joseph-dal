@@ -274,3 +274,42 @@ def test_selector_uses_only_previous_session_catalog_and_physical_bars(tmp_path,
     assert {json.loads(i)["revision_id"] for i in selected.receipt.input_identities} == (
         {"catalog", "physical"} if demand.items else {"catalog"}
     )
+
+
+def test_strategy_daily_demand(tmp_path, catalog):
+    from joseph_dal.futures_universe import DailyLegRequest, FarRule
+
+    plugin = FuturesUniverseFilter()
+    bars = DailyBars(catalog, CELL, CUTOFF, "test")
+    selector = "CFFEX.IF%1"
+    demand = plugin.observation_demand(DAY, PREV, catalog, CUTOFF, selector)
+    bars.prepare(demand, lambda cells: result(tmp_path, "bars", [(c, bar(c)) for c in cells]))
+    inputs = {"catalog": catalog, "daily_bars": bars, "cutoff": CUTOFF}
+    near = DailyLegRequest(DAY, PREV, inputs, selector, "trend")
+    both = DailyLegRequest(DAY, PREV, inputs, selector, "carry", far_rule=FarRule(43, 2, 5))
+    one = CoverageCell("future-bar", DAY, A.symbol)
+    two = CoverageCell("future-bar", DAY, B.symbol)
+    assert plugin.daily_leg_demand([near]).cells == {one}
+    plan = plugin.daily_leg_demand([both, near])
+    assert plan.cells == {one, two}
+    assert plan.legs[0].far == B.symbol
+    assert plan.legs[0].main.receipt.previous_day == PREV
+    assert plan.legs[1].far is None
+    assert all(leg.reason is None for leg in plan.legs)
+
+    from dataclasses import replace
+
+    rolled = replace(near, config={"min_days_before_expiry": 13})
+    assert plugin.daily_leg_demand([rolled]).cells == {two}
+    unavailable = replace(both, far_rule=FarRule(120, 1, 5))
+    bad = replace(near, inputs={})
+    partial = plugin.daily_leg_demand([unavailable, bad])
+    assert partial.cells == {one}
+    assert [leg.reason for leg in partial.legs] == [
+        "no contract in target maturity range",
+        "incomplete admitted evidence",
+    ]
+    with pytest.raises(ValueError):
+        plugin.daily_leg_demand([replace(near, selector="CFFEX.IF$1")])
+    with pytest.raises(ValueError):
+        FarRule(20, 1, 0)

@@ -881,3 +881,412 @@ def test_healthy_index_inode_stable_during_incremental_publish_and_rebuild(tmp_p
         assert r1.pin in {r.pin for r in lib.discover()}
     finally:
         os.close(fd)
+
+
+def test_publish_locked_reuses_existing_writer_lock(tmp_path):
+    lib = LakeLibrary(tmp_path)
+    leaf = tmp_path / leaf_relative_path("alpha", "CN", "SSE", "spot-bar")
+    batch = make_batch(leaf, "one", [D1])
+    with lib.writer_lock():
+        reg = lib._publish_locked(
+            "alpha",
+            "CN",
+            "SSE",
+            [batch],
+            demand_for("spot-bar", [D1]),
+            cutover=policy([D1]),
+            parent=None,
+        )
+    assert read_snapshot(reg.root, reg.pin, reg.scope)
+
+
+def test_backfill_cli_resume_and_strict_local(tmp_path, monkeypatch, capsys):
+    from joseph_dal_lake import backfill
+
+    lib_root = tmp_path / "lake"
+    lib_root.mkdir()
+    dates = [D1, date(2024, 2, 1)]
+    request = {
+        "source_family": "alpha",
+        "market": "CN",
+        "exchange": "SSE",
+        "source": "alpha-v1",
+        "provider": "alpha-v1",
+        "capability": "spot-bar",
+        "cells": [
+            {"capability_id": "spot-bar", "day": d.isoformat(), "symbol": "AAA", "interval": None}
+            for d in dates
+        ],
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "acquisition_log": str(tmp_path / "acquisition.json"),
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    request_file = tmp_path / "request.json"
+    request_file.write_text(json.dumps(request))
+    main([str(lib_root), "backfill-plan", str(request_file)])
+    planned = json.loads(capsys.readouterr().out)
+    main([str(lib_root), "backfill-plan", str(request_file)])
+    assert json.loads(capsys.readouterr().out) == planned
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(planned))
+    calls = []
+    providers = providers_map(calendar_provider(), make_row_provider("alpha-v1", "spot-bar"))
+    monkeypatch.setattr(backfill, "discover_export_providers", lambda *a, **kw: providers)
+    original = backfill.export_window
+
+    def interrupted(*args, **kwargs):
+        calls.append(kwargs["start"])
+        if len(calls) == 2:
+            raise RuntimeError("interrupted")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backfill, "export_window", interrupted)
+    with pytest.raises(PermissionError):
+        main([str(lib_root), "backfill-execute", str(plan_file)])
+    main([str(lib_root), "backfill-execute", str(plan_file), "--strict-local"])
+    assert len(json.loads(capsys.readouterr().out)["missing"]) == 2
+    assert not calls
+    with pytest.raises(RuntimeError, match="interrupted"):
+        main([str(lib_root), "backfill-execute", str(plan_file), "--authorize-acquisition"])
+    main([str(lib_root), "backfill-execute", str(plan_file), "--authorize-acquisition"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["pin"]
+    assert calls == [dates[0], dates[1], dates[1]]
+    with pytest.raises(ValueError, match="stale"):
+        main([str(lib_root), "backfill-execute", str(plan_file), "--authorize-acquisition"])
+    main([str(lib_root), "backfill-plan", str(request_file)])
+    new_plan = json.loads(capsys.readouterr().out)
+    assert new_plan["batches"] == []
+    plan_file.write_text(json.dumps(new_plan))
+    main([str(lib_root), "backfill-execute", str(plan_file), "--strict-local"])
+    assert json.loads(capsys.readouterr().out)["pin"] == result["pin"]
+    assert len(calls) == 3
+
+
+def test_backfill_preserves_parent_scope_and_rejects_stale_plan(tmp_path, monkeypatch):
+    from joseph_dal_lake import backfill
+
+    lib = LakeLibrary(tmp_path)
+    leaf = tmp_path / leaf_relative_path("alpha", "CN", "SSE", "spot-bar")
+    prior = make_batch(leaf, "prior", [D1])
+    first = lib.publish(
+        "alpha", "CN", "SSE", [prior], demand_for("spot-bar", [D1]), cutover=policy([D1])
+    )
+    request = {
+        "source_family": "alpha",
+        "market": "CN",
+        "exchange": "SSE",
+        "source": "alpha-v1",
+        "provider": "alpha-v1",
+        "capability": "spot-bar",
+        "cells": [
+            {"capability_id": "spot-bar", "day": D2.isoformat(), "symbol": "AAA", "interval": None}
+        ],
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "acquisition_log": str(tmp_path / "acquisition.json"),
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    planned = backfill.plan(lib, request)
+    assert planned["parent"] == first.pin
+    monkeypatch.setattr(
+        backfill,
+        "discover_export_providers",
+        lambda *a, **kw: providers_map(
+            calendar_provider(), make_row_provider("alpha-v1", "spot-bar")
+        ),
+    )
+    result = backfill.execute(lib, planned, authorize=True)
+    rows = read_snapshot(leaf, result["pin"], demand_for("spot-bar", [D1, D2]))
+    assert {row["day"] for row in rows} == {D1, D2}
+    with pytest.raises(ValueError, match="stale"):
+        backfill.execute(lib, planned, authorize=True)
+
+
+def test_backfill_checks_saved_batches_before_fetching(tmp_path, monkeypatch):
+    from joseph_dal_lake import backfill
+
+    lib = LakeLibrary(tmp_path)
+    days = [D1, date(2024, 2, 1)]
+    request = {
+        "source_family": "alpha",
+        "market": "CN",
+        "exchange": "SSE",
+        "source": "alpha-v1",
+        "provider": "alpha-v1",
+        "capability": "spot-bar",
+        "cells": [
+            {"capability_id": "spot-bar", "day": d.isoformat(), "symbol": "AAA", "interval": None}
+            for d in days
+        ],
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "acquisition_log": str(tmp_path / "acquisition.json"),
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    planned = backfill.plan(lib, request)
+    monkeypatch.setattr(
+        backfill,
+        "discover_export_providers",
+        lambda *a, **kw: providers_map(
+            calendar_provider(), make_row_provider("alpha-v1", "spot-bar")
+        ),
+    )
+    original = backfill.export_window
+    calls = []
+
+    def interrupted(*args, **kwargs):
+        calls.append(kwargs["start"])
+        if len(calls) == 2:
+            raise RuntimeError("stop")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backfill, "export_window", interrupted)
+    with pytest.raises(RuntimeError, match="stop"):
+        backfill.execute(lib, planned, authorize=True)
+    batch = next((tmp_path / "alpha/CN/SSE/spot-bar/_backfill").rglob("CURRENT")).parent
+    pin = current_snapshot(batch)
+    assert pin
+    (batch / f"{pin}.json").write_text("{}")
+    with pytest.raises(ValueError, match="digest"):
+        backfill.execute(lib, planned, authorize=True)
+    assert len(calls) == 2
+    with lib.writer_lock(), pytest.raises(LakeLockError):
+        backfill.execute(lib, planned, authorize=True)
+
+
+def test_backfill_batches_months_and_exact_rosters(tmp_path):
+    from joseph_dal_lake import backfill
+
+    lib = LakeLibrary(tmp_path)
+    pairs = [
+        ("2024-01-30", "A"),
+        ("2024-01-30", "B"),
+        ("2024-01-31", "A"),
+        ("2024-01-31", "B"),
+        ("2024-02-01", "A"),
+        ("2024-02-01", "B"),
+        ("2024-02-02", "A"),
+        ("2024-02-04", "A"),
+    ]
+    request = {
+        "source_family": "alpha",
+        "market": "CN",
+        "exchange": "SSE",
+        "source": "alpha-v1",
+        "provider": "alpha-v1",
+        "capability": "spot-bar",
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "acquisition_log": str(tmp_path / "times.json"),
+        "cells": [
+            {"capability_id": "spot-bar", "day": d, "symbol": s, "interval": None} for d, s in pairs
+        ],
+    }
+    planned = backfill.plan(lib, request)
+    assert planned["batches"] == [
+        {"start": "2024-01-30", "end": "2024-01-31", "symbols": ["A", "B"]},
+        {"start": "2024-02-01", "end": "2024-02-01", "symbols": ["A", "B"]},
+        {"start": "2024-02-02", "end": "2024-02-02", "symbols": ["A"]},
+        {"start": "2024-02-04", "end": "2024-02-04", "symbols": ["A"]},
+    ]
+    assert backfill.plan(lib, request) == planned
+    expanded = set().union(*(backfill._batch_cells(b, request) for b in planned["batches"]))
+    assert expanded == demand_for("spot-bar", [], ()) | {
+        CoverageCell("spot-bar", date.fromisoformat(d), s) for d, s in pairs
+    }
+
+
+def test_backfill_acquisition_evidence_is_required_and_preserved(tmp_path):
+    from joseph_dal_lake.backfill import _acquisition_times
+
+    path = tmp_path / "evidence.json"
+    manifest = {"chunks": [{"revisions": [{"record": {"revision_id": "one"}}]}]}
+    with pytest.raises(ValueError, match="acquisition evidence"):
+        _acquisition_times([path], manifest)
+    path.write_text(json.dumps({"one": "2024-01-01T08:00:00+08:00"}))
+    with pytest.raises(ValueError, match="acquisition evidence"):
+        _acquisition_times([path], manifest)
+    path.write_text(json.dumps({"one": FETCH.isoformat()}))
+    assert _acquisition_times([path], manifest) == {"one": FETCH}
+
+
+def test_backfill_grouped_export_requires_producer_timestamps(tmp_path, monkeypatch):
+    from joseph_dal_lake import backfill
+
+    lib = LakeLibrary(tmp_path)
+    request = {
+        "source_family": "alpha",
+        "market": "CN",
+        "exchange": "SSE",
+        "source": "alpha-v1",
+        "provider": "alpha-v1",
+        "capability": "spot-bar",
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "acquisition_log": str(tmp_path / "times.json"),
+        "cells": [
+            {"capability_id": "spot-bar", "day": d.isoformat(), "symbol": s, "interval": None}
+            for d in [D1, D2]
+            for s in ["AAA", "BBB"]
+        ],
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    planned = backfill.plan(lib, request)
+    assert len(planned["batches"]) == 1
+    monkeypatch.setattr(
+        backfill,
+        "discover_export_providers",
+        lambda *a, **kw: providers_map(
+            calendar_provider(), make_row_provider("alpha-v1", "spot-bar")
+        ),
+    )
+    result = backfill.execute(lib, planned, authorize=True)
+    leaf = tmp_path / "alpha/CN/SSE/spot-bar"
+    rows = read_snapshot(leaf, result["pin"], demand_for("spot-bar", [D1, D2], ("AAA", "BBB")))
+    assert len(rows) == 4
+    assert all(row["fetched_at"].utcoffset() == timedelta(0) for row in rows)
+    assert list((leaf / "_backfill").rglob("acquisition.json"))
+
+
+def test_backfill_real_cli_resumes_with_acquisition_evidence(tmp_path):
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    (plugin / "synthetic_lake.py").write_text("""
+import os
+from pathlib import Path
+from test_export import make_row_provider, calendar_provider
+
+def fetch(cells):
+    day = min(c.day for c in cells)
+    with Path(os.environ["LAKE_TEST_CALLS"]).open("a") as stream:
+        stream.write(day.isoformat() + "\\n")
+    marker = Path(os.environ["LAKE_TEST_MARKER"])
+    if day.month == 2 and not marker.exists():
+        marker.write_text("interrupted")
+        raise RuntimeError("synthetic interruption")
+    return [{"day": c.day.isoformat(), "symbol": c.symbol, "known_at": c.day.isoformat() + "T00:00:00+00:00", "close": 12.0, "amount": 100.0} for c in cells]
+
+bars = make_row_provider("alpha-v1", "spot-bar", fetch=fetch).registration.provider
+calendar = calendar_provider().registration.provider
+DAL_PROVIDERS = {"alpha-v1": bars, "fixture-cal": calendar}
+""")
+    info = plugin / "synthetic_lake-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: synthetic-lake\nVersion: 1.0\n")
+    (info / "entry_points.txt").write_text(
+        "[joseph_dal.providers]\nalpha-v1 = synthetic_lake:bars\nfixture-cal = synthetic_lake:calendar\n"
+    )
+    root = tmp_path / "lake"
+    root.mkdir()
+    request = {
+        "source_family": "alpha",
+        "market": "CN",
+        "exchange": "SSE",
+        "source": "alpha-v1",
+        "provider": "alpha-v1",
+        "capability": "spot-bar",
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "cells": [
+            {"capability_id": "spot-bar", "day": d, "symbol": "AAA"}
+            for d in ["2024-01-29", "2024-02-01"]
+        ],
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    reqfile = tmp_path / "request.json"
+    reqfile.write_text(json.dumps(request))
+    env = _env()
+    env["PYTHONPATH"] = os.pathsep.join([str(plugin), str(REPO / "tests"), env["PYTHONPATH"]])
+    env["LAKE_TEST_CALLS"] = str(tmp_path / "calls")
+    env["LAKE_TEST_MARKER"] = str(tmp_path / "marker")
+    base = [sys.executable, "-m", "joseph_dal_lake.library", str(root)]
+    plan_run = subprocess.run(
+        base + ["backfill-plan", str(reqfile)], env=env, capture_output=True, text=True, check=True
+    )
+    planfile = tmp_path / "plan.json"
+    planfile.write_text(plan_run.stdout)
+    first = subprocess.run(
+        base + ["backfill-execute", str(planfile), "--authorize-acquisition"],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert first.returncode != 0, first.stdout
+    second = subprocess.run(
+        base + ["backfill-execute", str(planfile), "--authorize-acquisition"],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert second.returncode == 0, second.stderr
+    assert (tmp_path / "calls").read_text().splitlines() == [
+        "2024-01-29",
+        "2024-02-01",
+        "2024-02-01",
+    ]
+    result = json.loads(second.stdout)
+    leaf = root / "alpha/CN/SSE/spot-bar"
+    rows = read_snapshot(leaf, result["pin"], demand_for("spot-bar", [D1, date(2024, 2, 1)]))
+    assert len(rows) == 2
+
+
+def test_backfill_cache_hit_without_acquisition_evidence_fails(tmp_path, monkeypatch):
+    from joseph_dal_lake import backfill
+
+    lib = LakeLibrary(tmp_path)
+    request = {
+        "source_family": "alpha",
+        "market": "CN",
+        "exchange": "SSE",
+        "source": "alpha-v1",
+        "provider": "alpha-v1",
+        "capability": "spot-bar",
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "cells": [{"capability_id": "spot-bar", "day": D1.isoformat(), "symbol": "AAA"}],
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    external = tmp_path / "external.json"
+    request["acquisition_log"] = str(external)
+    planned = backfill.plan(lib, request)
+    bars = make_row_provider("alpha-v1", "spot-bar")
+    monkeypatch.setattr(
+        backfill,
+        "discover_export_providers",
+        lambda *a, **kw: providers_map(calendar_provider(), bars),
+    )
+    original = backfill._acquisition_times
+    monkeypatch.setattr(
+        backfill, "_acquisition_times", lambda *a: (_ for _ in ()).throw(RuntimeError("interrupt"))
+    )
+    with pytest.raises(RuntimeError, match="interrupt"):
+        backfill.execute(lib, planned, authorize=True)
+    evidence_path = next((tmp_path / "alpha/CN/SSE/spot-bar/_backfill").rglob("acquisition.json"))
+    evidence = json.loads(evidence_path.read_text())
+    evidence_path.unlink()
+    monkeypatch.setattr(backfill, "_acquisition_times", original)
+    with pytest.raises(ValueError, match="acquisition evidence"):
+        backfill.execute(lib, planned, authorize=True)
+    assert len(bars.calls) == 1
+    external.write_text(json.dumps(evidence))
+    result = backfill.execute(lib, planned, authorize=True)
+    assert result["pin"]
+    assert len(bars.calls) == 1
