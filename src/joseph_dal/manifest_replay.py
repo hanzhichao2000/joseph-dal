@@ -501,9 +501,11 @@ def verify_snapshot_role_scopes(
             continue
         # Demanded cells already passed context-cutoff checks in the admission loop; this pass
         # proves pin content integrity and complete scope, including cells outside demand
-        # cutoffs, through the process-wide full-scope value cache.
+        # cutoffs, without copying the verified rows.
         try:
-            _rows, clocks, _covered_empty = _snapshot_inputs(pin.root, pin.digest, pin.scope)
+            _rows, clocks, _covered_empty = _snapshot_inputs(
+                pin.root, pin.digest, pin.scope, scope_only=True
+            )
         except ValueError as exc:
             raise AdmissionError(f"invalid lake snapshot {cap}: {exc}") from exc
         if cap == "future-contract-catalog" and set(clocks) != pin.scope:

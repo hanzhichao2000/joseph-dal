@@ -2648,9 +2648,10 @@ def test_manifest_remaining_scope_catalog_requires_complete_clocks(tmp_path, mon
     ref = _bundle(tmp_path, {cap: _snap_role(cat_root, cat_pin, {CAT_C1, CAT_C2})}, name="cat.json")
     real_inputs = lake_snapshot._snapshot_inputs
 
-    def incomplete_clocks(root, pin, demand):
-        rows, clocks, empty = real_inputs(root, pin, demand)
+    def incomplete_clocks(root, pin, demand, **kwargs):
+        rows, clocks, empty = real_inputs(root, pin, demand, **kwargs)
         if frozenset(demand) == frozenset({CAT_C1, CAT_C2}):
+            assert kwargs["scope_only"] and not rows
             clocks.pop(CAT_C1)
         return rows, clocks, empty
 

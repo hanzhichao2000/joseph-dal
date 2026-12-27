@@ -1,4 +1,5 @@
 import copy
+import multiprocessing
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -596,17 +597,132 @@ def test_pure_cache_manifest_change_during_load_is_not_cached(tmp_path, inputs, 
         read_snapshot(tmp_path, pin, DEMAND)
 
 
-def test_pure_cache_subset_reads_bypass_cache(tmp_path, inputs, monkeypatch):
+def test_pure_cache_subset_reads_reuse_full_validation(tmp_path, inputs, monkeypatch):
     pin = publish(tmp_path, inputs)
     calls = track_select(monkeypatch)
-    assert len(read_snapshot(tmp_path, pin, [DEMAND[1]])) == 1
-    assert len(read_snapshot(tmp_path, pin, [DEMAND[1]])) == 1
+    first = read_snapshot(tmp_path, pin, [DEMAND[1]])
+    assert len(first) == 1
+    first[0]["availability"]["close"] = "forged"
+    assert read_snapshot(tmp_path, pin, [DEMAND[1]])[0]["availability"]["close"] != "forged"
+    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
+    assert len(calls) == 1
+
+
+def test_subset_empty_and_out_of_scope(tmp_path, inputs):
+    pin = publish(tmp_path, inputs)
+    with pytest.raises(ValueError, match="scope"):
+        read_snapshot(tmp_path, pin, [])
+    with pytest.raises(ValueError, match="scope"):
+        read_snapshot(tmp_path, pin, [CoverageCell("spot-bar", D, "BBB")])
+
+
+def test_subset_rejects_tampered_unselected_object(tmp_path, inputs):
+    pin = publish(tmp_path, inputs)
+    read_snapshot(tmp_path, pin, [DEMAND[0]])
+    # The second source supplies the later, unrequested cell.
+    doc = lake_snapshot._load(tmp_path, pin)
+    selected_revision = read_snapshot(tmp_path, pin, [DEMAND[0]])[0]["source_revision"]
+    revisions = [
+        rev
+        for batch in doc["batches"]
+        for chunk in batch["manifest"]["chunks"]
+        for rev in chunk["revisions"]
+    ]
+    other_rev = next(rev for rev in revisions if rev["record"]["revision_id"] != selected_revision)
+    other = next((tmp_path / other_rev["root"]).rglob("*.parquet"))
+    other.write_bytes(b"tampered")
+    with pytest.raises(ValueError):
+        read_snapshot(tmp_path, pin, [DEMAND[0]])
+
+
+def _fork_snapshot_read(root, pin, queue):
+    try:
+        read_snapshot(root, pin, DEMAND)
+        queue.put("ok")
+    except RuntimeError as exc:
+        queue.put(type(exc).__name__)
+
+
+def test_fork_does_not_inherit_verified_cache(tmp_path, inputs, monkeypatch):
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("fork unavailable")
+    pin = publish(tmp_path, inputs)
+    read_snapshot(tmp_path, pin, DEMAND)
+
+    # A child must load and validate independently even if the parent is warm.
+    def fail_load(*args, **kwargs):
+        raise RuntimeError("child performed fresh validation")
+
+    monkeypatch.setattr(lake_snapshot, "_load", fail_load)
+    ctx = multiprocessing.get_context("fork")
+    queue = ctx.Queue()
+    child = ctx.Process(target=_fork_snapshot_read, args=(tmp_path, pin, queue))
+    child.start()
+    child.join(10)
+    assert child.exitcode == 0
+    assert queue.get(timeout=2) == "RuntimeError"
+
+
+@pytest.mark.parametrize("limit", ["_PURE_CACHE_MAX_ROWS", "_PURE_CACHE_MAX_INPUT_BYTES"])
+def test_oversized_pin_is_not_cached(tmp_path, inputs, monkeypatch, limit):
+    pin = publish(tmp_path, inputs)
+    monkeypatch.setattr(lake_snapshot, limit, 1)
+    calls = track_select(monkeypatch)
+    assert len(read_snapshot(tmp_path, pin, [DEMAND[0]])) == 1
+    assert len(read_snapshot(tmp_path, pin, [DEMAND[0]])) == 1
     assert len(calls) == 2
-    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
-    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
-    assert len(calls) == 3
-    assert len(read_snapshot(tmp_path, pin, [DEMAND[1]])) == 1
-    assert len(calls) == 4
+
+
+def test_minute_subset_preserves_interleaved_symbols(tmp_path):
+    cap = "spot-bar-minute"
+    symbols = ["AAA", "BBB", "CCC"]
+
+    def fetch(cells):
+        rows = []
+        for minute in (35, 40):
+            stamp = f"2024-01-31T09:{minute}:00Z"
+            for cell in cells:
+                rows.append(
+                    {
+                        "day": D.isoformat(),
+                        "symbol": cell.symbol,
+                        "interval": 5,
+                        "close": 10.0,
+                        "known_at": stamp,
+                        "timestamp": stamp,
+                        "bar_timestamp": stamp,
+                    }
+                )
+        return rows
+
+    bars = make_row_provider("early", cap, fetch=fetch)
+    doc = export_window(
+        "early",
+        cap,
+        start=D,
+        end=D,
+        symbols=symbols,
+        interval=5,
+        providers=providers_map(calendar_provider(), bars),
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=tmp_path / "a",
+    )
+    stamps = {
+        rev["record"]["revision_id"]: FETCH for chunk in doc["chunks"] for rev in chunk["revisions"]
+    }
+    batch_input = LakeExport(doc, stamps, "UTC", "fraction", "v1", "identity", "09:30")
+    cells = [CoverageCell(cap, D, symbol, 5) for symbol in symbols]
+    pin = publish_snapshot(
+        tmp_path,
+        [batch_input],
+        cells,
+        cutover=Cutover("test", cap, 5, D, "early", "late"),
+        parent=None,
+    )
+    full = read_snapshot(tmp_path, pin, cells)
+    subset = read_snapshot(tmp_path, pin, [cells[2], cells[0]])
+    assert subset == [row for row in full if row["symbol"] != "BBB"]
+    assert [r["symbol"] for r in subset] == ["AAA", "CCC"] * 2
 
 
 def test_pure_cache_rows_are_caller_safe(tmp_path, inputs):
