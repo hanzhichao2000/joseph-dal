@@ -120,6 +120,7 @@ tests/fixtures/option-revision/option_bars.revision.json
 tests/fixtures/option-revision/option_bars/year=2023/month=11/data_0.parquet
 tests/installed_universe_scenario.py
 tests/integration_execution_costs_wheel.py
+tests/test_admitted_window.py
 tests/test_batch_preflight.py
 tests/test_binding_carrier.py
 tests/test_cache_daily_verify.py
