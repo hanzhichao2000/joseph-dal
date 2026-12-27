@@ -1,0 +1,343 @@
+"""Explicit, resumable preparation of a single-source local lake leaf."""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import date, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from joseph_dal.batch import acquisition_observer
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.export import _demand_from_json, discover_export_providers, export_window
+from joseph_dal.lake_snapshot import (
+    Cutover,
+    LakeExport,
+    current_snapshot,
+    publish_snapshot,
+    read_snapshot,
+)
+from joseph_dal.preflight import _persist
+from joseph_dal_lake.library import (
+    LakeLibrary,
+    _check_chain,
+    _check_doc_source,
+    _read_verified_manifest,
+    _scope_from_json,
+    leaf_relative_path,
+)
+
+
+def _encoded(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _exports(root: Path, doc: dict[str, Any]) -> list[LakeExport]:
+    result = []
+    for batch in doc["batches"]:
+        manifest = copy.deepcopy(batch["manifest"])
+        manifest["effective_location"] = str(root)
+        for chunk in manifest["chunks"]:
+            for revision in chunk["revisions"]:
+                revision["root"] = str(root / revision["root"])
+        result.append(
+            LakeExport(
+                manifest,
+                {k: datetime.fromisoformat(v) for k, v in batch["fetched_at"].items()},
+                batch["timezone"],
+                batch["units"],
+                batch["transform"],
+                batch["symbol_mapping"],
+                batch.get("session_open"),
+                batch.get("source_units"),
+            )
+        )
+    return result
+
+
+def _batches(cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
+    by_day: dict[date, set[str | None]] = {}
+    for cell in cells:
+        assert cell.day is not None
+        by_day.setdefault(cell.day, set()).add(cell.symbol)
+    batches: list[dict[str, Any]] = []
+    for day, symbols in sorted(by_day.items()):
+        roster = sorted(symbols, key=lambda x: x or "")
+        if (
+            batches
+            and date.fromisoformat(batches[-1]["end"]) + timedelta(days=1) == day
+            and batches[-1]["start"][:7] == day.isoformat()[:7]
+            and batches[-1]["symbols"] == roster
+        ):
+            batches[-1]["end"] = day.isoformat()
+        else:
+            batches.append({"start": day.isoformat(), "end": day.isoformat(), "symbols": roster})
+    return batches
+
+
+def _batch_cells(batch: dict[str, Any], request: dict[str, Any]) -> frozenset[CoverageCell]:
+    start, end = date.fromisoformat(batch["start"]), date.fromisoformat(batch["end"])
+    return frozenset(
+        CoverageCell(
+            request["capability"], start + timedelta(days=i), symbol, request.get("interval")
+        )
+        for i in range((end - start).days + 1)
+        for symbol in batch["symbols"]
+    )
+
+
+def _acquisition_times(paths: list[Path], manifest: dict[str, Any]) -> dict[str, datetime]:
+    try:
+        values: dict[str, str] = {}
+        for path in paths:
+            if path.exists():
+                data = json.loads(path.read_text())
+                if not isinstance(data, dict):
+                    raise ValueError("invalid acquisition log")
+                for rid, stamp in data.items():
+                    if rid in values and values[rid] != stamp:
+                        raise ValueError("conflicting acquisition evidence")
+                    values[rid] = stamp
+        result = {}
+        for chunk in manifest["chunks"]:
+            for rev in chunk["revisions"]:
+                rid = rev["record"]["revision_id"]
+                stamp = datetime.fromisoformat(values[rid])
+                if stamp.utcoffset() != timedelta(0):
+                    raise ValueError("acquisition timestamp must be UTC")
+                result[rid] = stamp
+        return result
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("missing or invalid UTC acquisition evidence") from exc
+
+
+def plan(lib: LakeLibrary, request: dict[str, Any]) -> dict[str, Any]:
+    """Create a deterministic, read-only plan for explicitly declared cells."""
+    required = (
+        "source_family",
+        "market",
+        "exchange",
+        "source",
+        "provider",
+        "capability",
+        "cells",
+        "timezone",
+        "units",
+        "transform",
+        "symbol_mapping",
+    )
+    if any(not request.get(k) for k in required):
+        raise ValueError("request requires explicit source, provider, scope and layout")
+    cells = _scope_from_json(request["cells"])
+    interval = request.get("interval")
+    if any(c.capability_id != request["capability"] or c.interval != interval for c in cells):
+        raise ValueError("cells disagree with capability or interval")
+    leaf = lib.root / leaf_relative_path(
+        request["source_family"],
+        request["market"],
+        request["exchange"],
+        request["capability"],
+        interval,
+    )
+    lib._check_leaf_paths(leaf.relative_to(lib.root), must_exist=False)
+    parent = current_snapshot(leaf)
+    old: frozenset[CoverageCell] = frozenset()
+    if parent:
+        doc = _read_verified_manifest(leaf, parent)
+        cut = doc["cutover"]
+        if (
+            cut["history"] != request["source"]
+            or cut["increment"] != request["source"]
+            or cut["market"] != request["market"]
+        ):
+            raise ValueError("parent source or market mismatch")
+        _check_doc_source(
+            doc, capability=request["capability"], interval=interval, source=request["source"]
+        )
+        old = _scope_from_json(doc["scope"])
+        read_snapshot(leaf, parent, old)
+    missing = cells - old
+    batches = _batches(missing)
+    return {"version": 1, "request": request, "parent": parent, "batches": batches}
+
+
+def execute(
+    lib: LakeLibrary,
+    planned: dict[str, Any],
+    *,
+    authorize: bool = False,
+    strict_local: bool = False,
+) -> dict[str, Any]:
+    """Execute a pinned plan, reusing only independently verified batch snapshots."""
+    request = planned["request"]
+    with lib.writer_lock():
+        fresh = plan(lib, request)
+        if fresh != planned:
+            raise ValueError("stale or altered backfill plan")
+        leaf = lib.root / leaf_relative_path(
+            request["source_family"],
+            request["market"],
+            request["exchange"],
+            request["capability"],
+            request.get("interval"),
+        )
+        parent = planned["parent"]
+        old_doc = _read_verified_manifest(leaf, parent) if parent else None
+        old_scope = _scope_from_json(old_doc["scope"]) if old_doc else frozenset()
+        scope = old_scope | _scope_from_json(request["cells"])
+        if not planned["batches"]:
+            if parent is None:
+                raise ValueError("no parent snapshot")
+            read_snapshot(leaf, parent, scope)
+            return {"pin": parent, "missing": []}
+        if strict_local:
+            return {"pin": parent, "missing": planned["batches"]}
+        if not authorize:
+            raise PermissionError("acquisition requires explicit authorization")
+        leaf.mkdir(parents=True, exist_ok=True)
+        run_id = sha256(_encoded(planned)).hexdigest()
+        staging = leaf / "_backfill" / run_id
+        items = _exports(leaf, old_doc) if old_doc else []
+        evidence_path = staging / "acquisition.json"
+
+        def record_acquisition(record: Any, when: datetime) -> None:
+            evidence_path.parent.mkdir(parents=True, exist_ok=True)
+            _check_chain(lib.root, evidence_path.relative_to(lib.root), must_exist=False)
+            evidence = json.loads(evidence_path.read_text()) if evidence_path.exists() else {}
+            evidence.setdefault(record.revision_id, when.isoformat())
+            _persist(evidence_path, evidence)
+
+        cfg = request.get("dal", {})
+        settings = cfg.get("providers", {})
+        sources = cfg.get("sources", {})
+        providers = None
+        pending = []
+        for batch in planned["batches"]:
+            batch_cells = _batch_cells(batch, request)
+            batch_root = staging / sha256(_encoded(batch)).hexdigest()
+            _check_chain(lib.root, batch_root.relative_to(lib.root), must_exist=False)
+            batch_pin = current_snapshot(batch_root)
+            if not batch_pin:
+                pending.append((batch, batch_cells, batch_root))
+                continue
+            doc = _read_verified_manifest(batch_root, batch_pin)
+            cut = doc["cutover"]
+            expected = (
+                request["market"],
+                request["capability"],
+                request.get("interval"),
+                batch["end"],
+                request["source"],
+                request["source"],
+            )
+            if (
+                _scope_from_json(doc["scope"]) != batch_cells
+                or tuple(
+                    cut[k]
+                    for k in ("market", "capability_id", "interval", "day", "history", "increment")
+                )
+                != expected
+                or any(
+                    batch["manifest"]["provider"] != request["provider"]
+                    or any(
+                        batch.get(k) != request.get(k)
+                        for k in (
+                            "timezone",
+                            "units",
+                            "transform",
+                            "symbol_mapping",
+                            "session_open",
+                        )
+                    )
+                    or batch.get("source_units") != request.get("source_units", request["units"])
+                    for batch in doc["batches"]
+                )
+            ):
+                raise ValueError("batch identity mismatch")
+            _check_doc_source(
+                doc,
+                capability=request["capability"],
+                interval=request.get("interval"),
+                source=request["source"],
+            )
+            read_snapshot(batch_root, batch_pin, batch_cells)
+            items.extend(_exports(batch_root, doc))
+        for batch, batch_cells, batch_root in pending:
+            if providers is None:
+                names = {request["provider"], *sources.get("trading-calendar", [])}
+                providers = discover_export_providers(names, provider_settings=settings)
+            batch_root.mkdir(parents=True, exist_ok=True)
+            _check_chain(lib.root, (batch_root / "export").relative_to(lib.root), must_exist=False)
+            with acquisition_observer(record_acquisition):
+                manifest = export_window(
+                    request["provider"],
+                    request["capability"],
+                    start=date.fromisoformat(batch["start"]),
+                    end=date.fromisoformat(batch["end"]),
+                    providers=providers,
+                    provider_settings=settings,
+                    sources=sources,
+                    symbols=batch["symbols"] if batch["symbols"] != [None] else None,
+                    interval=request.get("interval"),
+                    lake_dir=batch_root / "export",
+                    instrument_kind=request.get("instrument_kind"),
+                )
+            if (
+                _demand_from_json([c for chunk in manifest["chunks"] for c in chunk["demand"]])
+                != batch_cells
+            ):
+                raise ValueError("export demand differs from batch")
+            if any(
+                chunk["source"] != request["source"]
+                or any(rev["record"]["source"] != request["source"] for rev in chunk["revisions"])
+                for chunk in manifest["chunks"]
+            ):
+                raise ValueError("export source differs from request")
+            logs = [evidence_path]
+            if request.get("acquisition_log"):
+                logs.append(Path(request["acquisition_log"]))
+            timestamps = _acquisition_times(logs, manifest)
+            item = LakeExport(
+                manifest,
+                timestamps,
+                request["timezone"],
+                request["units"],
+                request["transform"],
+                request["symbol_mapping"],
+                request.get("session_open"),
+                request.get("source_units"),
+            )
+            cut = Cutover(
+                request["market"],
+                request["capability"],
+                request.get("interval"),
+                date.fromisoformat(batch["end"]),
+                request["source"],
+                request["source"],
+            )
+            batch_pin = publish_snapshot(batch_root, [item], batch_cells, cutover=cut, parent=None)
+            read_snapshot(batch_root, batch_pin, batch_cells)
+            items.extend(_exports(batch_root, _read_verified_manifest(batch_root, batch_pin)))
+        last_day = max(c.day for c in scope if c.day is not None)
+        cutover = Cutover(
+            request["market"],
+            request["capability"],
+            request.get("interval"),
+            last_day,
+            request["source"],
+            request["source"],
+        )
+        reg = lib._publish_locked(
+            request["source_family"],
+            request["market"],
+            request["exchange"],
+            items,
+            scope,
+            cutover=cutover,
+            source=request["source"],
+            parent=parent,
+        )
+        read_snapshot(reg.root, reg.pin, scope)
+        return {"pin": reg.pin, "missing": []}

@@ -6,8 +6,10 @@ import copy
 import json
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import cache, partial
 from hashlib import sha256
 from inspect import getattr_static
@@ -182,6 +184,21 @@ class _BatchMaintenance:
             if root not in self.roots:
                 maintain_cache_root(root)
                 self.roots.add(root)
+
+
+_acquisition_observer: ContextVar[Callable[[RevisionRecord, datetime], None] | None] = ContextVar(
+    "dal_acquisition_observer", default=None
+)
+
+
+@contextmanager
+def acquisition_observer(callback: Callable[[RevisionRecord, datetime], None]) -> Iterator[None]:
+    """Observe newly created revisions, without attributing a time to cache hits."""
+    token = _acquisition_observer.set(callback)
+    try:
+        yield
+    finally:
+        _acquisition_observer.reset(token)
 
 
 @dataclass(frozen=True)
@@ -819,6 +836,8 @@ class _BatchSource:
             raise ProviderDiscoveryError(
                 f"provider {self.registration.provider_id!r} requires an {method} method"
             )
+        observer = _acquisition_observer.get()
+        existing = {entry.name for entry in self.target_dir.iterdir()} if observer else set()
         try:
             roots = tuple(acquire(request, target_dir=self.target_dir))
         except (GapError, UnsupportedDemand):
@@ -836,6 +855,11 @@ class _BatchSource:
             raise DalHostError(
                 f"provider {self.registration.provider_id!r} returned a revision outside its cache layout"
             )
+        if observer:
+            for root in roots:
+                if root.name not in existing:
+                    reader = admit_receipt_file(root, self.receipt_name)
+                    observer(reader.record, datetime.now(UTC))
         yield from sorted(self.target_dir / root.name for root in roots)
 
     def _failed(self, operation: str, error: Exception) -> DalHostError:

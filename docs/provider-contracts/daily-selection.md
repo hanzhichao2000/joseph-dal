@@ -69,3 +69,28 @@ times volume drives `$1`, and `*1` uses both. Minimum volume or open interest
 also requires that field. Without either threshold, `@1` needs only the catalog.
 Contracts newly listed on the decision day need a separate same-day catalog
 for fetching that day's prices and cannot enter the previous-session ranking.
+
+## Daily needs after selection
+
+Use the same admitted inputs as `FuturesUniverseFilter.resolve`. For each active
+strategy and session, declare the main selector and optionally a far leg.
+
+```python
+from joseph_dal.futures_universe import DailyLegRequest, FarRule, FuturesUniverseFilter
+
+plan = FuturesUniverseFilter().daily_leg_demand([
+    DailyLegRequest(day, previous_day, inputs, "CFFEX.IF%1", "trend"),
+    DailyLegRequest(day, previous_day, inputs, "CFFEX.IF%1", "spread",
+                    far_rule=FarRule(target_days=90, tolerance_days=30, min_gap_days=10)),
+])
+```
+
+The caller supplies the actual preceding session and visible state for each day.
+The planner reuses the admitted selection evidence and applies expiry bounds
+to the eligible roster relative to the winning main. It never acquires data.
+Inspect `plan.legs` in request order for the original resolution, far symbol
+and reason. A missing far leg retains the valid main and cannot serve a spread.
+`plan.cells` deduplicates the current-session physical future-bar requests across
+consumers. Two strategies sharing one main and one far request two cells in
+total regardless of roster size. This does not shrink the prior-session evidence
+needed to establish the main, nor replace explicit carried/exit demands.

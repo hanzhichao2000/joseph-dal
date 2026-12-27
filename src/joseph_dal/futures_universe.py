@@ -200,12 +200,102 @@ def _required_fields(marker: str, config: dict[str, Any]) -> set[str]:
     return required
 
 
+@dataclass(frozen=True)
+class FarRule:
+    """Calendar-day maturity bounds relative to the session and its selected main."""
+
+    target_days: int
+    tolerance_days: int
+    min_gap_days: int
+
+    def __post_init__(self) -> None:
+        limits = (self.target_days, self.tolerance_days, self.min_gap_days)
+        if any(type(n) is not int or n < 0 for n in limits) or not self.min_gap_days:
+            raise ValueError("invalid far maturity limits")
+
+
+@dataclass(frozen=True)
+class DailyLegRequest:
+    """One active strategy consumer at a supplied session and decision cutoff."""
+
+    day: date
+    previous_day: date
+    inputs: dict[str, Any]
+    selector: str
+    instance: str
+    config: dict[str, Any] = dataclass_field(default_factory=dict)
+    far_rule: FarRule | None = None
+
+
+@dataclass(frozen=True)
+class DailyLegs:
+    main: Resolved | NormalNull | DataError
+    far_rule: FarRule | None
+    far: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class DailyLegPlan:
+    cells: frozenset[CoverageCell]
+    legs: tuple[DailyLegs, ...]
+
+
 class FuturesUniverseFilter:
     selectors = ("%1", "@1", "$1", "*1")
 
     def __init__(self) -> None:
         self._daily = True
         self._catalog = daily_catalog
+
+    def daily_leg_demand(self, requests: Iterable[DailyLegRequest]) -> DailyLegPlan:
+        """Project active requests to physical bars, separately from selection evidence."""
+        cells: set[CoverageCell] = set()
+        legs = []
+        for request in requests:
+            _, marker, rank = parse_selector(request.selector)
+            if (marker, rank) != ("%", 1):
+                raise ValueError("expected a %1 selector")
+            if {"target_days", "min_gap_days", "tolerance_days"} & request.config.keys():
+                raise ValueError("declare maturity targets in far_rule")
+            main, trace = self._evaluate(
+                request.day,
+                request.previous_day,
+                request.inputs,
+                request.selector,
+                request.instance,
+                request.config,
+            )
+            rule = request.far_rule
+            if not isinstance(main, Resolved):
+                reason = main.cause if isinstance(main, DataError) else main.reason
+                legs.append(DailyLegs(main, rule, None, reason))
+                continue
+            cells.add(CoverageCell("future-bar", request.day, main.contract))
+            far = None
+            gap = None
+            if rule is not None:
+                assert trace.ranking is not None and trace.winner is not None
+                ranked = rank_candidates(
+                    list(trace.ranking.ordered),
+                    request.day,
+                    "@",
+                    1,
+                    {
+                        "target_days": rule.target_days,
+                        "tolerance_days": rule.tolerance_days,
+                        "min_gap_days": rule.min_gap_days,
+                    },
+                    trace.winner["maturity_date"],
+                )
+                chosen = pick(ranked, 1)
+                if chosen is None:
+                    gap = "no contract in target maturity range"
+                else:
+                    far = _consumer_symbol(chosen["symbol"])
+                    cells.add(CoverageCell("future-bar", request.day, far))
+            legs.append(DailyLegs(main, rule, far, gap))
+        return DailyLegPlan(frozenset(cells), tuple(legs))
 
     def ranked_window(
         self,

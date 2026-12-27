@@ -250,3 +250,4 @@ tests/test_v2_export.py
 tests/test_verified_stream.py
 tests/test_verify.py
 uv.lock
+providers/lake/src/joseph_dal_lake/backfill.py

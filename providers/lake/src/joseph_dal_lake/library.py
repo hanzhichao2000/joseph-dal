@@ -609,6 +609,33 @@ class LakeLibrary:
         in the leaf are reused. By default parent is the leaf's current CURRENT digest,
         which makes an incremental call fail with a stale-parent error on conflict.
         """
+        with self.writer_lock():
+            return self._publish_locked(
+                source_family,
+                market,
+                exchange,
+                exports,
+                demand,
+                cutover=cutover,
+                source=source,
+                acquisition_origin=acquisition_origin,
+                parent=parent,
+            )
+
+    def _publish_locked(
+        self,
+        source_family: str,
+        market: str,
+        exchange: str,
+        exports: Iterable[LakeExport],
+        demand: Iterable[CoverageCell],
+        *,
+        cutover: Cutover,
+        source: str | None = None,
+        acquisition_origin: str = NATIVE_DOWNLOAD,
+        parent: str | None = _CURRENT,
+    ) -> Registration:
+        """Publish while the caller holds this library's writer lock."""
         items = list(exports)
         scope = frozenset(demand)
         if not items or not scope:
@@ -631,38 +658,37 @@ class LakeLibrary:
         self._check_lock_path()
         self._check_leaf_paths(leaf_rel, must_exist=False)
         leaf_root = self.root / leaf_rel
-        with self.writer_lock():
-            self._check_record_path(leaf_rel.as_posix(), "0" * 64, must_exist=False)
-            self._check_leaf_paths(leaf_rel, must_exist=False)
-            self._ensure_meta()
-            leaf_root.parent.mkdir(parents=True, exist_ok=True)
-            self._check_leaf_paths(leaf_rel, must_exist=False)
-            leaf_root.mkdir(exist_ok=True)
-            self._check_leaf_paths(leaf_rel, must_exist=True)
-            chosen_parent = current_snapshot(leaf_root) if parent is _CURRENT else parent
-            if chosen_parent is not None:
-                _pin(chosen_parent)
-            pin = publish_snapshot(
-                leaf_root,
-                items,
-                scope,
-                cutover=cutover,
-                parent=chosen_parent,
-            )
-            reg = _verify_registration(
-                self.root,
-                leaf_root,
-                source_family=source_family,
-                market=market,
-                exchange=exchange,
-                pin=pin,
-                source=exact_source,
-                acquisition_origin=acquisition_origin,
-                imported_at=None,
-            )
-            stored = self._write_record(reg)
-            self._record_index_unlocked(stored)
-            return stored
+        self._check_record_path(leaf_rel.as_posix(), "0" * 64, must_exist=False)
+        self._check_leaf_paths(leaf_rel, must_exist=False)
+        self._ensure_meta()
+        leaf_root.parent.mkdir(parents=True, exist_ok=True)
+        self._check_leaf_paths(leaf_rel, must_exist=False)
+        leaf_root.mkdir(exist_ok=True)
+        self._check_leaf_paths(leaf_rel, must_exist=True)
+        chosen_parent = current_snapshot(leaf_root) if parent is _CURRENT else parent
+        if chosen_parent is not None:
+            _pin(chosen_parent)
+        pin = publish_snapshot(
+            leaf_root,
+            items,
+            scope,
+            cutover=cutover,
+            parent=chosen_parent,
+        )
+        reg = _verify_registration(
+            self.root,
+            leaf_root,
+            source_family=source_family,
+            market=market,
+            exchange=exchange,
+            pin=pin,
+            source=exact_source,
+            acquisition_origin=acquisition_origin,
+            imported_at=None,
+        )
+        stored = self._write_record(reg)
+        self._record_index_unlocked(stored)
+        return stored
 
     def register_leaf(
         self,
@@ -1092,8 +1118,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_disc.add_argument("--end-day", default=None)
     p_disc.add_argument("--current-only", action="store_true")
 
+    p_plan = sub.add_parser("backfill-plan", help="plan explicit backfill without acquisition")
+    p_plan.add_argument("request", type=Path, help="JSON request with explicit cells and source")
+    p_run = sub.add_parser("backfill-execute", help="execute a pinned backfill plan")
+    p_run.add_argument("plan", type=Path, help="JSON output from backfill-plan")
+    p_run.add_argument("--authorize-acquisition", action="store_true")
+    p_run.add_argument("--strict-local", action="store_true")
+
     args = parser.parse_args(argv)
-    lib = LakeLibrary(args.library)
+    lib = LakeLibrary(
+        args.library, create=args.command not in {"backfill-plan", "backfill-execute"}
+    )
+    if args.command in {"backfill-plan", "backfill-execute"}:
+        from joseph_dal_lake.backfill import execute, plan
+
+        if args.command == "backfill-plan":
+            result = plan(lib, json.loads(args.request.read_text()))
+        else:
+            result = execute(
+                lib,
+                json.loads(args.plan.read_text()),
+                authorize=args.authorize_acquisition,
+                strict_local=args.strict_local,
+            )
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command == "rebuild-index":
         result: Any = {"indexed": lib.rebuild_index()}
     elif args.command == "register-leaf":
