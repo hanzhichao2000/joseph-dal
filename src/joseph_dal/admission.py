@@ -314,27 +314,22 @@ class AdmittedWindow:
     def _selections(
         self, requested: frozenset[CoverageCell]
     ) -> list[tuple[AdmittedCandidate, frozenset[CoverageCell]]]:
-        assignments: dict[int, set[CoverageCell]] = {}
-        missing: set[CoverageCell] = set()
-        for cell in requested:
-            for index, candidate in enumerate(self.candidates):
-                if cell in candidate.gaps:
-                    continue
-                if cell in candidate.scope:
-                    assignments.setdefault(index, set()).add(cell)
-                    break
-            else:
-                missing.add(cell)
-        if missing:
+        remaining = set(requested)
+        selections: list[tuple[AdmittedCandidate, frozenset[CoverageCell]]] = []
+        for candidate in self.candidates:
+            if not remaining:
+                break
+            # Scope already excludes gaps. Earlier candidates own overlapping cells.
+            matched = candidate.scope.intersection(remaining)
+            if matched:
+                selections.append((candidate, matched))
+                remaining.difference_update(matched)
+        if remaining:
             raise AdmissionError(
                 f"insufficient coverage for capability {self.capability_id!r}: "
-                f"{len(missing)} missing cells"
-            ) from GapError(missing)
-        return [
-            (candidate, frozenset(assignments[index]))
-            for index, candidate in enumerate(self.candidates)
-            if index in assignments
-        ]
+                f"{len(remaining)} missing cells"
+            ) from GapError(remaining)
+        return selections
 
     def _check_requested(self, cells: Iterable[CoverageCell]) -> frozenset[CoverageCell]:
         requested = frozenset(cells)
