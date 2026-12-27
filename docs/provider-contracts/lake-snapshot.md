@@ -164,11 +164,18 @@ rebuilds commit schema, rows, `user_version` and completion marker in one
 transaction. Pins without completed registration remain undiscoverable. Reads
 through `read_snapshot` and the `lake_*` factories are unchanged.
 
-The process-local snapshot cache is an optimization for an exact full-scope
-request with one supported capability, keyed by resolved root, pin, capability
-and schema version. A hit checks file and directory identities and returns
-isolated copies. A changed or missing tracked file evicts the entry and fails
-closed; it does not silently serve the cached rows. Other scopes are verified
-normally. After a change, restore the immutable pinned files and retry so the
+The first request in each process verifies the full immutable snapshot, even
+for a subset. The cache indexes rows by coverage cell under the resolved root,
+pin, capability and schema version. Warm reads recheck every tracked file and
+directory identity and copy only the requested rows in their original order.
+Scope verification can read coverage and catalog clocks without copying rows.
+Reuse a worker for multiple segments to amortize decoding. Forked workers start
+cold. Cache retention is limited to 32 pins, one million rows and 512 MiB of
+tracked input files in total. These limits do not bound Python heap size.
+Oversized pins are verified normally on each read.
+
+This relies on immutable publication and trustworthy local filesystem identity
+and change times. A changed or missing tracked file evicts the entry and fails
+closed; it does not silently serve the cached rows. After a change, restore the immutable pinned files and retry so the
 cache can be rebuilt by verifying the pin and its objects. A changed object
 cannot be repaired by trusting the cache or by changing `CURRENT`.

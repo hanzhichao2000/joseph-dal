@@ -425,9 +425,32 @@ class _PureSnapshot:
     empty: frozenset[CoverageCell]
     scope: frozenset[CoverageCell]
     identities: tuple[tuple[Path, tuple[int, ...]], ...]
+    positions: dict[CoverageCell, list[int]]
+    input_bytes: int
+
+    def project(
+        self, requested: frozenset[CoverageCell], scope_only: bool
+    ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
+        if not requested or not requested <= self.scope:
+            raise ValueError("unsupported snapshot or request outside scope")
+        rows = []
+        if not scope_only:
+            if requested == self.scope:
+                rows = [_isolate_payload(row) for row in self.rows]
+            else:
+                # Preserve the global event/symbol order, including interleaved cells.
+                indices = sorted(i for cell in requested for i in self.positions.get(cell, ()))
+                rows = [_isolate_payload(self.rows[i]) for i in indices]
+        return (
+            rows,
+            {c: self.clocks[c] for c in requested if c in self.clocks},
+            self.empty & requested,
+        )
 
 
 _PURE_CACHE_CAPACITY = 32
+_PURE_CACHE_MAX_ROWS = 1_000_000
+_PURE_CACHE_MAX_INPUT_BYTES = 512 * 1024**2
 _PURE_CACHE_LOCK = Lock()
 _PURE_CACHE: OrderedDict[tuple[Path, str, str, str], _PureSnapshot] = OrderedDict()
 
@@ -435,6 +458,15 @@ _PURE_CACHE: OrderedDict[tuple[Path, str, str, str], _PureSnapshot] = OrderedDic
 def _clear_snapshot_pure_cache() -> None:
     with _PURE_CACHE_LOCK:
         _PURE_CACHE.clear()
+
+
+def _reset_after_fork() -> None:
+    global _PURE_CACHE_LOCK
+    _PURE_CACHE_LOCK = Lock()
+    _PURE_CACHE.clear()
+
+
+os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def _pure_cache_key(
@@ -489,9 +521,7 @@ def _changed_identity(identities: tuple[tuple[Path, tuple[int, ...]], ...]) -> P
     return None
 
 
-def _cached_snapshot(
-    key: tuple[Path, str, str, str] | None, requested: frozenset[CoverageCell]
-) -> _PureSnapshot | None:
+def _cached_snapshot(key: tuple[Path, str, str, str] | None) -> _PureSnapshot | None:
     if key is None:
         return None
     with _PURE_CACHE_LOCK:
@@ -499,8 +529,6 @@ def _cached_snapshot(
         if entry is None:
             return None
         _PURE_CACHE.move_to_end(key)
-    if requested != entry.scope:
-        return None
     changed = _changed_identity(entry.identities)
     if changed is None:
         return entry
@@ -510,47 +538,51 @@ def _cached_snapshot(
     raise ValueError(f"snapshot file changed since verification: {changed}")
 
 
-def _cache_snapshot(
-    key: tuple[Path, str, str, str],
-    identities: tuple[tuple[Path, tuple[int, ...]], ...],
-    scope: frozenset[CoverageCell],
-    rows: list[dict[str, Any]],
-    clocks: dict[CoverageCell, datetime],
-    empty: frozenset[CoverageCell],
-) -> None:
+def _cache_snapshot(key: tuple[Path, str, str, str], entry: _PureSnapshot) -> None:
+    if len(entry.rows) > _PURE_CACHE_MAX_ROWS or entry.input_bytes > _PURE_CACHE_MAX_INPUT_BYTES:
+        return
     with _PURE_CACHE_LOCK:
-        _PURE_CACHE[key] = _PureSnapshot(rows, clocks, empty, scope, identities)
+        _PURE_CACHE[key] = entry
         _PURE_CACHE.move_to_end(key)
-        while len(_PURE_CACHE) > _PURE_CACHE_CAPACITY:
+        while (
+            len(_PURE_CACHE) > _PURE_CACHE_CAPACITY
+            or sum(item.input_bytes for item in _PURE_CACHE.values()) > _PURE_CACHE_MAX_INPUT_BYTES
+            or sum(len(item.rows) for item in _PURE_CACHE.values()) > _PURE_CACHE_MAX_ROWS
+        ):
             _PURE_CACHE.popitem(last=False)
 
 
 def _snapshot_inputs(
-    root: Path, pin: str, demand: Iterable[CoverageCell]
+    root: Path, pin: str, demand: Iterable[CoverageCell], *, scope_only: bool = False
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     root = root.resolve()
     requested = frozenset(demand)
     try:
         key = _pure_cache_key(root, pin, requested)
-        cached = _cached_snapshot(key, requested)
+        cached = _cached_snapshot(key)
         if cached is not None:
-            return [_isolate_payload(row) for row in cached.rows], dict(cached.clocks), cached.empty
+            return cached.project(requested, scope_only)
         manifest_path = _inside(root, root / f"{_pin(pin)}.json")
-        manifest = _identity(manifest_path) if key is not None else None
+        manifest = _identity(manifest_path)
         doc = _load(root, pin)
-        identities = None
-        if manifest is not None and requested == _demand_from_json(doc["scope"]):
-            identities = _snapshot_identities(root, pin, doc)
-        rows, clocks, empty = _select(root, doc, requested)
-        if identities is not None:
-            if (
-                _snapshot_identities(root, pin, doc) != identities
-                or _identity(manifest_path) != manifest
-            ):
-                raise ValueError("snapshot files changed while loading")
-            assert key is not None
-            _cache_snapshot(key, identities, requested, rows, clocks, empty)
-        return [_isolate_payload(row) for row in rows], dict(clocks), empty
+        scope = _demand_from_json(doc["scope"])
+        if not requested or not requested <= scope or key is None:
+            raise ValueError("unsupported snapshot or request outside scope")
+        identities = _snapshot_identities(root, pin, doc)
+        rows, clocks, empty = _select(root, doc, scope)
+        if (
+            _snapshot_identities(root, pin, doc) != identities
+            or _identity(manifest_path) != manifest
+        ):
+            raise ValueError("snapshot files changed while loading")
+        positions: dict[CoverageCell, list[int]] = {}
+        for index, row in enumerate(rows):
+            positions.setdefault(snapshot_cell(key[2], row), []).append(index)
+        # File signatures include st_size. Directory signatures omit size and timestamps.
+        input_bytes = sum(sig[3] for _, sig in identities if len(sig) > 3)
+        entry = _PureSnapshot(rows, clocks, empty, scope, identities, positions, input_bytes)
+        _cache_snapshot(key, entry)
+        return entry.project(requested, scope_only)
     except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise ValueError(f"invalid snapshot {pin} for {_cells(requested)[:3]}: {exc}") from exc
 
