@@ -3,8 +3,10 @@
 POSIX uses ``fcntl.flock`` and fsyncs a directory descriptor. Windows has no
 ``fcntl`` module, so regular files are locked with ``msvcrt.locking`` on their
 first byte and directory fsync is a no-op (NTFS journals the rename itself).
-Directory descriptors cannot be locked with ``msvcrt``; directory locking stays
-POSIX-only and raises a clear error on Windows.
+``msvcrt`` can lock only the regular files that were opened; callers that open
+directory descriptors with ``os.O_DIRECTORY`` remain POSIX-only (on Windows
+those fail before reaching this module). A POSIX directory descriptor passed to
+``flock`` raises ``ENOTSUP`` instead of failing inside ``fcntl``.
 """
 
 from __future__ import annotations

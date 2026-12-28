@@ -15,10 +15,13 @@ JSON-safe records in append order. An unresolved asked event is evidence only:
 opening the journal never sends requests, and callers must recompute gaps from
 admitted revision coverage, not from journal entries.
 
-Each append locks the journal across processes, fsyncs the file and its parent
-directory before returning. A truncated or invalid journal fails closed; repair
-and interpretation of ambiguous writes are operator responsibilities. This
-requires a filesystem with working advisory locks and fsync semantics.
+Each append locks the journal across processes and fsyncs the file before
+returning; on POSIX it also fsyncs the parent directory. On Windows the parent
+directory fsync is skipped because Windows cannot fsync a directory handle
+(NTFS journals the file write itself), so the parent-entry durability guarantee
+is weaker there than on POSIX. A truncated or invalid journal fails closed;
+repair and interpretation of ambiguous writes are operator responsibilities.
+This requires a filesystem with working advisory locks and fsync semantics.
 """
 
 from __future__ import annotations
