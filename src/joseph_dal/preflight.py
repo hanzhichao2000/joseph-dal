@@ -23,6 +23,7 @@ from typing import Any, cast
 
 from joseph_api import RevisionRecord
 
+from joseph_dal._locks import sync_directory
 from joseph_dal.capability_ids import (
     CANONICAL_CAPABILITY_IDS,
     LEGACY_MINUTE_INTERVALS,
@@ -168,11 +169,7 @@ def _persist(path: Path, manifest: dict[str, Any]) -> None:
             output.flush()
             os.fsync(output.fileno())
         os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(path.parent)
     finally:
         if os.path.exists(name):
             os.unlink(name)

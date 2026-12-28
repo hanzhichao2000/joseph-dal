@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import json
 import os
 import re
@@ -19,6 +18,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
+from joseph_dal._locks import LOCK_EX, LOCK_NB, LOCK_UN, flock, sync_directory
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.lake_admission import LakePin
 from joseph_dal.lake_snapshot import (
@@ -455,7 +455,7 @@ class LakeLibrary:
         )
         with os.fdopen(fd, "a+") as handle:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flock(handle, LOCK_EX | LOCK_NB)
             except OSError as exc:
                 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                     raise LakeLockError(f"another lake writer holds {self.root}") from exc
@@ -464,7 +464,7 @@ class LakeLibrary:
                 self._check_lock_path()
                 yield
             finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                flock(handle, LOCK_UN)
 
     def _connect(self, path: Path | None = None, *, write: bool) -> sqlite3.Connection:
         target = self.index_path if path is None else path
@@ -570,11 +570,7 @@ class LakeLibrary:
                 if existing_cmp != candidate_cmp:
                     raise ValueError(f"immutable registration conflict for {reg.leaf} {reg.pin}")
                 return replace(reg, imported_at=str(existing["imported_at"]))
-            dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            sync_directory(target.parent)
             return reg
         finally:
             if tmp_name:
@@ -868,11 +864,7 @@ class LakeLibrary:
                     self._check_base_paths()
                     os.replace(old, tmp_dir / f"quarantined{suffix}")
             os.replace(tmp_db, self.index_path)
-            dir_fd = os.open(self.meta_dir, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            sync_directory(self.meta_dir)
         return len(verified)
 
     def discover(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +17,7 @@ from pathlib import Path
 
 from joseph_api import RevisionRecord
 
+from joseph_dal._locks import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
 from joseph_dal.publish import _publish_no_replace
 from joseph_dal.verify import FileIdentity, admit_receipt_file
@@ -53,7 +53,7 @@ def record_access(
     """
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        flock(fd, LOCK_EX)
         info = os.fstat(fd)
         identity = (info.st_dev, info.st_ino)
         marker = _read_marker(fd)
@@ -217,7 +217,7 @@ def record_verification(
     if len(data) > _VERIFIED_LIMIT:
         return False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        flock(fd, LOCK_EX | LOCK_NB)
     except OSError:
         return False
     try:
@@ -246,7 +246,7 @@ def record_verification(
     except (OSError, ValueError):
         return False
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        flock(fd, LOCK_UN)
 
 
 def _lifecycle_state(
@@ -405,7 +405,7 @@ def maintain_cache_root(
     except FileNotFoundError:
         return False
     try:
-        fcntl.flock(root_fd, fcntl.LOCK_EX)
+        flock(root_fd, LOCK_EX)
         root_info = os.fstat(root_fd)
         root_identity = (root_info.st_dev, root_info.st_ino)
         entries = []
@@ -575,7 +575,7 @@ def _retire_lifecycle(
             and (parent_info.st_dev, parent_info.st_ino) != expected_parent
         ):
             return False
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        flock(fd, LOCK_EX)
         anchored = Path(f"/proc/self/fd/{parent_fd}") / root.name
         info = os.fstat(fd)
         if (
@@ -689,7 +689,7 @@ def mark_managed(
 
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        flock(fd, LOCK_EX)
         value = _owner(fd, receipt_name, record)
         if (value["device"], value["inode"]) != expected_root:
             raise DalHostError("cache revision changed before marking ownership")
@@ -720,7 +720,7 @@ def protect_revision(root: Path, receipt_name: str = "receipt.json") -> None:
     """Install a durable, cross-process protection marker beside a verified receipt."""
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        flock(fd, LOCK_EX)
         receipt_fd = os.open(receipt_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
         try:
             if not stat.S_ISREG(os.fstat(receipt_fd).st_mode):
@@ -771,7 +771,7 @@ def retire_corrupt(root: Path, receipt: str, source: str, schema: str, capabilit
         except OSError:
             return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            flock(fd, LOCK_EX)
             return _retire_open(root, receipt, source, schema, capability, parent_fd, fd)
         finally:
             os.close(fd)
