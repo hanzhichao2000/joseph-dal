@@ -1,12 +1,12 @@
 """Advisory file locks and directory syncs that work on POSIX and Windows.
 
-POSIX uses ``fcntl.flock`` and fsyncs a directory descriptor. Windows has no
-``fcntl`` module, so regular files are locked with ``msvcrt.locking`` on their
-first byte and directory fsync is a no-op (NTFS journals the rename itself).
-``msvcrt`` can lock only the regular files that were opened; callers that open
-directory descriptors with ``os.O_DIRECTORY`` remain POSIX-only (on Windows
-those fail before reaching this module). A POSIX directory descriptor passed to
-``flock`` raises ``ENOTSUP`` instead of failing inside ``fcntl``.
+POSIX passes any descriptor to ``fcntl.flock`` unchanged, including directory
+descriptors. Windows has no ``fcntl`` module, so regular files are locked with
+``msvcrt.locking`` on their first byte and directory fsync is a no-op (NTFS
+journals the rename itself). On Windows, non-regular descriptors (such as a
+directory handle) are rejected with ``ENOTSUP`` instead of failing inside
+``msvcrt``; cache callers that open directories with ``os.O_DIRECTORY`` remain
+POSIX-only and fail on Windows before reaching this module.
 """
 
 from __future__ import annotations

@@ -3,10 +3,11 @@
 Windows boundary: importing this module works, but every cache lifecycle entry
 point opens directories with ``os.O_DIRECTORY`` (and uses ``dir_fd=``), which
 Windows does not provide. On Windows these calls fail immediately with
-``AttributeError`` (``os.O_DIRECTORY``) before any lock is attempted; the
-``ENOTSUP`` guard in ``joseph_dal._locks.flock`` only applies to directory
-descriptors that were actually opened on POSIX. Cache mutation therefore
-remains POSIX-only until a separate Windows port replaces directory descriptors.
+``AttributeError`` (``os.O_DIRECTORY``) before any lock is attempted. The
+``ENOTSUP`` guard in ``joseph_dal._locks.flock`` is the Windows branch rejecting
+non-regular descriptors; POSIX directory descriptors lock and unlock normally.
+Cache mutation therefore remains POSIX-only until a separate Windows port
+replaces directory descriptors.
 """
 
 from __future__ import annotations
