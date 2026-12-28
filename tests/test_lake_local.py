@@ -1290,3 +1290,626 @@ def test_backfill_cache_hit_without_acquisition_evidence_fails(tmp_path, monkeyp
     result = backfill.execute(lib, planned, authorize=True)
     assert result["pin"]
     assert len(bars.calls) == 1
+
+
+def test_terms_backfill_requires_catalog_binding(tmp_path):
+    from joseph_dal_lake import backfill
+
+    request = {
+        "source_family": "alpha",
+        "market": "CN",
+        "exchange": "CFFEX",
+        "source": "alpha-v1",
+        "provider": "alpha-v1",
+        "capability": "execution-terms",
+        "cells": [{"capability_id": "execution-terms", "day": "2024-01-29", "symbol": None}],
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+    }
+    with pytest.raises(ValueError, match="catalog_binding"):
+        backfill.plan(LakeLibrary(tmp_path), request)
+
+
+def test_terms_rows_reject_partial_foreign_and_aliased_duplicate():
+    from joseph_dal_lake.backfill import _check_terms_rows
+
+    roster = {D1: ("CFFEX.IF2401", "CFFEX.IF2402")}
+    row = {"day": D1, "symbol": "CFFEX.IF2401"}
+    with pytest.raises(ValueError, match="roster mismatch"):
+        _check_terms_rows([row], roster, "CFFEX.IF")
+    with pytest.raises(ValueError, match="duplicate"):
+        _check_terms_rows([row, {"day": D1, "symbol": "IF2401.CFE"}], roster, "CFFEX.IF")
+    with pytest.raises(ValueError, match="identity"):
+        _check_terms_rows([row, {"day": D1, "symbol": "CFFEX.IH2402"}], roster, "CFFEX.IF")
+    _check_terms_rows([row, {"day": D1, "symbol": "CFFEX.IF2402"}], roster, "CFFEX.IF")
+
+
+def test_terms_backfill_binds_catalog_and_reuses_complete_day(tmp_path, monkeypatch):
+    from joseph_dal_lake import backfill
+    from test_lake_snapshot import CAT_C2, CAT_D2, make_catalog_lake_export
+
+    from joseph_dal.contract_binding import current_contract_binding
+    from joseph_dal.row_provider import RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    cat_root = tmp_path / "catalog"
+    cat_root.mkdir()
+    item = make_catalog_lake_export(cat_root, "catalog-fixture", CAT_D2, CAT_D2, {CAT_D2}, set())
+    cat_pin = publish_snapshot(
+        cat_root,
+        [item],
+        [CAT_C2],
+        cutover=Cutover(
+            "CN", "future-contract-catalog", None, CAT_D2, "catalog-fixture", "catalog-fixture"
+        ),
+        parent=None,
+    )
+    term_schema = default_registry().for_capability("execution-terms")
+    calls = []
+
+    def fetch(cells):
+        binding = current_contract_binding()
+        assert binding is not None
+        assert binding.for_day(CAT_D2) == ("CFFEX.ZZ2401",)
+        calls.append(cells)
+        stamp = datetime(2024, 1, 31, 9, 0, tzinfo=UTC)
+        return [
+            dict.fromkeys(term_schema.fields, 0.0)
+            | {
+                "day": CAT_D2.isoformat(),
+                "symbol": "CFFEX.ZZ2401",
+                "effective_from": CAT_D2.isoformat(),
+                "effective_to": "2024-06-21",
+                "timestamp": stamp,
+                "known_at": stamp,
+            }
+        ]
+
+    provider = register_row_provider(
+        RowProviderSpec(
+            provider_id="terms-fixture",
+            capability_id="execution-terms",
+            fields=term_schema.fields,
+            pit_fields=term_schema.pit_fields,
+            cell_key=lambda row: CoverageCell(
+                "execution-terms", date.fromisoformat(row["day"]), None
+            ),
+            fetch=fetch,
+        ),
+        registry=default_registry(),
+    )
+    monkeypatch.setattr(
+        backfill,
+        "discover_export_providers",
+        lambda *args, **kwargs: providers_map(calendar_provider()) | {"terms-fixture": provider},
+    )
+    lib = LakeLibrary(tmp_path / "terms")
+    request = {
+        "source_family": "terms",
+        "market": "CN",
+        "exchange": "CFFEX",
+        "source": "terms-fixture",
+        "provider": "terms-fixture",
+        "capability": "execution-terms",
+        "cells": [{"capability_id": "execution-terms", "day": CAT_D2.isoformat(), "symbol": None}],
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "catalog_binding": {
+            "product": "CFFEX.ZZ",
+            "root": str(cat_root),
+            "digest": cat_pin,
+            "cutoffs": {CAT_D2.isoformat(): "2024-02-01T10:00:00+00:00"},
+        },
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    plan = backfill.plan(lib, request)
+    assert calls == []
+    result = backfill.execute(lib, plan, authorize=True)
+    assert result["pin"] and len(calls) == 1
+    complete = backfill.plan(lib, request)
+    assert complete["batches"] == []
+    assert backfill.execute(lib, complete, strict_local=True)["pin"] == result["pin"]
+    assert len(calls) == 1
+
+
+def test_terms_roster_rejects_legacy_alias_duplicate(tmp_path):
+    from joseph_dal_lake.backfill import _terms_rosters
+
+    from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    cap = "future-contract-catalog"
+    cell = CoverageCell(cap, D1, "CFFEX.IF")
+    stamp = datetime(2024, 1, 29, 9, tzinfo=UTC)
+    schema = default_registry().for_capability(cap)
+
+    def fetch(cells):
+        rows = [
+            {
+                "day": D1.isoformat(),
+                "symbol": symbol,
+                "product": "CFFEX.IF",
+                "listing_date": "2024-01-01",
+                "maturity_date": "2024-01-31",
+                "multiplier": 300.0,
+                "tick_size": 0.2,
+                "timestamp": stamp,
+                "known_at": stamp,
+            }
+            for symbol in ("CFFEX.IF2401", "IF2401.CFE")
+        ]
+        return RowFetchResult(rows, completeness={cell: stamp})
+
+    provider = register_row_provider(
+        RowProviderSpec(
+            provider_id="catalog-fixture",
+            capability_id=cap,
+            fields=schema.fields,
+            pit_fields=schema.pit_fields,
+            cell_key=lambda row: cell,
+            fetch=fetch,
+        ),
+        registry=default_registry(),
+    )
+    root = tmp_path / "catalog"
+    root.mkdir()
+    manifest = export_window(
+        "catalog-fixture",
+        cap,
+        start=D1,
+        end=D1,
+        symbols=["CFFEX.IF"],
+        providers=providers_map(calendar_provider()) | {"catalog-fixture": provider},
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=root / "batch",
+    )
+    times = {r["record"]["revision_id"]: FETCH for c in manifest["chunks"] for r in c["revisions"]}
+    pin = publish_snapshot(
+        root,
+        [LakeExport(manifest, times, "UTC", "fraction", "v1", "identity")],
+        [cell],
+        cutover=Cutover("CN", cap, None, D1, "catalog-fixture", "catalog-fixture"),
+        parent=None,
+    )
+    request = {
+        "exchange": "CFFEX",
+        "catalog_binding": {
+            "product": "CFFEX.IF",
+            "root": str(root),
+            "digest": pin,
+            "cutoffs": {D1.isoformat(): "2024-01-30T10:00:00+00:00"},
+        },
+    }
+    with pytest.raises(ValueError, match="duplicate catalog contract"):
+        _terms_rosters(request, frozenset({CoverageCell("execution-terms", D1, None)}))
+
+
+@pytest.mark.parametrize("product", ["CFFEX.IF", "CFFEX.IH", "CFFEX.IC", "CFFEX.IM"])
+def test_terms_backfill_four_products_offline(tmp_path, monkeypatch, product):
+    from joseph_dal_lake import backfill
+
+    from joseph_dal.contract_binding import current_contract_binding
+    from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    cat = "future-contract-catalog"
+    terms = "execution-terms"
+    catalog_cell = CoverageCell(cat, D1, product)
+    stamp = datetime(2024, 1, 29, 9, tzinfo=UTC)
+    contract = product + "2401"
+    registry = default_registry()
+    catalog_schema = registry.for_capability(cat)
+    terms_schema = registry.for_capability(terms)
+
+    def catalog_fetch(cells):
+        return RowFetchResult(
+            [
+                {
+                    "day": D1.isoformat(),
+                    "symbol": contract,
+                    "product": product,
+                    "listing_date": "2024-01-01",
+                    "maturity_date": "2024-01-31",
+                    "multiplier": 300.0,
+                    "tick_size": 0.2,
+                    "timestamp": stamp,
+                    "known_at": stamp,
+                }
+            ],
+            completeness={catalog_cell: stamp},
+        )
+
+    missing_margin = [False]
+
+    def terms_fetch(cells):
+        binding = current_contract_binding()
+        assert binding is not None and binding.for_day(D1) == (contract,)
+        return [
+            dict.fromkeys(terms_schema.fields, 0.0)
+            | {
+                "day": D1.isoformat(),
+                "symbol": contract,
+                "effective_from": "2024-01-01",
+                "effective_to": "2024-01-31",
+                "timestamp": stamp,
+                "known_at": stamp,
+                "field_known_at": dict.fromkeys(terms_schema.fields, stamp),
+                "rate": 0.001,
+                "fixed_per_lot": 1.5,
+                "close_rate": 0.002,
+                "close_today_rate": 0.003,
+                "close_fixed_per_lot": 2.5,
+                "close_today_fixed_per_lot": 3.5,
+                "margin_rate_long": 0.12,
+                "margin_rate_short": 0.13,
+                "hedge_margin_rate_long": 0.10,
+                "hedge_margin_rate_short": None if missing_margin[0] else 0.11,
+            }
+        ]
+
+    def provider(name, capability, schema, cell_key, fetch):
+        return register_row_provider(
+            RowProviderSpec(
+                provider_id=name,
+                capability_id=capability,
+                fields=schema.fields,
+                pit_fields=schema.pit_fields,
+                cell_key=cell_key,
+                fetch=fetch,
+            ),
+            registry=registry,
+        )
+
+    cat_provider = provider(
+        "fixture-cat", cat, catalog_schema, lambda row: catalog_cell, catalog_fetch
+    )
+    terms_provider = provider(
+        "fixture-terms", terms, terms_schema, lambda row: CoverageCell(terms, D1, None), terms_fetch
+    )
+    providers = providers_map(calendar_provider()) | {
+        "fixture-cat": cat_provider,
+        "fixture-terms": terms_provider,
+    }
+    root = tmp_path / "catalog"
+    root.mkdir()
+    doc = export_window(
+        "fixture-cat",
+        cat,
+        start=D1,
+        end=D1,
+        symbols=[product],
+        providers=providers,
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=root / "batch",
+    )
+    times = {r["record"]["revision_id"]: FETCH for c in doc["chunks"] for r in c["revisions"]}
+    pin = publish_snapshot(
+        root,
+        [LakeExport(doc, times, "UTC", "fraction", "v1", "identity")],
+        [catalog_cell],
+        cutover=Cutover("CN", cat, None, D1, "fixture-cat", "fixture-cat"),
+        parent=None,
+    )
+    lib = LakeLibrary(tmp_path / "terms")
+    request = {
+        "source_family": "fixture",
+        "market": "CN",
+        "exchange": "CFFEX",
+        "source": "fixture-terms",
+        "provider": "fixture-terms",
+        "capability": terms,
+        "cells": [{"capability_id": terms, "day": D1.isoformat(), "symbol": None}],
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "catalog_binding": {
+            "product": product,
+            "root": str(root),
+            "digest": pin,
+            "cutoffs": {D1.isoformat(): "2024-01-30T10:00:00+00:00"},
+        },
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    monkeypatch.setattr(backfill, "discover_export_providers", lambda *args, **kwargs: providers)
+    result = backfill.execute(lib, backfill.plan(lib, request), authorize=True)
+    leaf = lib.root / leaf_relative_path("fixture", "CN", "CFFEX", terms)
+    rows = read_snapshot(leaf, result["pin"], [CoverageCell(terms, D1, None)])
+    assert len(rows) == 1 and rows[0]["symbol"] == contract
+    assert [
+        rows[0][name]
+        for name in (
+            "margin_rate_long",
+            "margin_rate_short",
+            "hedge_margin_rate_long",
+            "hedge_margin_rate_short",
+        )
+    ] == [0.12, 0.13, 0.10, 0.11]
+    assert [
+        rows[0][name]
+        for name in (
+            "rate",
+            "fixed_per_lot",
+            "close_rate",
+            "close_today_rate",
+            "close_fixed_per_lot",
+            "close_today_fixed_per_lot",
+        )
+    ] == [0.001, 1.5, 0.002, 0.003, 2.5, 3.5]
+
+    import joseph_dal_lake
+
+    from joseph_dal import (
+        AdmissionContext,
+        AdmissionRequest,
+        ProviderDiscoveryError,
+        admit_capabilities,
+    )
+    from joseph_dal.batch import discover_batch_providers
+    from joseph_dal.lake_admission import LakePin
+
+    calendar = "trading-calendar"
+    calendar_cell = CoverageCell(calendar, D1, None)
+    calendar_root = tmp_path / "calendar"
+    calendar_doc = export_window(
+        "fixture-cal",
+        calendar,
+        start=D1,
+        end=D1,
+        providers=providers,
+        sources={calendar: ["fixture-cal"]},
+        lake_dir=calendar_root / "batch",
+    )
+    calendar_times = {
+        r["record"]["revision_id"]: FETCH for c in calendar_doc["chunks"] for r in c["revisions"]
+    }
+    calendar_pin = publish_snapshot(
+        calendar_root,
+        [LakeExport(calendar_doc, calendar_times, "UTC", "boolean", "v1", "identity")],
+        [calendar_cell],
+        cutover=Cutover("CN", calendar, None, D1, "fixture-cal", "fixture-cal"),
+        parent=None,
+    )
+    term_cell = CoverageCell(terms, D1, None)
+    pins = {
+        cat: LakePin(root, pin, frozenset({catalog_cell})),
+        terms: LakePin(leaf, result["pin"], frozenset({term_cell})),
+        calendar: LakePin(calendar_root, calendar_pin, frozenset({calendar_cell})),
+    }
+    names = {cap: "lake_" + cap.replace("-", "_") for cap in pins}
+    settings = {names[cap]: {"root": str(p.root), "pin": p.digest} for cap, p in pins.items()}
+    registrations = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids=set(names.values()),
+        schemas=registry,
+        provider_settings=settings,
+    )
+    joined_request = AdmissionRequest(
+        demands={cat: {catalog_cell}, terms: {term_cell}, calendar: {calendar_cell}},
+        providers=registrations,
+        sources={cap: [name] for cap, name in names.items()},
+        provider_settings=settings,
+        work_dir=tmp_path / "joined",
+        cache_dir=tmp_path / "joined-cache",
+        context=AdmissionContext(
+            instrument_kind="futures",
+            authority_binding="futures",
+            cutoff=datetime(2024, 1, 30, 10, tzinfo=UTC),
+            session_days=frozenset({D1}),
+            catalog_products=frozenset({product}),
+        ),
+        lake_snapshots=pins,
+    )
+    admitted = admit_capabilities(joined_request)
+    manifests = {cap: admitted.capability(cap).candidates[0].result.manifest for cap in pins}
+    admitted = admit_capabilities(
+        replace(
+            joined_request,
+            read_policy="strict_local",
+            cache_dir=None,
+            work_dir=tmp_path / "joined-replay",
+            replay_manifests=manifests,
+        )
+    )
+    assert [row["symbol"] for row in admitted.capability(cat).events({catalog_cell})] == [contract]
+    assert [row["symbol"] for row in admitted.capability(terms).events({term_cell})] == [contract]
+    assert len(list(admitted.capability(calendar).events({calendar_cell}))) == 1
+    for cap, pinned in pins.items():
+        assert admitted.provenance[cap]["lake_snapshot"] == pinned.digest
+    admitted_terms = next(admitted.capability(terms).events({term_cell}))
+    for name in (
+        "rate",
+        "fixed_per_lot",
+        "close_rate",
+        "close_today_rate",
+        "close_fixed_per_lot",
+        "close_today_fixed_per_lot",
+        "margin_rate_long",
+        "margin_rate_short",
+        "hedge_margin_rate_long",
+        "hedge_margin_rate_short",
+    ):
+        assert admitted_terms["field_known_at"][name] == stamp
+    if product == "CFFEX.IM":
+        from joseph_dal import DalHostError
+
+        missing_margin[0] = True
+        incomplete_lib = LakeLibrary(tmp_path / "incomplete-terms")
+        with pytest.raises(DalHostError, match="failed acquisition"):
+            backfill.execute(incomplete_lib, backfill.plan(incomplete_lib, request), authorize=True)
+        incomplete_leaf = incomplete_lib.root / leaf_relative_path("fixture", "CN", "CFFEX", terms)
+        assert current_snapshot(incomplete_leaf) is None
+        assert current_snapshot(leaf) == result["pin"]
+        assert read_snapshot(leaf, result["pin"], [term_cell])[0]["hedge_margin_rate_short"] == 0.11
+    (root / f"{pin}.json").write_text("{}")
+    with pytest.raises(ProviderDiscoveryError, match="invalid settings"):
+        backfill.plan(lib, request)
+    assert current_snapshot(leaf) == result["pin"]
+    assert read_snapshot(leaf, result["pin"], [term_cell])[0]["symbol"] == contract
+
+
+def test_terms_backfill_resumes_verified_bound_batch(tmp_path, monkeypatch):
+    from joseph_dal_lake import backfill
+
+    from joseph_dal.contract_binding import current_contract_binding
+    from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    days = (D1, date(2024, 2, 1))
+    rosters = {days[0]: ("CFFEX.IF2401",), days[1]: ("CFFEX.IF2402",)}
+    schema = default_registry().for_capability("execution-terms")
+    calls = []
+
+    def fetch(cells):
+        day = next(iter(cells)).day
+        binding = current_contract_binding()
+        assert binding is not None and binding.for_day(day) == rosters[day]
+        calls.append(day)
+        stamp = datetime(day.year, day.month, day.day, 9, tzinfo=UTC)
+        return [
+            dict.fromkeys(schema.fields, 0.0)
+            | {
+                "day": day.isoformat(),
+                "symbol": rosters[day][0],
+                "effective_from": "2024-01-01",
+                "effective_to": "2024-03-31",
+                "timestamp": stamp,
+                "known_at": stamp,
+            }
+        ]
+
+    provider = register_row_provider(
+        RowProviderSpec(
+            provider_id="fixture-terms",
+            capability_id="execution-terms",
+            fields=schema.fields,
+            pit_fields=schema.pit_fields,
+            cell_key=lambda row: CoverageCell(
+                "execution-terms", date.fromisoformat(row["day"]), None
+            ),
+            fetch=fetch,
+        ),
+        registry=default_registry(),
+    )
+    providers = providers_map(calendar_provider()) | {"fixture-terms": provider}
+    monkeypatch.setattr(backfill, "discover_export_providers", lambda *args, **kwargs: providers)
+    catalog = "future-contract-catalog"
+    catalog_schema = default_registry().for_capability(catalog)
+    catalog_cells = {CoverageCell(catalog, day, "CFFEX.IF") for day in days}
+
+    def catalog_fetch(cells):
+        rows = []
+        clocks = {}
+        for cell in cells:
+            stamp = datetime(cell.day.year, cell.day.month, cell.day.day, 9, tzinfo=UTC)
+            rows.append(
+                {
+                    "day": cell.day.isoformat(),
+                    "symbol": rosters[cell.day][0],
+                    "product": "CFFEX.IF",
+                    "listing_date": "2024-01-01",
+                    "maturity_date": "2024-03-31",
+                    "multiplier": 300.0,
+                    "tick_size": 0.2,
+                    "timestamp": stamp,
+                    "known_at": stamp,
+                }
+            )
+            clocks[cell] = stamp
+        return RowFetchResult(rows, completeness=clocks)
+
+    cat_provider = register_row_provider(
+        RowProviderSpec(
+            provider_id="fixture-cat",
+            capability_id=catalog,
+            fields=catalog_schema.fields,
+            pit_fields=catalog_schema.pit_fields,
+            cell_key=lambda row: CoverageCell(
+                catalog, date.fromisoformat(row["day"]), row["product"]
+            ),
+            fetch=catalog_fetch,
+        ),
+        registry=default_registry(),
+    )
+    cat_root = tmp_path / "catalog"
+    cat_root.mkdir()
+    exports = []
+    for index, day in enumerate(days):
+        doc = export_window(
+            "fixture-cat",
+            catalog,
+            start=day,
+            end=day,
+            symbols=["CFFEX.IF"],
+            providers=providers | {"fixture-cat": cat_provider},
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=cat_root / str(index),
+        )
+        times = {r["record"]["revision_id"]: FETCH for c in doc["chunks"] for r in c["revisions"]}
+        exports.append(LakeExport(doc, times, "UTC", "fraction", "v1", "identity"))
+    cat_pin = publish_snapshot(
+        cat_root,
+        exports,
+        catalog_cells,
+        cutover=Cutover("CN", catalog, None, days[-1], "fixture-cat", "fixture-cat"),
+        parent=None,
+    )
+    request = {
+        "source_family": "fixture",
+        "market": "CN",
+        "exchange": "CFFEX",
+        "source": "fixture-terms",
+        "provider": "fixture-terms",
+        "capability": "execution-terms",
+        "cells": [
+            {"capability_id": "execution-terms", "day": d.isoformat(), "symbol": None} for d in days
+        ],
+        "timezone": "UTC",
+        "units": "fraction",
+        "transform": "v1",
+        "symbol_mapping": "identity",
+        "catalog_binding": {
+            "product": "CFFEX.IF",
+            "root": str(cat_root),
+            "digest": cat_pin,
+            "cutoffs": {day.isoformat(): "2024-02-02T10:00:00+00:00" for day in days},
+        },
+        "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+    }
+    lib = LakeLibrary(tmp_path / "terms")
+    plan = backfill.plan(lib, request)
+    original = backfill.export_window
+    exported = []
+
+    def interrupted(*args, **kwargs):
+        exported.append(kwargs["start"])
+        if len(exported) == 2:
+            raise RuntimeError("interrupted")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backfill, "export_window", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        backfill.execute(lib, plan, authorize=True)
+    leaf = lib.root / leaf_relative_path("fixture", "CN", "CFFEX", "execution-terms")
+    assert current_snapshot(leaf) is None
+    result = backfill.execute(lib, plan, authorize=True)
+    assert calls == list(days)
+    complete = backfill.plan(lib, request)
+    assert complete["batches"] == []
+    assert backfill.execute(lib, complete, strict_local=True)["pin"] == result["pin"]
+    assert calls == list(days)
+    assert result["pin"] == current_snapshot(leaf)
+    assert {
+        row["symbol"]
+        for row in read_snapshot(
+            leaf, result["pin"], [CoverageCell("execution-terms", d, None) for d in days]
+        )
+    } == {"CFFEX.IF2401", "CFFEX.IF2402"}

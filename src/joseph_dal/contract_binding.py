@@ -84,6 +84,30 @@ def is_canonical_product_name(value: Any) -> bool:
     return exchange.value != "UNKNOWN" and suffix.isascii() and suffix.isalpha()
 
 
+def canonical_futures_contract(product: str, symbol: str) -> str:
+    """Validate a physical contract against its admitted product and canonicalize it.
+
+    This validates identity consistency, not historical exchange listing status.
+    """
+    from joseph_dal.futures_schema import _canonical_contract_symbol
+
+    if not is_canonical_product_name(product) or not isinstance(symbol, str):
+        raise ValueError("invalid futures product or contract")
+    if "." not in symbol:
+        raise ValueError("contract requires an exchange")
+    canonical = _canonical_contract_symbol(symbol, product)
+    exchange, variety = product.split(".", 1)
+    match = re.fullmatch(r"([A-Za-z]+)([0-9]{2})([0-9]{2})", canonical.removeprefix(exchange + "."))
+    if (
+        not canonical.startswith(exchange + ".")
+        or match is None
+        or match.group(1) != variety
+        or not 1 <= int(match.group(3)) <= 12
+    ):
+        raise ValueError(f"contract identity does not match product {product!r}: {symbol!r}")
+    return canonical
+
+
 def row_contract_name(cell: CoverageCell, row: Mapping[str, Any]) -> str:
     raw_symbol = row.get("symbol")
     return raw_symbol if isinstance(raw_symbol, str) and raw_symbol else (cell.symbol or "")

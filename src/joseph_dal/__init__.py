@@ -44,6 +44,7 @@ from joseph_dal.capability_ids import (
 from joseph_dal.contract_binding import (
     ContractBinding,
     ManifestRef,
+    canonical_futures_contract,
     contract_binding_scope,
     current_contract_binding,
 )
@@ -189,6 +190,7 @@ __all__ = [
     "admit_memory",
     "admit_revision",
     "cache_publication_hook",
+    "canonical_futures_contract",
     "capability_descriptor",
     "capability_descriptor_for_receipt",
     "capability_descriptors",

@@ -678,3 +678,85 @@ def test_binding_only_catalog_pin_excluded_only_when_pinned(tmp_path):
         )
     )
     assert result.capability("future-bar").scope == frozenset({bar_cell})
+
+
+def test_account_specific_margin_missing_remains_explicit(tmp_path):
+    from joseph_dal import ContractBinding
+    from joseph_dal.futures_schema import trading_inputs
+
+    cap = "execution-terms"
+    cell = CoverageCell(cap, DAY, None)
+    row = terms_row() | {
+        "hedge_margin_rate_long": None,
+        "hedge_margin_rate_short": None,
+        "missing": ["hedge_margin_rate_long", "hedge_margin_rate_short"],
+    }
+    registration = provider(default_registry().for_capability(cap), cell, lambda cells: [row])
+    req = AdmissionRequest(
+        demands={cap: {cell}},
+        sources={cap: [registration.provider_id]},
+        providers={registration.provider_id: registration},
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+        context=AdmissionContext(
+            contract_binding=ContractBinding({("CFFEX.IF", DAY): ("CFFEX.IF2401",)})
+        ),
+    )
+    result = admit_capabilities(req)
+    actual = list(result.capability(cap).events({cell}))
+    assert len(actual) == 1
+    assert actual[0]["hedge_margin_rate_long"] is None
+    assert actual[0]["hedge_margin_rate_short"] is None
+    assert set(actual[0]["missing"]) == {"hedge_margin_rate_long", "hedge_margin_rate_short"}
+    kwargs = {"symbol": "CFFEX.IF2401", "day": DAY, "cutoff": STAMP}
+    spec = trading_inputs([catalog_row()], actual, account="speculative", **kwargs)
+    assert (spec["margin_rate_long"], spec["margin_rate_short"]) == (0.12, 0.13)
+    with pytest.raises(ValueError, match="hedge_margin_rate_long"):
+        trading_inputs([catalog_row()], actual, account="hedge", **kwargs)
+    bad_catalog = catalog_row() | {"listing_date": None}
+    with pytest.raises(ValueError, match="listing_date"):
+        trading_inputs([bad_catalog], actual, account="speculative", **kwargs)
+
+
+def test_catalog_listing_date_missing_cannot_enter_v2(tmp_path):
+    from joseph_dal.exceptions import DalHostError
+
+    cap = "future-contract-catalog"
+    cell = CoverageCell(cap, DAY, "CFFEX.IF")
+    row = catalog_row() | {"listing_date": None, "missing": ["listing_date"]}
+    from joseph_dal.futures_schema import validate_trading_row
+    from joseph_dal.row_provider import RowProviderError
+
+    with pytest.raises(RowProviderError, match="listing_date"):
+        validate_trading_row(row, DAY, terms=False)
+    registration = provider(default_registry().for_capability(cap), cell, lambda cells: [row])
+    request = AdmissionRequest(
+        demands={cap: {cell}},
+        sources={cap: [registration.provider_id]},
+        providers={registration.provider_id: registration},
+        work_dir=tmp_path / "work",
+        cache_dir=tmp_path / "cache",
+    )
+    with pytest.raises((DalHostError, ValueError)):
+        admit_capabilities(request)
+
+
+@pytest.mark.parametrize(
+    ("missing_field", "accepted_account", "rejected_account"),
+    [
+        ("hedge_margin_rate_long", "speculative", "hedge"),
+        ("hedge_margin_rate_short", "speculative", "hedge"),
+        ("margin_rate_long", "hedge", "speculative"),
+        ("margin_rate_short", "hedge", "speculative"),
+    ],
+)
+def test_missing_margin_only_blocks_its_account(missing_field, accepted_account, rejected_account):
+    from joseph_dal.futures_schema import trading_inputs
+
+    row = terms_row() | {missing_field: None, "missing": [missing_field]}
+    kwargs = {"symbol": "CFFEX.IF2401", "day": DAY, "cutoff": STAMP}
+    accepted = trading_inputs([catalog_row()], [row], account=accepted_account, **kwargs)
+    assert missing_field not in accepted
+    with pytest.raises(ValueError, match=missing_field):
+        trading_inputs([catalog_row()], [row], account=rejected_account, **kwargs)
+    assert row[missing_field] is None

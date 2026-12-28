@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import copy
 import json
+import tempfile
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from joseph_dal import (
+    AdmissionContext,
+    AdmissionRequest,
+    ContractBinding,
+    admit_capabilities,
+    canonical_futures_contract,
+    contract_binding_scope,
+    discover_batch_providers,
+)
 from joseph_dal.batch import acquisition_observer
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.export import _demand_from_json, discover_export_providers, export_window
+from joseph_dal.lake_admission import LakePin
 from joseph_dal.lake_snapshot import (
     Cutover,
     LakeExport,
@@ -19,7 +30,10 @@ from joseph_dal.lake_snapshot import (
     publish_snapshot,
     read_snapshot,
 )
+from joseph_dal.partitioned import read_partition_manifest
 from joseph_dal.preflight import _persist
+from joseph_dal.schemas import default_registry
+from joseph_dal.universe_filter import admitted_catalog
 from joseph_dal_lake.library import (
     LakeLibrary,
     _check_chain,
@@ -113,6 +127,111 @@ def _acquisition_times(paths: list[Path], manifest: dict[str, Any]) -> dict[str,
         raise ValueError("missing or invalid UTC acquisition evidence") from exc
 
 
+def _terms_rosters(
+    request: dict[str, Any], scope: frozenset[CoverageCell]
+) -> dict[date, tuple[str, ...]]:
+    """Read an immutable catalog locally and validate every product/day before reuse."""
+    import joseph_dal_lake
+
+    binding = request.get("catalog_binding")
+    if not isinstance(binding, dict) or set(binding) != {"product", "root", "digest", "cutoffs"}:
+        raise ValueError(
+            "execution-terms requires catalog_binding product, root, digest and cutoffs"
+        )
+    product, root, digest, cutoffs = (binding[k] for k in ("product", "root", "digest", "cutoffs"))
+    if not isinstance(product, str) or not product.startswith(request["exchange"] + "."):
+        raise ValueError("catalog_binding product and exchange mismatch")
+    if any(cell.symbol is not None or cell.day is None for cell in scope):
+        raise ValueError("execution-terms requires day-only cells")
+    days = {cell.day for cell in scope}
+    if not isinstance(cutoffs, dict) or set(cutoffs) != {day.isoformat() for day in days}:
+        raise ValueError("catalog_binding cutoffs must cover cumulative scope")
+    result = {}
+    name = "lake_future_contract_catalog"
+    settings = {name: {"root": root, "pin": digest}}
+    providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids={name},
+        schemas=default_registry(),
+        provider_settings=settings,
+    )
+    with tempfile.TemporaryDirectory(prefix="dal-roster-") as scratch, contract_binding_scope(None):
+        for index, day in enumerate(sorted(days)):
+            try:
+                cutoff = datetime.fromisoformat(cutoffs[day.isoformat()])
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"invalid catalog cutoff for {day}") from exc
+            if cutoff.utcoffset() is None:
+                raise ValueError(f"catalog cutoff must be timezone-aware for {day}")
+            cell = CoverageCell("future-contract-catalog", day, product)
+            pin = LakePin(Path(root), digest, frozenset({cell}))
+            tmp = Path(scratch) / str(index)
+            admission = AdmissionRequest(
+                demands={cell.capability_id: {cell}},
+                providers=providers,
+                sources={cell.capability_id: [name]},
+                provider_settings=settings,
+                work_dir=tmp / "work",
+                cache_dir=tmp / "cache",
+                context=AdmissionContext(authority_binding="futures", cutoff=cutoff),
+                lake_snapshots={cell.capability_id: pin},
+            )
+            first = admit_capabilities(admission)
+            manifest = first.capability(cell.capability_id).candidates[0].result.manifest
+            from dataclasses import replace
+
+            replay = admit_capabilities(
+                replace(
+                    admission,
+                    read_policy="strict_local",
+                    cache_dir=None,
+                    work_dir=tmp / "replay",
+                    replay_manifests={cell.capability_id: manifest},
+                )
+            )
+            catalog = replay.capability(cell.capability_id).result
+            rows, _ = admitted_catalog(catalog, cell, cutoff)
+            if not rows:
+                revisions = [item for item in catalog.revisions if cell in item.scope]
+                if (
+                    len(revisions) != 1
+                    or cell not in read_partition_manifest(revisions[0].revision).empty_cells
+                ):
+                    raise ValueError(f"catalog roster empty or unknown for {product} {day}")
+                result[day] = ()
+                continue
+            identities: dict[str, str] = {}
+            for row in rows:
+                if row.get("product") != product or row.get("day") != day:
+                    raise ValueError(f"catalog product or day mismatch for {product} {day}")
+                raw = row.get("symbol")
+                physical = canonical_futures_contract(product, raw)
+                if physical in identities:
+                    raise ValueError(
+                        f"duplicate catalog contract {physical} on {day}: {identities[physical]} and {raw}"
+                    )
+                identities[physical] = raw
+            result[day] = tuple(sorted(identities))
+    return result
+
+
+def _check_terms_rows(
+    rows: list[dict[str, Any]], rosters: dict[date, tuple[str, ...]], product: str
+) -> None:
+    found: dict[date, set[str]] = {day: set() for day in rosters}
+    for row in rows:
+        day = row.get("day")
+        if day not in found:
+            raise ValueError(f"terms day outside catalog scope: {day}")
+        symbol = canonical_futures_contract(product, row.get("symbol"))
+        if symbol in found[day]:
+            raise ValueError(f"duplicate terms contract {symbol} on {day}")
+        found[day].add(symbol)
+    for day, expected in rosters.items():
+        if found[day] != set(expected):
+            raise ValueError(f"terms roster mismatch for {product} on {day}")
+
+
 def plan(lib: LakeLibrary, request: dict[str, Any]) -> dict[str, Any]:
     """Create a deterministic, read-only plan for explicitly declared cells."""
     required = (
@@ -158,6 +277,14 @@ def plan(lib: LakeLibrary, request: dict[str, Any]) -> dict[str, Any]:
         )
         old = _scope_from_json(doc["scope"])
         read_snapshot(leaf, parent, old)
+    if request["capability"] == "execution-terms":
+        rosters = _terms_rosters(request, cells | old)
+        if old:
+            _check_terms_rows(
+                read_snapshot(leaf, parent, old),
+                {c.day: rosters[c.day] for c in old},
+                request["catalog_binding"]["product"],
+            )
     missing = cells - old
     batches = _batches(missing)
     return {"version": 1, "request": request, "parent": parent, "batches": batches}
@@ -187,6 +314,9 @@ def execute(
         old_doc = _read_verified_manifest(leaf, parent) if parent else None
         old_scope = _scope_from_json(old_doc["scope"]) if old_doc else frozenset()
         scope = old_scope | _scope_from_json(request["cells"])
+        rosters = (
+            _terms_rosters(request, scope) if request["capability"] == "execution-terms" else None
+        )
         if not planned["batches"]:
             if parent is None:
                 raise ValueError("no parent snapshot")
@@ -262,7 +392,13 @@ def execute(
                 interval=request.get("interval"),
                 source=request["source"],
             )
-            read_snapshot(batch_root, batch_pin, batch_cells)
+            rows = read_snapshot(batch_root, batch_pin, batch_cells)
+            if rosters is not None:
+                _check_terms_rows(
+                    rows,
+                    {c.day: rosters[c.day] for c in batch_cells},
+                    request["catalog_binding"]["product"],
+                )
             items.extend(_exports(batch_root, doc))
         for batch, batch_cells, batch_root in pending:
             if providers is None:
@@ -283,6 +419,16 @@ def execute(
                     interval=request.get("interval"),
                     lake_dir=batch_root / "export",
                     instrument_kind=request.get("instrument_kind"),
+                    contract_binding=(
+                        ContractBinding(
+                            by_product_day={
+                                (request["catalog_binding"]["product"], c.day): rosters[c.day]
+                                for c in batch_cells
+                            }
+                        )
+                        if rosters is not None
+                        else None
+                    ),
                 )
             if (
                 _demand_from_json([c for chunk in manifest["chunks"] for c in chunk["demand"]])
@@ -318,7 +464,13 @@ def execute(
                 request["source"],
             )
             batch_pin = publish_snapshot(batch_root, [item], batch_cells, cutover=cut, parent=None)
-            read_snapshot(batch_root, batch_pin, batch_cells)
+            rows = read_snapshot(batch_root, batch_pin, batch_cells)
+            if rosters is not None:
+                _check_terms_rows(
+                    rows,
+                    {c.day: rosters[c.day] for c in batch_cells},
+                    request["catalog_binding"]["product"],
+                )
             items.extend(_exports(batch_root, _read_verified_manifest(batch_root, batch_pin)))
         last_day = max(c.day for c in scope if c.day is not None)
         cutover = Cutover(
