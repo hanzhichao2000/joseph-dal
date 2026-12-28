@@ -48,6 +48,7 @@ ROW_MISSING_COLUMN = "_dal_missing"
 FIELDS_PATH = "row-fields.json"
 # Written only when a catalog revision carries completeness evidence, so other revision ids hold.
 COMPLETENESS_PATH = "catalog-completeness.json"
+CATALOG_MEMBERS_PATH = "catalog-members.json"
 _FORMAT_VERSION = 2
 
 
@@ -149,8 +150,28 @@ def write_rows(
     conditional_fields: tuple[str, ...] = (),
     empty_cells: frozenset[CoverageCell] = frozenset(),
     completeness: Mapping[CoverageCell, datetime] | None = None,
+    catalog_members: Mapping[CoverageCell, tuple[str, ...]] | None = None,
+    catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] | None = None,
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
+    pairs = list(pairs)
+    if catalog_members:
+        from joseph_dal.row_registration import (
+            _validate_catalog_evidence,
+            _validate_catalog_members,
+        )
+
+        _validate_catalog_members(
+            spec,
+            frozenset(catalog_members),
+            pairs,
+            empty_cells,
+            completeness or {},
+            catalog_members,
+        )
+        _validate_catalog_evidence(catalog_members, catalog_evidence or {}, pairs)
+    elif catalog_evidence:
+        raise RowProviderError("catalog evidence requires research members")
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
     ordinals: dict[CoverageCell, int] = {}
     for cell, row in pairs:
@@ -159,7 +180,13 @@ def write_rows(
             raise RowProviderError(
                 f"row provider {spec.provider_id!r} produced {cell.capability_id!r}"
             )
-        check_missing(spec, cell, row, conditional_fields=conditional_fields)
+        check_missing(
+            spec,
+            cell,
+            row,
+            conditional_fields=conditional_fields,
+            research_membership=cell in (catalog_members or {}),
+        )
         _timestamp(cell, row)
         ordinals[cell] = ordinals.get(cell, 0) + 1
         if spec.capability_id == "security-status" and ordinals[cell] > 1:
@@ -244,7 +271,13 @@ def write_rows(
             ROW_MISSING_COLUMN,
             [
                 json.dumps(
-                    check_missing(spec, cell, row, conditional_fields=conditional_fields),
+                    check_missing(
+                        spec,
+                        cell,
+                        row,
+                        conditional_fields=conditional_fields,
+                        research_membership=cell in (catalog_members or {}),
+                    ),
                     separators=(",", ":"),
                 )
                 for cell, row in entries
@@ -328,6 +361,41 @@ def write_rows(
             RevisionFile(path=COMPLETENESS_PATH, size=len(payload), digest=_digest(payload))
         )
         auxiliary.append(COMPLETENESS_PATH)
+    if catalog_members:
+        assert catalog_evidence is not None and completeness is not None
+        payload = json.dumps(
+            {
+                "version": 2,
+                "entries": [
+                    {
+                        "day": _cell_day(cell).isoformat(),
+                        "product": cell.symbol,
+                        "contracts": list(catalog_evidence[cell]["contracts"]),
+                        "source": catalog_evidence[cell]["source"],
+                        "receipt_sha256": catalog_evidence[cell]["receipt_sha256"],
+                        "fetched_at": (
+                            catalog_evidence[cell]["fetched_at"].isoformat()
+                            if catalog_evidence[cell]["fetched_at"] is not None
+                            else None
+                        ),
+                        "availability_convention": catalog_evidence[cell][
+                            "availability_convention"
+                        ],
+                        "known_at": completeness[cell].isoformat(),
+                    }
+                    for cell in sorted(
+                        catalog_members, key=lambda item: (_cell_day(item), item.symbol or "")
+                    )
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        (out_dir / CATALOG_MEMBERS_PATH).write_bytes(payload)
+        files.append(
+            RevisionFile(path=CATALOG_MEMBERS_PATH, size=len(payload), digest=_digest(payload))
+        )
+        auxiliary.append(CATALOG_MEMBERS_PATH)
     manifest = json.dumps(
         {
             "format_version": _FORMAT_VERSION,
@@ -445,7 +513,18 @@ def iter_rows(
     spec: RowProviderSpec | CapabilitySchema,
     cells: frozenset[CoverageCell] | None = None,
 ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
-    """Decode only the partitions that overlap ``cells`` and yield ``(cell, stamp, row)``."""
+    """Decode ordinary revisions without admitting research evidence."""
+    if any(f.path == CATALOG_MEMBERS_PATH for f in revision.record.files):
+        raise RowProviderError("research catalog requires explicit research replay")
+    yield from _decode_rows(revision, spec=spec, cells=cells)
+
+
+def _decode_rows(
+    revision: AdmittedRevision,
+    *,
+    spec: RowProviderSpec | CapabilitySchema,
+    cells: frozenset[CoverageCell] | None = None,
+) -> Iterator[tuple[CoverageCell, datetime, Row]]:
     manifest = _read_partition_manifest(revision, verify_empty=False)
     wanted = manifest.coverage.cells if cells is None else cells
     fields = spec.fields
@@ -518,6 +597,131 @@ def iter_rows(
         if named:
             row[MISSING_KEY] = list(named)
         yield cell, stamp, normalize_row(spec, row)
+
+
+def _read_research_catalog_evidence(
+    revision: AdmittedRevision,
+) -> tuple[
+    dict[CoverageCell, tuple[str, ...]],
+    dict[CoverageCell, dict[str, Any]],
+    dict[CoverageCell, datetime],
+]:
+    if not any(f.path == CATALOG_MEMBERS_PATH for f in revision.record.files):
+        raise RowProviderError("missing research catalog evidence")
+    raw = json.loads(revision.read_bytes(CATALOG_MEMBERS_PATH))
+    if not isinstance(raw, dict) or set(raw) != {"version", "entries"} or raw["version"] != 2:
+        raise RowProviderError("research catalog requires source evidence")
+    members = {}
+    evidence = {}
+    evidence_clocks = {}
+    for entry in raw["entries"]:
+        if (
+            not isinstance(entry, dict)
+            or set(entry)
+            != {
+                "day",
+                "product",
+                "contracts",
+                "source",
+                "receipt_sha256",
+                "fetched_at",
+                "availability_convention",
+                "known_at",
+            }
+            or not isinstance(entry["contracts"], list)
+        ):
+            raise RowProviderError("invalid research catalog evidence")
+        cell = CoverageCell(
+            revision.record.capability_id, date.fromisoformat(entry["day"]), entry["product"]
+        )
+        if cell in members:
+            raise RowProviderError("duplicate research catalog evidence")
+        members[cell] = tuple(entry["contracts"])
+        evidence[cell] = {
+            "source": entry["source"],
+            "receipt_sha256": entry["receipt_sha256"],
+            "contracts": members[cell],
+            "fetched_at": datetime.fromisoformat(entry["fetched_at"])
+            if entry["fetched_at"] is not None
+            else None,
+            "availability_convention": entry["availability_convention"],
+        }
+        evidence_clocks[cell] = datetime.fromisoformat(entry["known_at"])
+    return members, evidence, evidence_clocks
+
+
+def _read_verified_research_catalog(
+    revision: AdmittedRevision,
+    *,
+    spec: RowProviderSpec,
+    cells: frozenset[CoverageCell],
+    cutoff: datetime | None,
+) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+    """Verify full revision integrity and enforce the cutoff on requested cells."""
+    from joseph_dal.row_provider import _clocked_fields, _schema_clocked_fields
+    from joseph_dal.row_registration import _validate_catalog_evidence, _validate_catalog_members
+
+    if cells and (not isinstance(cutoff, datetime) or cutoff.utcoffset() is None):
+        raise RowProviderError("research cutoff must be timezone-aware")
+    members, evidence, evidence_clocks = _read_research_catalog_evidence(revision)
+    manifest = _read_partition_manifest(revision, verify_empty=False)
+    coverage = coverage_from_manifest(
+        manifest, spec=spec, schema_version=revision.record.schema_version, revision=revision
+    )
+    clocks = {item.cell: item.known_at for item in coverage.catalog_completeness}
+    if (
+        not coverage.complete
+        or evidence_clocks != clocks
+        or not cells <= set(members)
+        or any(
+            cell not in clocks or (cutoff is not None and clocks[cell] > cutoff) for cell in cells
+        )
+    ):
+        raise RowProviderError("missing or late research catalog completeness")
+    events = list(_decode_rows(revision, spec=spec))
+    pairs = [(cell, row) for cell, _, row in events]
+    _validate_catalog_members(
+        spec, frozenset(members), pairs, manifest.empty_cells, clocks, members
+    )
+    _validate_catalog_evidence(members, evidence, pairs)
+    for cell, stamp, row in events:
+        check_missing(spec, cell, row, research_membership=True)
+        if cell in cells:
+            assert cutoff is not None
+            known = row.get("known_at")
+            if not isinstance(known, datetime) or known.utcoffset() is None or known > cutoff:
+                raise RowProviderError("research catalog known_at missing or late")
+            if stamp > cutoff:
+                raise RowProviderError("research catalog row is late")
+            _schema_clocked_fields(spec.capability_id, row, cutoff)
+            _clocked_fields(row, cutoff, spec.pit_fields)
+    yield from (event for event in events if event[0] in cells)
+
+
+def verify_research_catalog_integrity(
+    revision: AdmittedRevision, *, spec: RowProviderSpec
+) -> Coverage:
+    """Verify a full research revision without authorizing any catalog rows."""
+    list(_read_verified_research_catalog(revision, spec=spec, cells=frozenset(), cutoff=None))
+    return coverage_from_manifest(
+        _read_partition_manifest(revision, verify_empty=False),
+        spec=spec,
+        schema_version=revision.record.schema_version,
+        revision=revision,
+    )
+
+
+def iter_research_catalog(
+    revision: AdmittedRevision,
+    *,
+    spec: RowProviderSpec,
+    cells: frozenset[CoverageCell],
+    cutoff: datetime,
+) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+    """Read explicitly authorized research rows at their consumer cutoff."""
+    if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
+        raise RowProviderError("research cutoff must be timezone-aware")
+    return _read_verified_research_catalog(revision, spec=spec, cells=cells, cutoff=cutoff)
 
 
 def read_missing(

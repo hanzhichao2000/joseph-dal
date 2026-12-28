@@ -231,6 +231,7 @@ def export_window(
     work_dir: Path | None = None,
     instrument_kind: str | None = None,
     contract_binding: ContractBinding | None = None,
+    research_request: Any | None = None,
 ) -> dict[str, Any]:
     """Admit one provider's window into the lake in calendar-month chunks.
 
@@ -246,6 +247,21 @@ def export_window(
         or (isinstance(lake_dir, str) and not lake_dir.strip())
     ):
         raise DalHostError("lake_dir must be a path")
+    research_cutoff = None
+    if research_request is not None:
+        from joseph_dal.admission import AdmissionRequest
+
+        if (
+            not isinstance(research_request, AdmissionRequest)
+            or capability != "future-contract-catalog"
+            or research_request.read_policy != "strict_local"
+            or research_request.research_catalog_cutoff is None
+            or tuple(research_request.sources.get(capability, ())) != (provider_id,)
+            or research_request.providers.get(provider_id) != providers.get(provider_id)
+            or contract_binding is not None
+        ):
+            raise ValueError("research export requires a fixed catalog admission request")
+        research_cutoff = research_request.research_catalog_cutoff
     default_location = (
         Path(lake_dir).expanduser().resolve() if lake_dir is not None else resolve_cache_root()
     )
@@ -262,6 +278,27 @@ def export_window(
         instrument_kind,
     )
     effective_location = _location_root(provider_id, provider_settings, default_location)
+    calendar_pins: tuple[Path, ...] = ()
+    if research_request is not None and capability != TRADING_CALENDAR:
+        from joseph_dal.admission import _path_sequence
+
+        configured = research_request.sources.get(TRADING_CALENDAR, ())
+        raw_pin = research_request.revisions.get(TRADING_CALENDAR)
+        if (
+            len(calendar_ids) != 1
+            or tuple(configured) != tuple(calendar_ids)
+            or raw_pin is None
+            or research_request.providers.get(calendar_ids[0]) != providers.get(calendar_ids[0])
+        ):
+            raise ValueError("research export requires one explicitly pinned offline calendar")
+        calendar_pins = _path_sequence(
+            raw_pin,
+            capability=TRADING_CALENDAR,
+            label="revision",
+            base_dir=research_request.base_dir,
+        )
+        if not calendar_pins:
+            raise ValueError("research export requires one explicitly pinned offline calendar")
     manifest_path = default_location / EXPORT_MANIFEST_NAME
     doc_window = {"start": start.isoformat(), "end": end.isoformat()}
     doc_symbols = list(symbol_tuple) if shape.symbol_scoped else None
@@ -284,6 +321,10 @@ def export_window(
                 ("symbols", doc_symbols),
                 ("interval", doc_interval),
                 ("effective_location", str(effective_location)),
+                (
+                    "research_catalog_cutoff",
+                    research_cutoff.isoformat() if research_cutoff is not None else None,
+                ),
             )
             if existing.get(field) != expected
         ]
@@ -309,6 +350,8 @@ def export_window(
         "expected_chunks": [],
         "chunks": [],
     }
+    if research_cutoff is not None:
+        doc["research_catalog_cutoff"] = research_cutoff.isoformat()
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     _persist(manifest_path, doc)
 
@@ -325,7 +368,9 @@ def export_window(
                     calendar_ids,
                     providers,
                     work_dir=cal_work,
-                    cache_dir=default_location,
+                    cache_dir=None if research_request is not None else default_location,
+                    revisions=calendar_pins,
+                    read_policy="strict_local" if research_request is not None else "local_first",
                     provider_settings=provider_settings,
                     persist_manifest=False,
                     maintain=False,
@@ -388,17 +433,29 @@ def export_window(
     for window_info, cells in expected:
         try:
             with _chunk_work_dir(work_dir) as chunk_work:
-                _, result = select_preflight(
-                    cells,
-                    [provider_id],
-                    providers,
-                    work_dir=chunk_work,
-                    contract_binding=contract_binding,
-                    cache_dir=default_location,
-                    provider_settings=provider_settings,
-                    persist_manifest=False,
-                    maintain=False,
-                )
+                if research_request is None:
+                    _, result = select_preflight(
+                        cells,
+                        [provider_id],
+                        providers,
+                        work_dir=chunk_work,
+                        contract_binding=contract_binding,
+                        cache_dir=default_location,
+                        provider_settings=provider_settings,
+                        persist_manifest=False,
+                        maintain=False,
+                    )
+                else:
+                    from dataclasses import replace
+
+                    from joseph_dal.admission import admit_capabilities
+
+                    if not cells <= frozenset(research_request.demands.get(capability, ())):
+                        raise ValueError("research export scope exceeds admission demand")
+                    request = replace(
+                        research_request, demands={capability: cells}, work_dir=chunk_work
+                    )
+                    result = admit_capabilities(request).capability(capability).result
         except Exception as exc:
             failure_entry: dict[str, Any] = {
                 "window": window_info,

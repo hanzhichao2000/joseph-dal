@@ -301,6 +301,12 @@ admission `context.cutoff` ceiling, never relax it.
   cannot supply either required direction. The lookup checks field clocks and
   refuses ambiguous eligible rows. Repeat it for each held contract, including old
   positions after a roll. Price-only consumers need no terms demand.
+- For research membership with an unavailable listing date, pass the original
+  `PhysicalMemberProof` returned by the same admission as `member_proof` and
+  pass an empty catalog iterable. The proof's product, contract, session,
+  provenance, decision cutoff and required field clocks are checked again; the
+  returned listing date stays `None`. A proof does not establish historical
+  publication or listing age. Terms still require all account-specific fields.
 
 Use `AdmissionContext(instrument_kind="futures")` for futures. Securities using
 daily `execution-costs` v1 declare `tradable_spot`, `etf` or `index` on that

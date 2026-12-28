@@ -29,6 +29,29 @@ pin = publish_snapshot(
 rows = read_snapshot(root, pin, cells)
 ```
 
+Research catalogs require a separate, explicit path. Pass a fixed offline
+`AdmissionRequest` as `research_request` to `export_window`; the request must pin
+both the catalog revision and the trading calendar, so export performs no calendar
+acquisition. Pass the aware `research_catalog_cutoff` to `publish_snapshot` and
+`read_snapshot`, and to the pinned `AdmissionRequest` for subsequent admission.
+The snapshot keeps the source revision and independent roster evidence; it requires
+the source evidence and `LakeExport.fetched_at` to agree on an actual UTC acquisition
+time. A missing acquisition time cannot be replaced with a publication time. Default
+readers reject these snapshots, and research provenance does not assert historical
+publication availability. A research snapshot containing several sessions may be
+read one session at a time at that session's own cutoff. The complete retained
+revision is verified at its recorded export cutoff, and every requested session is
+then independently checked against its actual decision cutoff. Research reads
+are not reused as strict historical cache entries. When a fixed bundle includes
+unrequested research sessions, its final scope check verifies every retained
+batch at that batch's recorded export cutoff. Only explicitly requested sessions
+are checked against the consumer cutoff; the scope check does not authorize
+unrequested sessions for consumption. A strict-local product daily-bar request
+may use a pinned catalog snapshot for automatic binding when its declared scope
+covers every requested product and session. DAL verifies the fixed snapshot,
+source and cutoff before deriving physical contracts; a missing or narrower pin
+is a coverage gap.
+
 All batches must declare identical canonical output `units`, `symbol_mapping`,
 schema version and fields, even on disjoint days. Supply the original
 `source_units` when the producer converted inputs, otherwise the declared

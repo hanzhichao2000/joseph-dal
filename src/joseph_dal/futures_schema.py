@@ -22,6 +22,7 @@ from joseph_dal.schemas import (
 
 if TYPE_CHECKING:
     from joseph_dal.admission import AdmissionContext
+    from joseph_dal.physical_member import PhysicalMemberProof
 
 _BINDING_CATALOG_CAPABILITY = "future-contract-catalog"
 _BINDING_BAR_CAPABILITIES = frozenset({"future-bar", "future-bar-minute"})
@@ -179,7 +180,9 @@ def safe_validation_reason(error: BaseException) -> str | None:
     return message
 
 
-def validate_trading_row(row: Mapping[str, Any], day: date | None, *, terms: bool) -> None:
+def validate_trading_row(
+    row: Mapping[str, Any], day: date | None, *, terms: bool, research_membership: bool = False
+) -> None:
     """Reject out-of-period rows, invalid ratios and ambiguous physical identities."""
     symbol = row.get("symbol")
     schema = EXECUTION_TERMS if terms else CONTRACT_CATALOG_V2
@@ -193,7 +196,16 @@ def validate_trading_row(row: Mapping[str, Any], day: date | None, *, terms: boo
         if (
             day is None
             or _day(row.get("day")) != day
-            or not _day(row.get(first)) <= day <= _day(row.get(last))
+            or not (
+                (
+                    not terms
+                    and research_membership
+                    and row.get(first) is None
+                    and "listing_date" in row.get("missing", ())
+                )
+                or _day(row.get(first)) <= day
+            )
+            or not day <= _day(row.get(last))
         ):
             raise ValueError
     except ValueError:
@@ -221,16 +233,66 @@ def trading_inputs(
     day: date,
     cutoff: datetime,
     account: str,
+    member_proof: PhysicalMemberProof | None = None,
 ) -> dict[str, Any]:
-    """Match exactly one visible catalog and terms row for the held physical contract."""
+    """Match a visible catalog proof or row and terms for the held physical contract."""
     if account not in ("speculative", "hedge") or cutoff.utcoffset() is None:
         raise ValueError("expected speculative or hedge account and timezone-aware cutoff")
     margins = MARGIN_FIELDS[2:] if account == "hedge" else MARGIN_FIELDS[:2]
-    result = {}
-    for schema, rows, fields in (
+    result: dict[str, Any] = {}
+    checks = [
         (CONTRACT_CATALOG_V2, catalog, CONTRACT_CATALOG_V2.required_fields),
         (EXECUTION_TERMS, terms, (*EXECUTION_TERMS.required_fields, *margins)),
-    ):
+    ]
+    if member_proof is not None:
+        from joseph_dal.physical_member import PhysicalMemberProof, _clock
+
+        if type(member_proof) is not PhysicalMemberProof or tuple(catalog):
+            raise ValueError("member proof requires an empty catalog and PhysicalMemberProof")
+        proof = member_proof
+        if (
+            proof.day != day
+            or proof.symbol != symbol
+            or proof.product != _product_for_symbol(symbol)
+            or proof.catalog_role != "future-contract-catalog"
+            or not isinstance(proof.source, str)
+            or not proof.source.strip()
+            or not isinstance(proof.revision_id, str)
+            or not proof.revision_id.strip()
+            or not isinstance(proof.content_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", proof.content_digest) is None
+            or type(proof.research_membership) is not bool
+        ):
+            raise ValueError("physical member proof identity mismatch")
+        _clock(proof.decision_cutoff, "decision_cutoff", cutoff)
+        _clock(proof.known_at, "known_at", cutoff)
+        proof_row = {
+            "day": proof.day,
+            "symbol": proof.symbol,
+            "product": proof.product,
+            "listing_date": proof.listing_date,
+            "maturity_date": proof.maturity_date,
+            "multiplier": proof.multiplier,
+            "tick_size": proof.tick_size,
+            "missing": ["listing_date"] if proof.listing_date is None else [],
+        }
+        validate_trading_row(
+            proof_row, day, terms=False, research_membership=proof.research_membership
+        )
+        proof_fields: tuple[str, ...] = (
+            "symbol",
+            "product",
+            "maturity_date",
+            "multiplier",
+            "tick_size",
+        )
+        if proof.listing_date is not None:
+            proof_fields += ("listing_date",)
+        for name in proof_fields:
+            _clock(proof.field_clocks.get(name), name, cutoff)
+        result.update({name: proof_row[name] for name in CONTRACT_CATALOG_V2.required_fields})
+        checks = checks[1:]
+    for schema, rows, fields in checks:
         owner = f"{schema.capability_id} {symbol} {day} {account}"
         eligible = []
         reasons = []

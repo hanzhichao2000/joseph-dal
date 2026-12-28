@@ -115,9 +115,24 @@ def open_export(
     manifest: Mapping[str, Any] | str | Path,
     *,
     work_dir: Path | None = None,
+    research_catalog_cutoff: datetime | None = None,
 ) -> Stream[Any, Any]:
     doc = _document(manifest)
+    research = doc.get("research_catalog_cutoff")
+    if research is not None and (
+        doc["capability"] != "future-contract-catalog" or research_catalog_cutoff is None
+    ):
+        raise ValueError("research export requires an explicit research cutoff")
+    if research is None and research_catalog_cutoff is not None:
+        raise ValueError("research cutoff requires a research catalog export")
     registration = _export_registration(doc)
+    if research is not None:
+        assert research_catalog_cutoff is not None
+        if not isinstance(research, str) or datetime.fromisoformat(research).utcoffset() is None:
+            raise ValueError("invalid research export cutoff")
+        from joseph_dal.row_registration import _research_catalog_registration
+
+        registration = _research_catalog_registration(registration, research_catalog_cutoff)
     provider_id = registration.provider_id
     revisions: list[Any] = []
     for chunk in doc["chunks"]:
@@ -134,7 +149,9 @@ def open_export(
                 contract_binding=None,
             )
         revisions.extend(result.revisions)
-    return open_stream(revisions, doc["capability"], isolate_binding=True)
+    return open_stream(
+        revisions, doc["capability"], cutoff=research_catalog_cutoff, isolate_binding=True
+    )
 
 
 def _revision_registration(

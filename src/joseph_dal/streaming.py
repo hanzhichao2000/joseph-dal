@@ -156,7 +156,19 @@ class Stream(Generic[Revision, Event]):
         if not scope:
             return
         provider = self._provider if self._provider is not None else scoped.provider
-        events = _decode_scoped(provider, revision, self._capability, scope)
+        from joseph_dal.row_registration import (
+            _research_catalog_reader,
+            is_research_catalog_provider,
+        )
+
+        research = self._capability == "future-contract-catalog" and is_research_catalog_provider(
+            provider
+        )
+        if research and self._cutoff is not None:
+            reader = _research_catalog_reader(provider)
+            events = reader.iter_research_catalog(revision, cells=scope, cutoff=self._cutoff)
+        else:
+            events = _decode_scoped(provider, revision, self._capability, scope)
         local_last: datetime | None = None
         try:
             while True:
@@ -181,6 +193,7 @@ class Stream(Generic[Revision, Event]):
                     self._cutoff is not None
                     and isinstance(event, Mapping)
                     and event.get("availability_basis") == "assumed"
+                    and not research
                 ):
                     raise ValueError("assumed replay times cannot establish cutoff availability")
                 if (

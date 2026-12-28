@@ -134,10 +134,17 @@ def _terms_rosters(
     import joseph_dal_lake
 
     binding = request.get("catalog_binding")
-    if not isinstance(binding, dict) or set(binding) != {"product", "root", "digest", "cutoffs"}:
+    required = {"product", "root", "digest", "cutoffs"}
+    if (
+        not isinstance(binding, dict)
+        or not required <= set(binding)
+        or set(binding) - required - {"research_mode"}
+        or ("research_mode" in binding and type(binding["research_mode"]) is not bool)
+    ):
         raise ValueError(
             "execution-terms requires catalog_binding product, root, digest and cutoffs"
         )
+    research = binding.get("research_mode", False)
     product, root, digest, cutoffs = (binding[k] for k in ("product", "root", "digest", "cutoffs"))
     if not isinstance(product, str) or not product.startswith(request["exchange"] + "."):
         raise ValueError("catalog_binding product and exchange mismatch")
@@ -172,7 +179,9 @@ def _terms_rosters(
                 sources={cell.capability_id: [name]},
                 provider_settings=settings,
                 work_dir=tmp / "work",
-                cache_dir=tmp / "cache",
+                cache_dir=None if research else tmp / "cache",
+                read_policy="strict_local" if research else "local_first",
+                research_catalog_cutoff=cutoff if research else None,
                 context=AdmissionContext(authority_binding="futures", cutoff=cutoff),
                 lake_snapshots={cell.capability_id: pin},
             )
@@ -232,7 +241,192 @@ def _check_terms_rows(
             raise ValueError(f"terms roster mismatch for {product} on {day}")
 
 
-def plan(lib: LakeLibrary, request: dict[str, Any]) -> dict[str, Any]:
+def _research_cutoff(request: dict[str, Any]) -> datetime | None:
+    raw = request.get("research_catalog_cutoff")
+    if raw is None:
+        return None
+    if request.get("capability") != "future-contract-catalog" or not isinstance(raw, str):
+        raise ValueError("research cutoff is only valid for catalog requests")
+    try:
+        cutoff = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError("invalid research catalog cutoff") from exc
+    if cutoff.utcoffset() is None:
+        raise ValueError("research catalog cutoff must be timezone-aware")
+    return cutoff
+
+
+def _research_identity(request: dict[str, Any], fixed: Any, cells: frozenset[CoverageCell]) -> str:
+    """Bind a resumable plan to its fixed catalog and calendar receipts."""
+    from joseph_dal.admission import _path_sequence
+    from joseph_dal.preflight import _cells
+    from joseph_dal.verify import admit_receipt_file
+
+    cutoff = _research_cutoff(request)
+    if (
+        not isinstance(fixed, AdmissionRequest)
+        or fixed.read_policy != "strict_local"
+        or fixed.research_catalog_cutoff != cutoff
+        or cutoff is None
+        or not cells <= frozenset(fixed.demands.get("future-contract-catalog", ()))
+    ):
+        raise ValueError("research request must pin the complete planned demand at its cutoff")
+    catalog, calendar = "future-contract-catalog", "trading-calendar"
+    if (
+        set(fixed.demands) != {catalog}
+        or set(fixed.sources) != {catalog, calendar}
+        or set(fixed.revisions) != {catalog, calendar}
+        or fixed.context != AdmissionContext(cutoff=cutoff)
+        or fixed.capability_contexts
+        or fixed.replay_manifests
+        or fixed.expected_records
+        or fixed.authority is not None
+        or fixed.declared_capabilities is not None
+        or fixed.allow_partial
+        or fixed.required_demands is not None
+        or fixed.persist_manifest
+        or fixed.manifest is not None
+        or fixed.lake_snapshots
+        or fixed.physical_member_demands
+        or fixed.cache_dir is not None
+    ):
+        raise ValueError("research backfill does not support additional admission options")
+    dal = request.get("dal", {})
+    sources = dal.get("sources", {})
+    if (fixed.provider_settings or {}) != dal.get("providers", {}):
+        raise ValueError("research provider settings differ from plan")
+    if tuple(fixed.sources.get(catalog, ())) != (request["provider"],):
+        raise ValueError("research catalog source differs from plan")
+    if not sources.get(calendar) or tuple(fixed.sources.get(calendar, ())) != tuple(
+        sources[calendar]
+    ):
+        raise ValueError("research calendar source differs from plan")
+    if len(sources[calendar]) != 1:
+        raise ValueError("research backfill requires one pinned calendar")
+    refs: dict[str, Any] = {}
+    for capability in (catalog, calendar):
+        ids = tuple(fixed.sources[capability])
+        provider = fixed.providers.get(ids[0])
+        if provider is None or capability not in provider.capabilities:
+            raise ValueError("research source provider is missing")
+        roots = _path_sequence(
+            fixed.revisions.get(capability),
+            capability=capability,
+            label="revision",
+            base_dir=fixed.base_dir,
+        )
+        receipt_name = getattr(provider.provider, "receipt_name", "receipt.json")
+        records = []
+        for root in roots:
+            revision = admit_receipt_file(root, receipt_name)
+            record = revision.record
+            if (
+                record.capability_id != capability
+                or record.source != provider.capabilities[capability].source
+            ):
+                raise ValueError("research fixed revision source mismatch")
+            records.append({"root": str(root.resolve()), "record": json.loads(record.to_json())})
+        refs[capability] = {"providers": ids, "records": records}
+    from dataclasses import replace
+
+    with tempfile.TemporaryDirectory() as scratch:
+        check = replace(fixed, demands={catalog: cells}, work_dir=Path(scratch))
+        admitted = admit_capabilities(check)
+        list(admitted.events(catalog))
+        calendar_cells = frozenset(CoverageCell(calendar, cell.day, None) for cell in cells)
+        cal_check = replace(
+            fixed,
+            demands={calendar: calendar_cells},
+            work_dir=Path(scratch) / "calendar",
+            context=AdmissionContext(),
+            research_catalog_cutoff=None,
+        )
+        rows = list(admit_capabilities(cal_check).events(calendar))
+        trading = {
+            date.fromisoformat(row["day"]) if isinstance(row["day"], str) else row["day"]
+            for row in rows
+            if row.get("is_trading") is True
+        }
+        if trading != {cell.day for cell in calendar_cells}:
+            raise ValueError("research backfill requires trading sessions in fixed calendar")
+    payload = {
+        "refs": refs,
+        "demand": _cells(frozenset(fixed.demands[catalog])),
+        "settings": fixed.provider_settings,
+        "cutoff": cutoff.isoformat(),
+    }
+    return sha256(_encoded(payload)).hexdigest()
+
+
+def _stage_fixed_catalog(fixed: AdmissionRequest, export_root: Path) -> AdmissionRequest:
+    """Copy verified pinned inputs inside the export root for normal path checks."""
+    from dataclasses import replace
+
+    from joseph_dal.admission import _path_sequence
+    from joseph_dal.verify import admit_receipt_file
+
+    capability = "future-contract-catalog"
+    provider = fixed.providers[fixed.sources[capability][0]]
+    name = getattr(provider.provider, "receipt_name", "receipt.json")
+    roots = _path_sequence(
+        fixed.revisions[capability],
+        capability=capability,
+        label="revision",
+        base_dir=fixed.base_dir,
+    )
+    export_root.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix=".fixed-", dir=export_root))
+    staged = []
+    for index, root in enumerate(roots):
+        revision = admit_receipt_file(root, name)
+        target = scratch / str(index)
+        target.mkdir()
+        for item in revision.record.files:
+            path = target / item.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as output:
+                output.write(revision.read_bytes(item.path))
+        with (target / name).open("x") as output:
+            output.write(revision.record.model_dump_json())
+        admit_receipt_file(target, name, revision.record)
+        staged.append(target)
+    return replace(fixed, revisions=dict(fixed.revisions) | {capability: staged})
+
+
+def _check_research_batch(doc: dict[str, Any], fixed: AdmissionRequest, cutoff: datetime) -> None:
+    """Recheck staged batch identity against the admitted pinned catalog receipts."""
+    from joseph_dal.admission import _path_sequence
+    from joseph_dal.verify import admit_receipt_file
+
+    capability = "future-contract-catalog"
+    provider = fixed.providers[fixed.sources[capability][0]]
+    roots = _path_sequence(
+        fixed.revisions[capability],
+        capability=capability,
+        label="revision",
+        base_dir=fixed.base_dir,
+    )
+    receipt_name = getattr(provider.provider, "receipt_name", "receipt.json")
+    allowed = {
+        (record.revision_id, record.content_digest)
+        for root in roots
+        for record in (admit_receipt_file(root, receipt_name).record,)
+    }
+    for batch in doc["batches"]:
+        manifest = batch["manifest"]
+        if manifest.get("research_catalog_cutoff") != cutoff.isoformat():
+            raise ValueError("staged research batch cutoff mismatch")
+        if any(
+            (rev["record"]["revision_id"], rev["record"]["content_digest"]) not in allowed
+            for chunk in manifest["chunks"]
+            for rev in chunk["revisions"]
+        ):
+            raise ValueError("staged research batch revision mismatch")
+
+
+def plan(
+    lib: LakeLibrary, request: dict[str, Any], *, research_request: AdmissionRequest | None = None
+) -> dict[str, Any]:
     """Create a deterministic, read-only plan for explicitly declared cells."""
     required = (
         "source_family",
@@ -249,6 +443,7 @@ def plan(lib: LakeLibrary, request: dict[str, Any]) -> dict[str, Any]:
     )
     if any(not request.get(k) for k in required):
         raise ValueError("request requires explicit source, provider, scope and layout")
+    cutoff = _research_cutoff(request)
     cells = _scope_from_json(request["cells"])
     interval = request.get("interval")
     if any(c.capability_id != request["capability"] or c.interval != interval for c in cells):
@@ -276,7 +471,7 @@ def plan(lib: LakeLibrary, request: dict[str, Any]) -> dict[str, Any]:
             doc, capability=request["capability"], interval=interval, source=request["source"]
         )
         old = _scope_from_json(doc["scope"])
-        read_snapshot(leaf, parent, old)
+        read_snapshot(leaf, parent, old, research_catalog_cutoff=cutoff)
     if request["capability"] == "execution-terms":
         rosters = _terms_rosters(request, cells | old)
         if old:
@@ -287,7 +482,12 @@ def plan(lib: LakeLibrary, request: dict[str, Any]) -> dict[str, Any]:
             )
     missing = cells - old
     batches = _batches(missing)
-    return {"version": 1, "request": request, "parent": parent, "batches": batches}
+    result = {"version": 1, "request": request, "parent": parent, "batches": batches}
+    if cutoff is not None:
+        result["research_identity"] = _research_identity(request, research_request, cells)
+    elif research_request is not None:
+        raise ValueError("research request requires an explicit planned cutoff")
+    return result
 
 
 def execute(
@@ -296,11 +496,23 @@ def execute(
     *,
     authorize: bool = False,
     strict_local: bool = False,
+    research_request: Any | None = None,
 ) -> dict[str, Any]:
     """Execute a pinned plan, reusing only independently verified batch snapshots."""
     request = planned["request"]
+    cutoff = _research_cutoff(request)
+    if research_request is not None:
+        from joseph_dal import AdmissionRequest
+
+        if (
+            cutoff is None
+            or not isinstance(research_request, AdmissionRequest)
+            or research_request.read_policy != "strict_local"
+            or research_request.research_catalog_cutoff != cutoff
+        ):
+            raise ValueError("research request must be fixed strict_local at the planned cutoff")
     with lib.writer_lock():
-        fresh = plan(lib, request)
+        fresh = plan(lib, request, research_request=research_request)
         if fresh != planned:
             raise ValueError("stale or altered backfill plan")
         leaf = lib.root / leaf_relative_path(
@@ -320,12 +532,14 @@ def execute(
         if not planned["batches"]:
             if parent is None:
                 raise ValueError("no parent snapshot")
-            read_snapshot(leaf, parent, scope)
+            read_snapshot(leaf, parent, scope, research_catalog_cutoff=cutoff)
             return {"pin": parent, "missing": []}
         if strict_local:
             return {"pin": parent, "missing": planned["batches"]}
         if not authorize:
             raise PermissionError("acquisition requires explicit authorization")
+        if cutoff is not None and research_request is None:
+            raise ValueError("research backfill requires a fixed research request")
         leaf.mkdir(parents=True, exist_ok=True)
         run_id = sha256(_encoded(planned)).hexdigest()
         staging = leaf / "_backfill" / run_id
@@ -386,13 +600,16 @@ def execute(
                 )
             ):
                 raise ValueError("batch identity mismatch")
+            if cutoff is not None:
+                assert research_request is not None
+                _check_research_batch(doc, research_request, cutoff)
             _check_doc_source(
                 doc,
                 capability=request["capability"],
                 interval=request.get("interval"),
                 source=request["source"],
             )
-            rows = read_snapshot(batch_root, batch_pin, batch_cells)
+            rows = read_snapshot(batch_root, batch_pin, batch_cells, research_catalog_cutoff=cutoff)
             if rosters is not None:
                 _check_terms_rows(
                     rows,
@@ -403,9 +620,18 @@ def execute(
         for batch, batch_cells, batch_root in pending:
             if providers is None:
                 names = {request["provider"], *sources.get("trading-calendar", [])}
-                providers = discover_export_providers(names, provider_settings=settings)
+                providers = (
+                    research_request.providers
+                    if research_request is not None
+                    else discover_export_providers(names, provider_settings=settings)
+                )
             batch_root.mkdir(parents=True, exist_ok=True)
             _check_chain(lib.root, (batch_root / "export").relative_to(lib.root), must_exist=False)
+            export_research = (
+                _stage_fixed_catalog(research_request, batch_root / "export")
+                if research_request is not None
+                else None
+            )
             with acquisition_observer(record_acquisition):
                 manifest = export_window(
                     request["provider"],
@@ -419,6 +645,7 @@ def execute(
                     interval=request.get("interval"),
                     lake_dir=batch_root / "export",
                     instrument_kind=request.get("instrument_kind"),
+                    research_request=export_research,
                     contract_binding=(
                         ContractBinding(
                             by_product_day={
@@ -463,15 +690,26 @@ def execute(
                 request["source"],
                 request["source"],
             )
-            batch_pin = publish_snapshot(batch_root, [item], batch_cells, cutover=cut, parent=None)
-            rows = read_snapshot(batch_root, batch_pin, batch_cells)
+            batch_pin = publish_snapshot(
+                batch_root,
+                [item],
+                batch_cells,
+                cutover=cut,
+                parent=None,
+                research_catalog_cutoff=cutoff,
+            )
+            rows = read_snapshot(batch_root, batch_pin, batch_cells, research_catalog_cutoff=cutoff)
             if rosters is not None:
                 _check_terms_rows(
                     rows,
                     {c.day: rosters[c.day] for c in batch_cells},
                     request["catalog_binding"]["product"],
                 )
-            items.extend(_exports(batch_root, _read_verified_manifest(batch_root, batch_pin)))
+            batch_doc = _read_verified_manifest(batch_root, batch_pin)
+            if cutoff is not None:
+                assert research_request is not None
+                _check_research_batch(batch_doc, research_request, cutoff)
+            items.extend(_exports(batch_root, batch_doc))
         last_day = max(c.day for c in scope if c.day is not None)
         cutover = Cutover(
             request["market"],
@@ -490,6 +728,7 @@ def execute(
             cutover=cutover,
             source=request["source"],
             parent=parent,
+            research_catalog_cutoff=cutoff,
         )
-        read_snapshot(reg.root, reg.pin, scope)
+        read_snapshot(reg.root, reg.pin, scope, research_catalog_cutoff=cutoff)
         return {"pin": reg.pin, "missing": []}

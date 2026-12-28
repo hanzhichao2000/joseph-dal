@@ -59,7 +59,7 @@ class PhysicalMemberProof:
     day: date
     product: str
     symbol: str
-    listing_date: date
+    listing_date: date | None
     maturity_date: date
     multiplier: float
     tick_size: float
@@ -69,6 +69,8 @@ class PhysicalMemberProof:
     revision_id: str
     content_digest: str
     field_clocks: Mapping[str, datetime]
+    research_membership: bool = False
+    decision_cutoff: datetime | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "field_clocks", MappingProxyType(dict(self.field_clocks)))
@@ -94,24 +96,29 @@ def _date(value: Any) -> date:
 
 
 def _proof(
-    demand: PhysicalMemberDemand, row: Mapping[str, Any], source: str, revision: str, digest: str
+    demand: PhysicalMemberDemand,
+    row: Mapping[str, Any],
+    source: str,
+    revision: str,
+    digest: str,
+    *,
+    research: bool = False,
 ) -> PhysicalMemberProof:
-    validate_trading_row(row, demand.day, terms=False)
+    validate_trading_row(row, demand.day, terms=False, research_membership=research)
     if (
         row.get("product") != demand.product
         or _canonical_contract_symbol(row["symbol"], demand.product) != demand.symbol
     ):
         raise ValueError("physical member identity mismatch")
     known_at = _clock(row.get("known_at"), "known_at", demand.cutoff)
-    effective = _clocked_fields(dict(row), demand.cutoff, _FIELDS)
-    clocks = {
-        name: _clock(effective["availability"][name], name, demand.cutoff) for name in _FIELDS
-    }
+    fields = tuple(name for name in _FIELDS if name != "listing_date" or row.get(name) is not None)
+    effective = _clocked_fields(dict(row), demand.cutoff, fields)
+    clocks = {name: _clock(effective["availability"][name], name, demand.cutoff) for name in fields}
     return PhysicalMemberProof(
         demand.day,
         demand.product,
         demand.symbol,
-        _date(row["listing_date"]),
+        _date(row["listing_date"]) if row.get("listing_date") is not None else None,
         _date(row["maturity_date"]),
         float(row["multiplier"]),
         float(row["tick_size"]),
@@ -121,6 +128,8 @@ def _proof(
         revision,
         digest,
         clocks,
+        research,
+        demand.cutoff,
     )
 
 
@@ -182,14 +191,35 @@ def verify_physical_members(
     needed = frozenset(CoverageCell(_CATALOG, d.day, d.product) for d in demands)
     if not needed <= role.covered:
         raise AdmissionError("physical member catalog cell outside manifest scope")
-    rows: list[tuple[Any, str, str]] = []
+    rows: list[tuple[Any, str, str, datetime | None]] = []
     try:
         with contract_binding_scope(None):
             if role.kind == "snapshot":
-                snapshot_rows, _, _ = _snapshot_inputs(
-                    role.lake_pin.root, role.lake_pin.digest, role.covered
-                )
-                rows = [(row, role.lake_pin.digest, role.lake_pin.digest) for row in snapshot_rows]
+                if request.research_catalog_cutoff is not None:
+                    for cutoff in {d.cutoff for d in demands}:
+                        wanted = frozenset(
+                            CoverageCell(_CATALOG, d.day, d.product)
+                            for d in demands
+                            if d.cutoff == cutoff
+                        )
+                        snapshot_rows, _, _ = _snapshot_inputs(
+                            role.lake_pin.root,
+                            role.lake_pin.digest,
+                            wanted,
+                            research_catalog_cutoff=cutoff,
+                        )
+                        rows.extend(
+                            (row, role.lake_pin.digest, role.lake_pin.digest, cutoff)
+                            for row in snapshot_rows
+                        )
+                else:
+                    snapshot_rows, _, _ = _snapshot_inputs(
+                        role.lake_pin.root, role.lake_pin.digest, role.covered
+                    )
+                    rows = [
+                        (row, role.lake_pin.digest, role.lake_pin.digest, None)
+                        for row in snapshot_rows
+                    ]
             else:
                 registration = request.providers[sources[_CATALOG][0]]
                 receipt_name = getattr(registration.provider, "receipt_name", "receipt.json")
@@ -197,17 +227,43 @@ def verify_physical_members(
                     record = RevisionRecord.model_validate(record_json)
                     revision = admit_receipt_file(Path(root), receipt_name, record)
                     revision._verify_files()
-                    for cell, _, row in _decode_scoped(
-                        registration.provider, revision, _CATALOG, scope
-                    ):
-                        if cell not in scope:
-                            raise ValueError("catalog row outside fixed scope")
-                        rows.append((row, record.revision_id, record.content_digest))
+                    from joseph_dal.row_registration import is_research_catalog_provider
+
+                    if is_research_catalog_provider(registration.provider):
+                        for cutoff in {d.cutoff for d in demands}:
+                            wanted = (
+                                frozenset(
+                                    CoverageCell(_CATALOG, d.day, d.product)
+                                    for d in demands
+                                    if d.cutoff == cutoff
+                                )
+                                & scope
+                            )
+                            if not wanted:
+                                continue
+                            events = registration.provider.iter_research_catalog(
+                                revision, cells=wanted, cutoff=cutoff
+                            )
+                            for cell, _, row in events:
+                                if cell not in wanted:
+                                    raise ValueError("catalog row outside fixed scope")
+                                rows.append(
+                                    (row, record.revision_id, record.content_digest, cutoff)
+                                )
+                    else:
+                        for cell, _, row in _decode_scoped(
+                            registration.provider, revision, _CATALOG, scope
+                        ):
+                            if cell not in scope:
+                                raise ValueError("catalog row outside fixed scope")
+                            rows.append((row, record.revision_id, record.content_digest, None))
         proofs = {}
         binding: dict[tuple[str, date], list[str]] = {}
         for demand, key in zip(demands, keys, strict=True):
             candidates = []
-            for row, revision_id, digest in rows:
+            for row, revision_id, digest, research_cutoff in rows:
+                if research_cutoff is not None and research_cutoff != demand.cutoff:
+                    continue
                 if not isinstance(row, Mapping) or row.get("product") != demand.product:
                     continue
                 if _date(row.get("day")) != demand.day:
@@ -217,13 +273,13 @@ def verify_physical_members(
                     isinstance(symbol, str)
                     and _canonical_contract_symbol(symbol, demand.product) == demand.symbol
                 ):
-                    candidates.append((row, revision_id, digest))
+                    candidates.append((row, revision_id, digest, research_cutoff is not None))
             if len(candidates) != 1:
                 raise ValueError(
                     f"physical member {demand.symbol} on {demand.day} missing or duplicated"
                 )
-            row, revision_id, digest = candidates[0]
-            proofs[key] = _proof(demand, row, role.source, revision_id, digest)
+            row, revision_id, digest, research = candidates[0]
+            proofs[key] = _proof(demand, row, role.source, revision_id, digest, research=research)
             binding.setdefault((demand.product, demand.day), []).append(demand.symbol)
         return proofs, ContractBinding({k: tuple(dict.fromkeys(v)) for k, v in binding.items()})
     except (DalHostError, ValueError, TypeError, KeyError, OSError) as exc:
