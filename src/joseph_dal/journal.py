@@ -15,15 +15,17 @@ JSON-safe records in append order. An unresolved asked event is evidence only:
 opening the journal never sends requests, and callers must recompute gaps from
 admitted revision coverage, not from journal entries.
 
-Each append locks the journal across processes, fsyncs the file and its parent
-directory before returning. A truncated or invalid journal fails closed; repair
-and interpretation of ambiguous writes are operator responsibilities. This
-requires a filesystem with working advisory locks and fsync semantics.
+Each append locks the journal across processes and fsyncs the file before
+returning; on POSIX it also fsyncs the parent directory. On Windows the parent
+directory fsync is skipped because Windows cannot fsync a directory handle
+(NTFS journals the file write itself), so the parent-entry durability guarantee
+is weaker there than on POSIX. A truncated or invalid journal fails closed;
+repair and interpretation of ambiguous writes are operator responsibilities.
+This requires a filesystem with working advisory locks and fsync semantics.
 """
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from collections.abc import Iterable, Iterator, Mapping
@@ -32,6 +34,7 @@ from datetime import date
 from pathlib import Path
 from typing import IO, Any, Protocol, runtime_checkable
 
+from joseph_dal._locks import LOCK_EX, LOCK_UN, flock, sync_directory
 from joseph_dal.coverage import CoverageCell
 
 _AUTH_SOURCE_KINDS = frozenset({"explicit", "file", "environment"})
@@ -143,11 +146,11 @@ class RequestJournal:
     @contextmanager
     def _locked(self) -> Iterator[IO[bytes]]:
         with self.path.open("a+b") as file:
-            fcntl.flock(file.fileno(), fcntl.LOCK_EX)
+            flock(file.fileno(), LOCK_EX)
             try:
                 yield file
             finally:
-                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+                flock(file.fileno(), LOCK_UN)
 
     @staticmethod
     def _read(file: IO[bytes]) -> list[dict[str, Any]]:
@@ -225,11 +228,7 @@ class RequestJournal:
         file.write((json.dumps(event, separators=(",", ":")) + "\n").encode())
         file.flush()
         os.fsync(file.fileno())
-        directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(self.path.parent)
 
     def asked(
         self,

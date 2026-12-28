@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import copy
-import fcntl
 import json
 import os
 import re
+import sys
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from joseph_api import RevisionRecord
 
+from joseph_dal._locks import LOCK_EX, flock
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.export import _demand_from_json
@@ -547,7 +548,8 @@ def _reset_after_fork() -> None:
     _PURE_CACHE.clear()
 
 
-os.register_at_fork(after_in_child=_reset_after_fork)
+if sys.platform != "win32":
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def _pure_cache_key(
@@ -764,7 +766,7 @@ def publish_snapshot(
     root = root.resolve(strict=True)
     scope = frozenset(demand)
     with _inside(root, root / ".publish.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        flock(lock, LOCK_EX)
         if current_snapshot(root) != parent:
             raise ValueError("stale parent snapshot, replan publication")
         doc = {

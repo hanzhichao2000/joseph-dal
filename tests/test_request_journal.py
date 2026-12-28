@@ -403,3 +403,16 @@ def test_journal_rejects_invalid_interval_on_write_and_read(tmp_path, capability
     path.write_text(json.dumps(record) + "\n")
     with pytest.raises(ValueError, match="interval"):
         journal.events()
+
+
+def test_file_lock_reports_contention_without_blocking(tmp_path):
+    from joseph_dal._locks import LOCK_EX, LOCK_NB, LOCK_UN, flock
+
+    path = tmp_path / "lock"
+    with path.open("a+b") as first, path.open("a+b") as second:
+        flock(first, LOCK_EX)
+        with pytest.raises(BlockingIOError):
+            flock(second, LOCK_EX | LOCK_NB)
+        flock(first, LOCK_UN)
+        flock(second, LOCK_EX | LOCK_NB)
+        flock(second, LOCK_UN)
