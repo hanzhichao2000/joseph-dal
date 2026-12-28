@@ -302,6 +302,8 @@ def _verify_registration(
     source: str | None,
     acquisition_origin: str,
     imported_at: str | None,
+    research_catalog_cutoff: datetime | None = None,
+    _integrity_only: bool = False,
 ) -> Registration:
     pin = _pin(pin)
     if acquisition_origin not in ACQUISITION_ORIGINS:
@@ -344,9 +346,24 @@ def _verify_registration(
     for cell in scope:
         if cell.capability_id != capability or cell.interval != interval or cell.day is None:
             raise ValueError("scope cell does not match leaf capability or interval")
-    rows = read_snapshot(leaf_root, pin, scope)
-    if not rows or any(row.get("data_provider") != exact_source for row in rows):
-        raise ValueError("snapshot rows disagree with the leaf source")
+    from joseph_dal.lake_snapshot import (
+        _is_research_catalog_snapshot,
+        _snapshot_inputs,
+        _verify_research_snapshot_scope,
+    )
+
+    if _integrity_only and _is_research_catalog_snapshot(leaf_root, pin):
+        clocks, _ = _verify_research_snapshot_scope(leaf_root, pin)
+        if set(clocks) != scope:
+            raise ValueError("research snapshot lacks complete catalog clocks")
+    else:
+        rows, clocks, empty = _snapshot_inputs(
+            leaf_root, pin, scope, research_catalog_cutoff=research_catalog_cutoff
+        )
+        if (not rows and (empty != scope or set(clocks) != scope)) or any(
+            row.get("data_provider") != exact_source for row in rows
+        ):
+            raise ValueError("snapshot rows disagree with the leaf source")
     days = sorted(cell.day for cell in scope if cell.day is not None)
     return Registration(
         root=leaf_root,
@@ -602,6 +619,7 @@ class LakeLibrary:
         source: str | None = None,
         acquisition_origin: str = NATIVE_DOWNLOAD,
         parent: str | None = _CURRENT,
+        research_catalog_cutoff: datetime | None = None,
     ) -> Registration:
         """Publish and register one single-source snapshot inside the root writer lock.
 
@@ -620,6 +638,7 @@ class LakeLibrary:
                 source=source,
                 acquisition_origin=acquisition_origin,
                 parent=parent,
+                research_catalog_cutoff=research_catalog_cutoff,
             )
 
     def _publish_locked(
@@ -634,6 +653,7 @@ class LakeLibrary:
         source: str | None = None,
         acquisition_origin: str = NATIVE_DOWNLOAD,
         parent: str | None = _CURRENT,
+        research_catalog_cutoff: datetime | None = None,
     ) -> Registration:
         """Publish while the caller holds this library's writer lock."""
         items = list(exports)
@@ -668,12 +688,23 @@ class LakeLibrary:
         chosen_parent = current_snapshot(leaf_root) if parent is _CURRENT else parent
         if chosen_parent is not None:
             _pin(chosen_parent)
+            parent_doc = _read_verified_manifest(leaf_root, chosen_parent)
+            parent_scope = _scope_from_json(parent_doc["scope"])
+            if not parent_scope <= scope:
+                raise ValueError("publication must preserve parent scope")
+            read_snapshot(
+                leaf_root,
+                chosen_parent,
+                parent_scope,
+                research_catalog_cutoff=research_catalog_cutoff,
+            )
         pin = publish_snapshot(
             leaf_root,
             items,
             scope,
             cutover=cutover,
             parent=chosen_parent,
+            research_catalog_cutoff=research_catalog_cutoff,
         )
         reg = _verify_registration(
             self.root,
@@ -685,6 +716,7 @@ class LakeLibrary:
             source=exact_source,
             acquisition_origin=acquisition_origin,
             imported_at=None,
+            research_catalog_cutoff=research_catalog_cutoff,
         )
         stored = self._write_record(reg)
         self._record_index_unlocked(stored)
@@ -700,6 +732,7 @@ class LakeLibrary:
         source: str | None = None,
         pin: str | None = None,
         acquisition_origin: str = LEGACY_IMPORT,
+        research_catalog_cutoff: datetime | None = None,
     ) -> Registration:
         """Verify and register an existing single-source leaf without altering it."""
         raw_leaf = Path(leaf)
@@ -730,6 +763,7 @@ class LakeLibrary:
                 source=source,
                 acquisition_origin=acquisition_origin,
                 imported_at=None,
+                research_catalog_cutoff=research_catalog_cutoff,
             )
             stored = self._write_record(reg)
             self._record_index_unlocked(stored)
@@ -769,6 +803,7 @@ class LakeLibrary:
                 source=record["source"],
                 acquisition_origin=record["acquisition_origin"],
                 imported_at=record["imported_at"],
+                _integrity_only=True,
             )
             if reg.to_record() != record:
                 raise ValueError(f"registration record disagrees with manifest {path}")

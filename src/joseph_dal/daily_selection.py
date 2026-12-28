@@ -38,10 +38,31 @@ def _metadata_clocks_valid(row: dict[str, Any], cutoff: datetime) -> bool:
     if not isinstance(clocks, dict):
         return False
     for field in ("symbol", "product", "listing_date", "maturity_date"):
+        if field == "listing_date" and row.get(field) is None and field in row.get("missing", ()):
+            continue
         clock = clocks.get(field)
         if not isinstance(clock, datetime) or clock.utcoffset() is None or clock > cutoff:
             return False
     return True
+
+
+def is_research_catalog(result: PreflightResult, cell: CoverageCell) -> bool:
+    from joseph_dal.row_registration import is_research_catalog_provider
+    from joseph_dal.row_store import CATALOG_MEMBERS_PATH
+
+    covering = [item for item in result.revisions if cell in item.scope]
+    return (
+        len(covering) == 1
+        and is_research_catalog_provider(covering[0].provider)
+        and any(f.path == CATALOG_MEMBERS_PATH for f in covering[0].revision.record.files)
+    )
+
+
+def _active_on(row: Mapping[str, Any], day: date | None) -> bool:
+    if day is None:
+        return False
+    listing = row["listing_date"]
+    return bool((listing is None or listing <= day) and day <= row["maturity_date"])
 
 
 def daily_catalog(
@@ -55,6 +76,7 @@ def daily_catalog(
         or not is_canonical_product_name(cell.symbol)
     ):
         raise ValueError("expected session product catalog")
+    research = is_research_catalog(result, cell)
     rows, identities = admitted_catalog(result, cell, cutoff)
     if json.loads(identities[0])["schema_version"] != CONTRACT_CATALOG_V2.schema_version:
         raise ValueError("expected v2 catalog")
@@ -71,10 +93,18 @@ def daily_catalog(
             or row.get("day", cell.day) != cell.day
             or not _visible(row.get("known_at"), cutoff)
             or not _metadata_clocks_valid(row, cutoff)
-            or type(row["listing_date"]) is not date
+            or (
+                type(row["listing_date"]) is not date
+                and not (
+                    research
+                    and row["listing_date"] is None
+                    and "listing_date" in row.get("missing", ())
+                )
+            )
             or type(row["maturity_date"]) is not date
-            or row["listing_date"] > row["maturity_date"]
-            or missing_required_fields(CONTRACT_CATALOG_V2, row)
+            or (row["listing_date"] is not None and row["listing_date"] > row["maturity_date"])
+            or set(missing_required_fields(CONTRACT_CATALOG_V2, row))
+            - ({"listing_date"} if research else set())
         ):
             raise ValueError("invalid daily catalog membership")
     return rows, identities
@@ -136,7 +166,7 @@ class DailyBars:
         self._roster = frozenset(
             CoverageCell("future-bar", cell.day, row["symbol"])
             for row in rows
-            if row["listing_date"] <= cell.day <= row["maturity_date"]
+            if _active_on(row, cell.day)
         )
         self._facts: dict[CoverageCell, DailyFact] = {}
         self._lock = Lock()
@@ -341,7 +371,7 @@ class DailyPlan:
             roster = frozenset(
                 CoverageCell("future-bar", product.day, row["symbol"])
                 for row in rows
-                if row["listing_date"] <= product.day <= row["maturity_date"]
+                if _active_on(row, product.day)
             )
             if not roster or cells - roster - {product}:
                 raise ValueError("daily demand outside admitted catalog")

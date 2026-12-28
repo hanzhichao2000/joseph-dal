@@ -217,6 +217,35 @@ def contract_binding_scope(
         _CURRENT_BINDING.reset(token)
 
 
+def _require_fixed_catalog(
+    read_policy: str,
+    pins: tuple[Path, ...],
+    manifest: Mapping[str, Any] | None,
+    lake: LakeChecks | None,
+    cells: frozenset[CoverageCell],
+    capability: str,
+) -> None:
+    """Reject strict replay unless a catalog pin covers the exact product-day cells."""
+    from joseph_dal.futures_schema import _BINDING_CATALOG_CAPABILITY
+    from joseph_dal.preflight import GapError, _cells
+
+    if read_policy != "strict_local" or pins or manifest is not None:
+        return
+    pin = lake.pins.get(_BINDING_CATALOG_CAPABILITY) if lake is not None else None
+    if pin is not None and cells <= pin.scope:
+        return
+    raise GapError(
+        cells,
+        payload={
+            "type": "catalog_binding_gap",
+            "reason": "strict_local catalog binding requires covering catalog pins or a replay manifest",
+            "target_capability_id": capability,
+            "catalog_capability_id": _BINDING_CATALOG_CAPABILITY,
+            "catalog_cells": _cells(cells),
+        },
+    )
+
+
 def _resolve_catalog_binding(
     *,
     request: AdmissionRequest,
@@ -249,7 +278,6 @@ def _resolve_catalog_binding(
         _BINDING_CATALOG_CAPABILITY,
         _canonical_contract_symbol,
     )
-    from joseph_dal.preflight import GapError, _cells
 
     session_days = context.session_days
     catalog_pins = revision_paths.get(_BINDING_CATALOG_CAPABILITY, ())
@@ -263,20 +291,12 @@ def _resolve_catalog_binding(
             for product in products
         )
     )
-    if request.read_policy == "strict_local" and not catalog_pins and catalog_manifest is None:
-        catalog_cells = frozenset(
-            CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product) for product, day in pairs_set
-        )
-        raise GapError(
-            catalog_cells,
-            payload={
-                "type": "catalog_binding_gap",
-                "reason": "strict_local catalog binding requires catalog pins or a replay manifest",
-                "target_capability_id": capability,
-                "catalog_capability_id": _BINDING_CATALOG_CAPABILITY,
-                "catalog_cells": _cells(catalog_cells),
-            },
-        )
+    catalog_cells = frozenset(
+        CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product) for product, day in pairs_set
+    )
+    _require_fixed_catalog(
+        request.read_policy, catalog_pins, catalog_manifest, lake, catalog_cells, capability
+    )
     if not session_days:
         raise AdmissionError(
             f"capability {capability!r}: catalog contract binding requires "
@@ -300,10 +320,6 @@ def _resolve_catalog_binding(
             f"capability {capability!r}: configure a {_BINDING_CATALOG_CAPABILITY} source "
             "to resolve contract binding"
         )
-    catalog_cells = frozenset(
-        CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product)
-        for product, day in sorted(pairs_set)
-    )
     effective_cat_manifest: Mapping[str, Any] | None = catalog_manifest
     manifest_narrowed = False
     if catalog_manifest is not None:
@@ -316,7 +332,17 @@ def _resolve_catalog_binding(
         effective_cat_manifest, manifest_narrowed = _narrow_catalog_manifest(
             catalog_manifest, catalog_cells
         )
-    selected_cat, cat_result = select_preflight(
+    from joseph_dal.manifest_replay import fixed_preflight
+
+    runner = (
+        fixed_preflight
+        if lake is not None
+        and _BINDING_CATALOG_CAPABILITY in lake.pins
+        and not catalog_pins
+        and catalog_manifest is None
+        else select_preflight
+    )
+    selected_cat, cat_result = runner(
         catalog_cells,
         list(provider_ids),
         request.providers,

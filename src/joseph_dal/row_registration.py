@@ -62,10 +62,14 @@ class _Export:
         conditional_fields: tuple[str, ...],
         empty: frozenset[CoverageCell],
         completeness: Mapping[CoverageCell, datetime] | None = None,
+        catalog_members: Mapping[CoverageCell, tuple[str, ...]] | None = None,
+        catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] | None = None,
     ) -> None:
         self.conditional_fields = conditional_fields
         self.empty = empty
         self.completeness = completeness or {}
+        self.catalog_members = catalog_members or {}
+        self.catalog_evidence = catalog_evidence or {}
         self.spec, self.schema_version, self.pairs, self.boundary = (
             spec,
             schema_version,
@@ -83,6 +87,8 @@ class _Export:
             conditional_fields=self.conditional_fields,
             empty_cells=self.empty,
             completeness=self.completeness,
+            catalog_members=self.catalog_members,
+            catalog_evidence=self.catalog_evidence,
         )
 
 
@@ -107,13 +113,21 @@ def _fetch(
     optional_pit_fields: tuple[str, ...] = (),
     schema_fields: tuple[str, ...] = (),
     schema_pit_fields: tuple[str, ...] = (),
+    research_members_out: dict[CoverageCell, tuple[str, ...]] | None = None,
+    research_evidence_out: dict[CoverageCell, Mapping[str, Any]] | None = None,
 ) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell], dict[CoverageCell, datetime]]:
     validate_intervals(spec, demand)
     result = spec.fetch(demand)
     completeness: dict[CoverageCell, datetime] = {}
+    catalog_members: Mapping[CoverageCell, tuple[str, ...]] = {}
+    catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] = {}
     if isinstance(result, RowFetchResult):
         rows, empty = result.rows, frozenset(result.covered_empty)
         completeness = dict(result.completeness)
+        catalog_members = result.catalog_members
+        catalog_evidence = result.catalog_evidence
+        if bool(catalog_members) != (result.research_mode is True):
+            raise RowProviderError("catalog members require explicit research mode")
     else:
         rows, empty = result, frozenset()
     pairs = list(iter_cells(spec, rows))
@@ -178,7 +192,9 @@ def _fetch(
         if clock_schema is not None and clock_schema.require_field_clocks:
             fields.update(set(schema_pit_fields) & set(spec.fields))
         if fields:
-            if row.get("availability_basis") == "assumed":
+            if row.get("availability_basis") == "assumed" and not (
+                catalog_members and spec.capability_id == "future-contract-catalog"
+            ):
                 raise RowProviderError("assumed availability cannot support point-in-time fields")
             if (
                 (
@@ -228,7 +244,123 @@ def _fetch(
         raise RowProviderError("invalid catalog completeness evidence")
     if spec.capability_id == "future-contract-catalog" and not empty <= set(completeness):
         raise RowProviderError("catalog completeness evidence missing for covered empty cells")
+    if catalog_members:
+        _validate_catalog_members(spec, demand, pairs, empty, completeness, catalog_members)
+        _validate_catalog_evidence(catalog_members, catalog_evidence, pairs)
+        if research_members_out is None or research_evidence_out is None:
+            raise RowProviderError("research catalog requires pinned replay")
+        research_members_out.update(catalog_members)
+        research_evidence_out.update(catalog_evidence)
+    elif catalog_evidence:
+        raise RowProviderError("catalog evidence requires research members")
     return pairs, empty, completeness
+
+
+def _validate_catalog_members(
+    spec: RowProviderSpec,
+    demand: frozenset[CoverageCell],
+    pairs: list[tuple[CoverageCell, Row]],
+    empty: frozenset[CoverageCell],
+    completeness: Mapping[CoverageCell, datetime],
+    members: Mapping[CoverageCell, tuple[str, ...]],
+) -> None:
+    """Check independent roster evidence at acquisition; it is not yet a replay proof."""
+    from joseph_dal.contract_binding import is_canonical_product_name
+    from joseph_dal.futures_schema import _canonical_contract_symbol, _product_for_symbol
+
+    if (
+        spec.capability_id != "future-contract-catalog"
+        or set(members) != ({cell for cell, _ in pairs} | set(empty))
+        or not set(members) <= (set(demand) & set(completeness))
+    ):
+        raise RowProviderError("catalog members require complete matching product-day coverage")
+    for cell, expected in members.items():
+        if (
+            type(cell.day) is not date
+            or not is_canonical_product_name(cell.symbol)
+            or not isinstance(expected, tuple)
+            or any(not isinstance(symbol, str) for symbol in expected)
+            or len(set(expected)) != len(expected)
+        ):
+            raise RowProviderError("invalid catalog members evidence")
+        actual = []
+        for row_cell, row in pairs:
+            if row_cell != cell:
+                continue
+            symbol = row.get("symbol")
+            if (
+                not isinstance(symbol, str)
+                or row.get("day") != cell.day
+                or row.get("product") != cell.symbol
+            ):
+                raise RowProviderError("catalog member row scope mismatch")
+            actual.append(symbol)
+        try:
+            valid_symbols = all(
+                _product_for_symbol(symbol) == cell.symbol
+                and _canonical_contract_symbol(symbol, cell.symbol) == symbol
+                for symbol in expected
+            )
+        except (TypeError, ValueError, IndexError):
+            valid_symbols = False
+        if (
+            not valid_symbols
+            or len(actual) != len(set(actual))
+            or set(actual) != set(expected)
+            or (not expected) != (cell in empty)
+        ):
+            raise RowProviderError("catalog members do not match rows")
+
+
+def _validate_catalog_evidence(
+    members: Mapping[CoverageCell, tuple[str, ...]],
+    evidence: Mapping[CoverageCell, Mapping[str, Any]],
+    pairs: list[tuple[CoverageCell, Row]],
+) -> None:
+    import re
+
+    if set(members) != set(evidence):
+        raise RowProviderError("catalog evidence must cover the same product-day cells")
+    for cell, item in evidence.items():
+        if not isinstance(item, Mapping) or set(item) != {
+            "source",
+            "receipt_sha256",
+            "contracts",
+            "fetched_at",
+            "availability_convention",
+        }:
+            raise RowProviderError("invalid catalog evidence fields")
+        source, digest, contracts, fetched, convention = (
+            item["source"],
+            item["receipt_sha256"],
+            item["contracts"],
+            item["fetched_at"],
+            item["availability_convention"],
+        )
+        if (
+            not isinstance(source, str)
+            or not source.strip()
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or not isinstance(contracts, tuple)
+            or contracts != tuple(sorted(members[cell]))
+            or not isinstance(convention, str)
+            or not convention.strip()
+            or (
+                fetched is not None
+                and (not isinstance(fetched, datetime) or fetched.utcoffset() != timedelta(0))
+            )
+        ):
+            raise RowProviderError("invalid catalog source evidence")
+        for row_cell, row in pairs:
+            if row_cell == cell and (
+                ("fetched_at" in row and row["fetched_at"] != fetched)
+                or (
+                    "availability_convention" in row
+                    and row["availability_convention"] != convention
+                )
+            ):
+                raise RowProviderError("catalog source evidence conflicts with row provenance")
 
 
 class RowMemorySource:
@@ -396,7 +528,10 @@ def register_row_provider(
         @staticmethod
         def coverage(revision: AdmittedRevision) -> Coverage:
             from joseph_dal.partitioned import read_partition_manifest
+            from joseph_dal.row_store import CATALOG_MEMBERS_PATH
 
+            if any(f.path == CATALOG_MEMBERS_PATH for f in revision.record.files):
+                raise RowProviderError("research catalog requires explicit research replay")
             if revision.record.schema_version != schema_version:
                 return cast(Coverage, previous_offline().coverage(revision))
             return coverage_from_manifest(
@@ -438,7 +573,17 @@ def register_row_provider(
                 )
             return iter_rows(revision, spec=spec, cells=cells)
 
+        @staticmethod
+        def iter_research_catalog(
+            revision: AdmittedRevision, *, cells: frozenset[CoverageCell], cutoff: datetime
+        ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            from joseph_dal.row_store import iter_research_catalog
+
+            return iter_research_catalog(revision, spec=spec, cells=cells, cutoff=cutoff)
+
         def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
+            catalog_members: dict[CoverageCell, tuple[str, ...]] = {}
+            catalog_evidence: dict[CoverageCell, Mapping[str, Any]] = {}
             pairs, empty, completeness = _fetch(
                 spec,
                 gaps,
@@ -446,6 +591,8 @@ def register_row_provider(
                 optional_pit_fields=schema.optional_pit_fields,
                 schema_fields=schema.fields,
                 schema_pit_fields=schema.pit_fields,
+                research_members_out=catalog_members,
+                research_evidence_out=catalog_evidence,
             )
             if not pairs and not empty:
                 return
@@ -497,6 +644,40 @@ def register_row_provider(
                             if completeness
                             else {}
                         ),
+                        **(
+                            {
+                                "catalog_members": [
+                                    [
+                                        cell.day.isoformat() if cell.day else None,
+                                        cell.symbol,
+                                        sorted(symbols),
+                                    ]
+                                    for cell, symbols in sorted(
+                                        catalog_members.items(),
+                                        key=lambda x: (x[0].day, x[0].symbol),
+                                    )
+                                ]
+                            }
+                            if catalog_members
+                            else {}
+                        ),
+                        **(
+                            {
+                                "catalog_evidence": [
+                                    [
+                                        cell.day.isoformat() if cell.day else None,
+                                        cell.symbol,
+                                        dict(item),
+                                    ]
+                                    for cell, item in sorted(
+                                        catalog_evidence.items(),
+                                        key=lambda x: (x[0].day, x[0].symbol),
+                                    )
+                                ]
+                            }
+                            if catalog_evidence
+                            else {}
+                        ),
                         "rows": [
                             [cell.day.isoformat() if cell.day else None, cell.symbol, row]
                             for cell, row in pairs
@@ -517,6 +698,8 @@ def register_row_provider(
                     schema.conditional_fields,
                     empty,
                     completeness,
+                    catalog_members,
+                    catalog_evidence,
                 ),
                 spec.capability_id,
                 None,
@@ -530,3 +713,143 @@ def register_row_provider(
     return discover_batch_providers([module], controlled=controlled, offline_config=offline_config)[
         spec.provider_id
     ]
+
+
+class _VerifiedResearchCatalog:
+    """Internal marker for a cutoff-bound, proof-verifying row reader."""
+
+
+def _research_catalog_reader(provider: Any) -> Any:
+    from joseph_dal.batch import _BatchSource
+
+    return provider.registration.provider if isinstance(provider, _BatchSource) else provider
+
+
+def is_research_catalog_provider(provider: Any) -> bool:
+    actual = _research_catalog_reader(provider)
+    return (
+        isinstance(actual, type) and issubclass(actual, _VerifiedResearchCatalog)
+    ) or isinstance(actual, _VerifiedResearchCatalog)
+
+
+def _research_catalog_registration(
+    registration: BatchProviderRegistration, cutoff: datetime
+) -> BatchProviderRegistration:
+    """Wrap a pinned row catalog with mandatory research evidence verification."""
+    from dataclasses import replace
+
+    original = registration.provider
+    spec = getattr(original, "row_spec", None)
+    if not isinstance(spec, RowProviderSpec) or spec.capability_id != "future-contract-catalog":
+        raise RowProviderError("research replay requires a row catalog provider")
+    if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
+        raise RowProviderError("research replay requires an aware cutoff")
+
+    from joseph_dal.lake_admission import LakeRows
+
+    if isinstance(spec.fetch, LakeRows):
+        from joseph_dal.schemas import default_registry
+
+        updated = replace(spec, fetch=replace(spec.fetch, research_catalog_cutoff=cutoff))
+        rebuilt = register_row_provider(
+            updated,
+            registry=default_registry(),
+            transports=registration.transports,
+            published_only=getattr(original, "published_only", False) is True,
+        )
+        original = rebuilt.provider
+        spec = updated
+    catalog_spec: RowProviderSpec = spec
+
+    class ResearchProvider(original, _VerifiedResearchCatalog):  # type: ignore[valid-type,misc]
+        research_catalog_cutoff = cutoff
+
+        @staticmethod
+        def coverage(revision: AdmittedRevision) -> Coverage:
+            from joseph_dal.row_store import verify_research_catalog_integrity
+
+            coverage = verify_research_catalog_integrity(revision, spec=catalog_spec)
+            visible = frozenset(
+                item.cell for item in coverage.catalog_completeness if item.known_at <= cutoff
+            )
+            return replace(
+                coverage,
+                cells=coverage.cells & visible,
+                catalog_completeness=tuple(
+                    item for item in coverage.catalog_completeness if item.cell in visible
+                ),
+            )
+
+        @staticmethod
+        def iter_events_scoped(
+            revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
+        ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            from joseph_dal.row_store import iter_research_catalog
+
+            if capability != catalog_spec.capability_id:
+                raise RowProviderError("research catalog capability mismatch")
+            return iter_research_catalog(revision, spec=catalog_spec, cells=cells, cutoff=cutoff)
+
+        @staticmethod
+        def iter_events(
+            revision: AdmittedRevision, capability: str
+        ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            from joseph_dal.partitioned import read_partition_manifest
+
+            cells = read_partition_manifest(revision).coverage.cells
+            return ResearchProvider.iter_events_scoped(revision, capability, cells=cells)
+
+    return replace(registration, provider=ResearchProvider)
+
+
+def _research_catalog_provenance(revisions: Iterable[Any]) -> dict[str, Any]:
+    research = [item for item in revisions if is_research_catalog_provider(item.provider)]
+    if not research:
+        return {}
+    return {
+        "research_catalog": {
+            "cutoff": _research_catalog_reader(
+                research[0].provider
+            ).research_catalog_cutoff.isoformat(),
+            "historical_availability": "unknown",
+            "warning": "research clock does not prove historical publication",
+        }
+    }
+
+
+def _prepare_research_request(request: Any) -> Any:
+    from dataclasses import replace
+
+    from joseph_dal.admission import AdmissionError
+
+    cutoff = request.research_catalog_cutoff
+    if cutoff is None:
+        return request
+    if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
+        raise AdmissionError("research catalog cutoff must be timezone-aware")
+    cutoffs = [
+        request.context.cutoff,
+        *(context.cutoff for context in request.capability_contexts.values()),
+    ]
+    cutoffs.extend(demand.cutoff for demand in request.physical_member_demands)
+    if any(value is not None and value < cutoff for value in cutoffs):
+        raise AdmissionError("research catalog cutoff exceeds a consumer cutoff")
+    cap = "future-contract-catalog"
+    if "execution-terms" in request.demands and not request.physical_member_demands:
+        raise AdmissionError("research execution terms require fixed physical member proof")
+    if request.read_policy != "strict_local" or not (
+        cap in request.revisions
+        or cap in request.replay_manifests
+        or cap in request.lake_snapshots
+        or request.manifest is not None
+    ):
+        raise AdmissionError("research catalog requires fixed strict_local replay")
+    ids = request.sources.get(cap, ())
+    if isinstance(ids, (str, bytes)) or len(ids) != 1 or ids[0] not in request.providers:
+        raise AdmissionError("research catalog requires exactly one configured provider")
+    providers = dict(request.providers)
+    try:
+        providers[ids[0]] = _research_catalog_registration(providers[ids[0]], cutoff)
+    except (ValueError, TypeError) as exc:
+        raise AdmissionError(f"invalid research catalog provider: {exc}") from exc
+    return replace(request, providers=providers)

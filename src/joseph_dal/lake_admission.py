@@ -36,11 +36,22 @@ class LakeRows:
 
     root: Path
     pin: str
+    research_catalog_cutoff: datetime | None = None
 
     def __call__(self, cells: frozenset[CoverageCell]) -> RowFetchResult:
         from joseph_dal.lake_snapshot import _snapshot_inputs
 
-        rows, clocks, covered_empty = _snapshot_inputs(self.root, self.pin, cells)
+        rows, clocks, covered_empty = _snapshot_inputs(
+            self.root, self.pin, cells, research_catalog_cutoff=self.research_catalog_cutoff
+        )
+        if self.research_catalog_cutoff is not None:
+            from joseph_dal.lake_snapshot import _research_snapshot_evidence
+
+            evidence = _research_snapshot_evidence(
+                self.root, self.pin, cells, cutoff=self.research_catalog_cutoff
+            )
+            members = {cell: item["contracts"] for cell, item in evidence.items()}
+            return RowFetchResult(rows, covered_empty, clocks, members, True, evidence)
         return RowFetchResult(rows, covered_empty=covered_empty, completeness=clocks)
 
 
@@ -297,7 +308,16 @@ class LakeChecks:
             if result.gaps or not cells or not cells <= pin.scope:
                 raise ValueError("scope mismatch")
             expected: Counter[tuple[CoverageCell, datetime, str]] = Counter()
-            rows, clocks, covered_empty = _snapshot_inputs(pin.root, pin.digest, cells)
+            rows, clocks, covered_empty = _snapshot_inputs(
+                pin.root,
+                pin.digest,
+                cells,
+                research_catalog_cutoff=(
+                    self.request.research_catalog_cutoff
+                    if cap == "future-contract-catalog"
+                    else None
+                ),
+            )
             if cap == "future-contract-catalog" and (
                 set(clocks) != cells
                 or (cutoff is not None and any(at > cutoff for at in clocks.values()))
@@ -316,6 +336,17 @@ class LakeChecks:
                             set(row.get("availability", {})) | set(row.get("field_known_at", {})),
                         )
                 expected[(cell, stamp, _key(row))] += 1
+            expected_evidence = None
+            if (
+                cap == "future-contract-catalog"
+                and self.request.research_catalog_cutoff is not None
+            ):
+                from joseph_dal.lake_snapshot import _research_snapshot_evidence
+
+                expected_evidence = _research_snapshot_evidence(
+                    pin.root, pin.digest, cells, cutoff=self.request.research_catalog_cutoff
+                )
+            actual_evidence: dict[CoverageCell, dict[str, Any]] = {}
             actual: Counter[tuple[CoverageCell, datetime, str]] = Counter()
             verified_scope: set[CoverageCell] = set()
             for item in result.revisions:
@@ -324,12 +355,22 @@ class LakeChecks:
                     if any(cached.get(c) != clocks.get(c) for c in item.scope):
                         raise ValueError("catalog completeness differs from selected lake receipts")
                 item_scope = frozenset(item.scope) & cells & pin.scope
+                if expected_evidence is not None:
+                    from joseph_dal.row_store import _read_research_catalog_evidence
+
+                    _, stored, _ = _read_research_catalog_evidence(item.revision)
+                    for cell in item_scope:
+                        if cell in actual_evidence or cell not in stored:
+                            raise ValueError("ambiguous materialized research source evidence")
+                        actual_evidence[cell] = stored[cell]
                 self._verify_empty_evidence(item, covered_empty, item_scope)
                 verified_scope.update(item_scope)
                 for cell, stamp, row in _decode_scoped(
                     item.provider, item.revision, cap, item.scope
                 ):
                     actual[(cell, stamp, _key(row))] += 1
+            if expected_evidence is not None and actual_evidence != expected_evidence:
+                raise ValueError("materialized research source evidence differs from snapshot")
             if verified_scope != cells:
                 raise ValueError("selected revisions do not cover snapshot scope")
             actual_cells = {key[0] for key in actual}

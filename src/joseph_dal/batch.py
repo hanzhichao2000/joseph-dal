@@ -724,6 +724,16 @@ class _BatchSource:
     def coverage(self, revision: AdmittedRevision) -> Coverage:
         # A revision's coverage is a function of its verified bytes; compute it once per reader.
         key = self.registration.provider_id
+        from joseph_dal.row_registration import (
+            _research_catalog_reader,
+            is_research_catalog_provider,
+        )
+
+        if isinstance(
+            self.registration, BatchProviderRegistration
+        ) and is_research_catalog_provider(self.registration.provider):
+            cutoff = _research_catalog_reader(self.registration.provider).research_catalog_cutoff
+            key += "\0research:" + cutoff.isoformat()
         cached: Coverage | None = revision._coverage_memo.get(key)
         if cached is not None:
             return cached

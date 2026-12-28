@@ -141,6 +141,7 @@ class BundleRole:
     covered: frozenset[CoverageCell]
     kind: str = "receipt"
     lake_pin: Any = None
+    research_catalog: bool = False
 
     def receipt_entry(self) -> dict[str, Any]:
         return {
@@ -308,6 +309,7 @@ def load_bundle_plan(
             )
         entries: list[tuple[str, dict[str, Any], frozenset[CoverageCell]]] = []
         covered: set[CoverageCell] = set()
+        research_catalog = False
         for item in entry["revisions"]:
             if not isinstance(item, Mapping) or any(k not in item for k in _REQUIRED_REF_KEYS):
                 raise AdmissionError(
@@ -345,7 +347,24 @@ def load_bundle_plan(
                     f"manifest role {canonical!r} revision reference digest or identity mismatch"
                 )
             try:
-                value = registration.provider.coverage(admitted)
+                from joseph_dal.row_store import (
+                    CATALOG_MEMBERS_PATH,
+                    verify_research_catalog_integrity,
+                )
+
+                is_research = canonical == "future-contract-catalog" and any(
+                    f.path == CATALOG_MEMBERS_PATH for f in admitted.record.files
+                )
+                if is_research:
+                    from joseph_dal.row_provider import RowProviderSpec
+
+                    spec = getattr(registration.provider, "row_spec", None)
+                    if not isinstance(spec, RowProviderSpec) or spec.capability_id != canonical:
+                        raise ValueError("research receipt requires a row catalog provider")
+                    value = verify_research_catalog_integrity(admitted, spec=spec)
+                    research_catalog = True
+                else:
+                    value = registration.provider.coverage(admitted)
             except Exception as exc:
                 raise AdmissionError(
                     f"manifest role {canonical!r} coverage check failed: {type(exc).__name__}"
@@ -362,7 +381,12 @@ def load_bundle_plan(
             entries.append((str(root_path), json.loads(record.to_json()), scope))
             covered.update(scope)
         roles[canonical] = BundleRole(
-            canonical, source, schema_version, tuple(entries), frozenset(covered)
+            canonical,
+            source,
+            schema_version,
+            tuple(entries),
+            frozenset(covered),
+            research_catalog=research_catalog,
         )
     for raw_capability, raw_cells in request.demands.items():
         demanded = registry.validate(raw_capability) if isinstance(raw_capability, str) else None
@@ -486,12 +510,36 @@ def snapshot_revisions(
     return roots
 
 
+def require_research_terms_proof(
+    request: Any, bundle: BundleManifestPlan | None, lake: Any
+) -> None:
+    """Require explicit member admission when consuming terms in a research bundle."""
+    if bundle is None or "execution-terms" not in request.demands:
+        return
+    role = bundle.roles.get("future-contract-catalog")
+    pin = lake.pins.get("future-contract-catalog")
+    from joseph_dal.admission import AdmissionError
+    from joseph_dal.lake_snapshot import _is_research_catalog_snapshot
+
+    research = (role is not None and role.research_catalog) or (
+        pin is not None and _is_research_catalog_snapshot(pin.root, pin.digest)
+    )
+    if research and (
+        request.research_catalog_cutoff is None or not request.physical_member_demands
+    ):
+        raise AdmissionError("research bundle execution-terms requires explicit member proof")
+
+
 def verify_snapshot_role_scopes(
     request: Any, bundle: BundleManifestPlan, lake: Any, validated_sources: Any
 ) -> None:
     """Verify complete role scope for snapshot pins not already verified by demanded windows."""
     from joseph_dal.admission import AdmissionError
-    from joseph_dal.lake_snapshot import _snapshot_inputs
+    from joseph_dal.lake_snapshot import (
+        _is_research_catalog_snapshot,
+        _snapshot_inputs,
+        _verify_research_snapshot_scope,
+    )
 
     for cap, pin in lake.pins.items():
         if frozenset(lake.seen.get(cap, ())) == pin.scope:
@@ -503,9 +551,14 @@ def verify_snapshot_role_scopes(
         # proves pin content integrity and complete scope, including cells outside demand
         # cutoffs, without copying the verified rows.
         try:
-            _rows, clocks, _covered_empty = _snapshot_inputs(
-                pin.root, pin.digest, pin.scope, scope_only=True
-            )
+            if cap == "future-contract-catalog" and _is_research_catalog_snapshot(
+                pin.root, pin.digest
+            ):
+                clocks, _covered_empty = _verify_research_snapshot_scope(pin.root, pin.digest)
+            else:
+                _rows, clocks, _covered_empty = _snapshot_inputs(
+                    pin.root, pin.digest, pin.scope, scope_only=True
+                )
         except ValueError as exc:
             raise AdmissionError(f"invalid lake snapshot {cap}: {exc}") from exc
         if cap == "future-contract-catalog" and set(clocks) != pin.scope:

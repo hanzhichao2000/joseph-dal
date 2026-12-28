@@ -22,7 +22,12 @@ from joseph_dal._selection import (
     rank_candidates,
 )
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.daily_selection import DailyBars, _metadata_clocks_valid, daily_catalog
+from joseph_dal.daily_selection import (
+    DailyBars,
+    _metadata_clocks_valid,
+    daily_catalog,
+    is_research_catalog,
+)
 from joseph_dal.ranked_futures import PointInTimeWindow, point_in_time_window
 from joseph_dal.universe_filter import (
     DataDemand,
@@ -99,7 +104,7 @@ class SessionExplanation:
 class CandidateExplanation:
     day: date
     contract: str
-    listing_date: date
+    listing_date: date | None
     maturity_date: date
     open_interest: float | None
     volume: float | None
@@ -366,6 +371,9 @@ class FuturesUniverseFilter:
         rows, _ = self._catalog(
             catalog, CoverageCell("future-contract-catalog", previous_day, product), cutoff
         )
+        research = self._daily and is_research_catalog(
+            catalog, CoverageCell("future-contract-catalog", previous_day, product)
+        )
         seen: dict[str, dict[str, Any]] = {}
         cells = set()
         for row in rows:
@@ -377,9 +385,9 @@ class FuturesUniverseFilter:
             if (
                 not isinstance(symbol, str)
                 or not symbol
-                or type(listing) is not date
+                or (type(listing) is not date and not (research and listing is None))
                 or type(maturity) is not date
-                or maturity < listing
+                or (listing is not None and maturity < listing)
                 or not isinstance(known, datetime)
                 or known.utcoffset() is None
                 or known > cutoff
@@ -391,7 +399,9 @@ class FuturesUniverseFilter:
             if physical in seen and seen[physical] != row:
                 raise ValueError("conflicting contract metadata")
             seen[physical] = row
-            if active(listing, maturity, previous_day, day):
+            if (listing is None and maturity >= day) or (
+                listing is not None and active(listing, maturity, previous_day, day)
+            ):
                 cells.add(
                     CoverageCell(
                         "future-bar" if self._daily else "contract-observation",
@@ -470,6 +480,10 @@ class FuturesUniverseFilter:
             )
         except Exception:  # noqa: BLE001 - provider errors must not leak sensitive details
             return error("incomplete admitted evidence")
+        research = self._daily and is_research_catalog(
+            admitted_inputs["catalog"],
+            CoverageCell("future-contract-catalog", previous_day, product),
+        )
         required = _required_fields(marker, config)
         if any(
             not isinstance(row, dict)
@@ -485,7 +499,11 @@ class FuturesUniverseFilter:
             symbol, listing, maturity, known = (
                 row.get(k) for k in ("symbol", "listing_date", "maturity_date", "known_at")
             )
-            if type(listing) is not date or type(maturity) is not date or maturity < listing:
+            if (
+                (type(listing) is not date and not (research and listing is None))
+                or type(maturity) is not date
+                or (listing is not None and maturity < listing)
+            ):
                 return error("missing contract metadata")
             if not isinstance(known, datetime) or known.utcoffset() is None or known > cutoff:
                 return error("late or missing observation")
@@ -497,7 +515,9 @@ class FuturesUniverseFilter:
                     return error("conflicting contract observations")
                 continue
             seen[physical] = row
-            if active(listing, maturity, previous_day, day):
+            if (listing is None and maturity >= day) or (
+                listing is not None and active(listing, maturity, previous_day, day)
+            ):
                 candidates.append(row)
             else:
                 trace.inactive.append(row)

@@ -708,6 +708,10 @@ class RowFetchResult:
     covered_empty: frozenset[CoverageCell] = frozenset()
     # future-contract-catalog only: aware time at which each fetched cell's enumeration was complete.
     completeness: Mapping[CoverageCell, datetime] = field(default_factory=dict)
+    # Independent source-side roster, keyed by catalog product and session.
+    catalog_members: Mapping[CoverageCell, tuple[str, ...]] = field(default_factory=dict)
+    research_mode: bool = False
+    catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] = field(default_factory=dict)
 
 
 FetchRows = Callable[[frozenset[CoverageCell]], Iterable[Row] | RowFetchResult]
@@ -1206,7 +1210,12 @@ def validate_security_status(
 
 
 def check_missing(
-    spec: RowProviderSpec, cell: CoverageCell, row: Row, *, conditional_fields: tuple[str, ...] = ()
+    spec: RowProviderSpec,
+    cell: CoverageCell,
+    row: Row,
+    *,
+    conditional_fields: tuple[str, ...] = (),
+    research_membership: bool = False,
 ) -> tuple[str, ...]:
     """Return the row's missing diagnostic; refuse an absent field the diagnostic does not name.
 
@@ -1221,7 +1230,12 @@ def check_missing(
     ):
         from joseph_dal.futures_schema import validate_trading_row
 
-        validate_trading_row(row, cell.day, terms=spec.capability_id == "execution-terms")
+        validate_trading_row(
+            row,
+            cell.day,
+            terms=spec.capability_id == "execution-terms",
+            research_membership=research_membership,
+        )
     if spec.capability_id == "corporate-action":
         for name in ("event_id", "event_type"):
             if not isinstance(row.get(name), str) or not row[name].strip():

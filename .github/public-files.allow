@@ -136,6 +136,7 @@ tests/test_capability_ids.py
 tests/test_capability_retired_and_projection.py
 tests/test_catalog_coverage_complete.py
 tests/test_catalog_empty_proof.py
+tests/test_catalog_members_evidence.py
 tests/test_cli.py
 tests/test_cnequity_acquisition.py
 tests/test_cnequity_coverage.py
@@ -188,7 +189,11 @@ tests/test_index_constituents.py
 tests/test_index_daily_merge.py
 tests/test_ingest_cli.py
 tests/test_lake_admission.py
+tests/test_lake_daily_research.py
 tests/test_lake_local.py
+tests/test_lake_research_library.py
+tests/test_lake_research_sessions.py
+tests/test_lake_research_terms.py
 tests/test_lake_reader.py
 tests/test_lake_snapshot.py
 tests/test_legacy_adapter.py

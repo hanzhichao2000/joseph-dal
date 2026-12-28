@@ -1069,7 +1069,16 @@ def _preflight(
                         domain = {key for key in row_dict if isinstance(key, str)} | set(
                             missing_names
                         )
+                    from joseph_dal.row_registration import is_research_catalog_provider
+
                     for field_name in missing_required_fields(field_schema, row_dict, domain):
+                        if (
+                            field_name == "listing_date"
+                            and is_research_catalog_provider(provider)
+                            and row_dict.get("listing_date") is None
+                            and "listing_date" in missing_names
+                        ):
+                            continue
                         missing_by_key.setdefault((cell, contract), set()).add(field_name)
             finally:
                 close = getattr(events, "close", None)

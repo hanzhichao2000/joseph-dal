@@ -208,6 +208,10 @@ planner compares days or execution reuses a batch. An explicitly covered empty
 catalog produces an empty roster; unknown coverage remains a gap. An empty roster
 alone does not establish pre-listing status or fill an execution-terms day. Strict-local
 may materialize this fixed catalog locally but never invokes a live provider.
+To use a research catalog snapshot, explicitly set `"research_mode": true` in
+`catalog_binding`. Each product-day cutoff then governs both fixed, offline
+admission passes; the clock remains a research assumption rather than historical
+publication evidence. Omitting this option retains strict historical admission.
 Existing terms plans without the binding must be replanned. Catalog identity
 validation checks consistency with the admitted product and exchange; it does
 not independently establish historical listing status.
@@ -230,3 +234,22 @@ to their original UTC acquisition times, such as `{ "revision-id":
 "2024-01-02T10:00:00+00:00" }`. Missing, conflicting or non-UTC evidence fails
 closed. The file may be supplied before the run or updated by the producer during
 export; it is read after each export. Verified checkpoints retain their timestamps.
+
+Research catalog registration and cumulative backfill require an explicit aware
+`research_catalog_cutoff`. Pass it to `LakeLibrary.register_leaf` or
+`LakeLibrary.publish`; registration accepts a zero-row scope only when every
+cell has a verified empty roster and completeness clock. Discovery returns
+registered pins but does not authorize research reads: pass the cutoff again to
+`read_snapshot` or the pinned offline admission request. Index rebuild verifies
+research evidence at the recorded export clocks without granting access.
+
+For a research catalog backfill, set the ISO timestamp in the request as
+`research_catalog_cutoff`, and pass the same pinned `AdmissionRequest` as the
+`research_request` keyword to both `backfill.plan` and `backfill.execute`. The
+request must use strict-local catalog and calendar revisions, cover the planned
+cells, and use a matching decision cutoff; other admission options are rejected.
+The plan binds fixed receipts, source settings and demand, and each staged batch
+is verified against them before reuse. Supply the original UTC acquisition log;
+no acquisition time is synthesized. Each requested date must be a trading day in
+the pinned calendar. Publication preserves the complete parent scope and rejects
+a stale parent. Ordinary calls retain their existing defaults.

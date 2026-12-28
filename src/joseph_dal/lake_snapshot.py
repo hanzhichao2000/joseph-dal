@@ -103,6 +103,12 @@ def _stage(root: Path, item: LakeExport, scope: frozenset[CoverageCell]) -> dict
             "interval",
         )
     }
+    research = doc.get("research_catalog_cutoff")
+    if research is not None:
+        clock = datetime.fromisoformat(research)
+        if clock.utcoffset() is None or doc["capability"] != "future-contract-catalog":
+            raise ValueError("invalid research export convention")
+        out["research_catalog_cutoff"] = research
     base = _inside(root, Path(doc["effective_location"]))
     times = {}
     objects = _inside(root, root / "objects")
@@ -183,6 +189,8 @@ def _rows(
     scope: frozenset[CoverageCell],
     evidence: dict[tuple[str, CoverageCell], datetime | None],
     empty: dict[CoverageCell, set[str]],
+    research_catalog_cutoff: datetime | None = None,
+    research_requested: frozenset[CoverageCell] | None = None,
 ) -> Iterable[tuple[CoverageCell, datetime, dict[str, Any]]]:
     doc = copy.deepcopy(batch["manifest"])
     zone = ZoneInfo(batch["timezone"])
@@ -231,6 +239,31 @@ def _rows(
                 )
                 clocks = catalog_clocks(revision_obj)
             rev_scope = frozenset(_demand_from_json(rev["scope"]))
+            if revision_obj is not None and doc.get("research_catalog_cutoff") is not None:
+                from joseph_dal.row_store import _read_research_catalog_evidence
+
+                _, source_evidence, _ = _read_research_catalog_evidence(revision_obj)
+                selected = rev_scope & (research_requested or frozenset())
+                if selected and research_catalog_cutoff is not None:
+                    from joseph_dal.file_reader import _registration
+                    from joseph_dal.row_store import iter_research_catalog
+
+                    registration = _registration(
+                        doc["provider"], revision_obj.record, revision_obj, list(rev_scope)
+                    )
+                    list(
+                        iter_research_catalog(
+                            revision_obj,
+                            spec=registration.provider.row_spec,
+                            cells=selected,
+                            cutoff=research_catalog_cutoff,
+                        )
+                    )
+                if any(
+                    cell not in source_evidence or source_evidence[cell]["fetched_at"] != when
+                    for cell in rev_scope
+                ):
+                    raise ValueError("research source acquisition time missing or inconsistent")
             if revision_obj is not None:
                 for empty_cell in read_partition_manifest(revision_obj).empty_cells:
                     if empty_cell not in clocks or empty_cell not in rev_scope:
@@ -248,7 +281,15 @@ def _rows(
                     evidence[key] = clocks.get(cell)
     if set(revisions) != {c for chunk in doc["chunks"] for c in _demand_from_json(chunk["demand"])}:
         raise ValueError("revision scope mismatch")
-    stream = open_export(doc)
+    research = doc.get("research_catalog_cutoff") is not None
+    if research and research_catalog_cutoff is None:
+        raise ValueError("research snapshot requires an explicit cutoff")
+    if not research and research_catalog_cutoff is not None:
+        raise ValueError("research snapshots cannot mix ordinary exports")
+    # Validate the complete retained export at its recorded cutoff.  The requested
+    # cells were independently verified above at the consumer's decision cutoff.
+    stream_cutoff = datetime.fromisoformat(doc["research_catalog_cutoff"]) if research else None
+    stream = open_export(doc, research_catalog_cutoff=stream_cutoff)
     seen = set()
     try:
         while (event := stream.peek()) is not None:
@@ -273,7 +314,7 @@ def _rows(
                     raise ValueError("ambiguous minute opening observation")
                 event = bar.astimezone(UTC)
             if policy.capability_id != "trading-calendar" and (
-                row.get("availability_basis") == "assumed"
+                (row.get("availability_basis") == "assumed" and not research)
                 or not row.get("known_at")
                 or datetime.fromisoformat(str(row["known_at"])).utcoffset() is None
             ):
@@ -298,7 +339,12 @@ def _rows(
 
 
 def _select(
-    root: Path, doc: dict[str, Any], requested: frozenset[CoverageCell]
+    root: Path,
+    doc: dict[str, Any],
+    requested: frozenset[CoverageCell],
+    *,
+    research_catalog_cutoff: datetime | None = None,
+    _research_integrity_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     evidence: dict[tuple[str, CoverageCell], datetime | None] = {}
     completeness: dict[CoverageCell, datetime] = {}
@@ -319,7 +365,26 @@ def _select(
     for batch in doc["batches"]:
         chunks = batch["manifest"]["chunks"]
         source = chunks[0]["source"]
-        for cell, event, row in _rows(root, batch, policy, scope, evidence, empty):
+        batch_cutoff: datetime | None
+        if _research_integrity_only:
+            raw_cutoff = batch["manifest"].get("research_catalog_cutoff")
+            if not isinstance(raw_cutoff, str):
+                raise ValueError("research snapshot batch lacks recorded export cutoff")
+            batch_cutoff = datetime.fromisoformat(raw_cutoff)
+            if batch_cutoff.utcoffset() is None:
+                raise ValueError("research snapshot export cutoff must be timezone-aware")
+        else:
+            batch_cutoff = research_catalog_cutoff
+        for cell, event, row in _rows(
+            root,
+            batch,
+            policy,
+            scope,
+            evidence,
+            empty,
+            batch_cutoff,
+            frozenset() if _research_integrity_only else requested,
+        ):
             coords = candidates.setdefault(cell, {}).setdefault(source, {})
             # A second daily publication for a symbol is not a second bar.
             key = (event, str(row.get("symbol")))
@@ -372,6 +437,16 @@ def _load(root: Path, pin: str) -> dict[str, Any]:
     return doc
 
 
+def _is_research_catalog_snapshot(root: Path, pin: str) -> bool:
+    """Identify a pinned research catalog for integrity-only bundle checks."""
+    doc = _load(root.resolve(), pin)
+    if doc["cutover"]["capability_id"] != "future-contract-catalog":
+        return False
+    return any(
+        batch["manifest"].get("research_catalog_cutoff") is not None for batch in doc["batches"]
+    )
+
+
 def snapshot_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str, ...], int | None]:
     """Discover the pinned row declaration. Full admission occurs on every read."""
     root = root.resolve()
@@ -414,8 +489,14 @@ def _layout(root: Path, doc: dict[str, Any]) -> tuple[str, ...]:
     return layouts.pop()
 
 
-def read_snapshot(root: Path, pin: str, demand: Iterable[CoverageCell]) -> list[dict[str, Any]]:
-    return snapshot_inputs(root, pin, demand)[0]
+def read_snapshot(
+    root: Path,
+    pin: str,
+    demand: Iterable[CoverageCell],
+    *,
+    research_catalog_cutoff: datetime | None = None,
+) -> list[dict[str, Any]]:
+    return _snapshot_inputs(root, pin, demand, research_catalog_cutoff=research_catalog_cutoff)[0]
 
 
 @dataclass(frozen=True)
@@ -553,13 +634,18 @@ def _cache_snapshot(key: tuple[Path, str, str, str], entry: _PureSnapshot) -> No
 
 
 def _snapshot_inputs(
-    root: Path, pin: str, demand: Iterable[CoverageCell], *, scope_only: bool = False
+    root: Path,
+    pin: str,
+    demand: Iterable[CoverageCell],
+    *,
+    scope_only: bool = False,
+    research_catalog_cutoff: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     root = root.resolve()
     requested = frozenset(demand)
     try:
         key = _pure_cache_key(root, pin, requested)
-        cached = _cached_snapshot(key)
+        cached = _cached_snapshot(key) if research_catalog_cutoff is None else None
         if cached is not None:
             return cached.project(requested, scope_only)
         manifest_path = _inside(root, root / f"{_pin(pin)}.json")
@@ -569,22 +655,93 @@ def _snapshot_inputs(
         if not requested or not requested <= scope or key is None:
             raise ValueError("unsupported snapshot or request outside scope")
         identities = _snapshot_identities(root, pin, doc)
-        rows, clocks, empty = _select(root, doc, scope)
+        if research_catalog_cutoff is None:
+            rows, clocks, empty = _select(root, doc, scope)
+        else:
+            rows, clocks, empty = _select(
+                root, doc, requested, research_catalog_cutoff=research_catalog_cutoff
+            )
         if (
             _snapshot_identities(root, pin, doc) != identities
             or _identity(manifest_path) != manifest
         ):
             raise ValueError("snapshot files changed while loading")
+        if research_catalog_cutoff is not None:
+            return ([] if scope_only else [_isolate_payload(row) for row in rows], clocks, empty)
         positions: dict[CoverageCell, list[int]] = {}
         for index, row in enumerate(rows):
             positions.setdefault(snapshot_cell(key[2], row), []).append(index)
         # File signatures include st_size. Directory signatures omit size and timestamps.
         input_bytes = sum(sig[3] for _, sig in identities if len(sig) > 3)
         entry = _PureSnapshot(rows, clocks, empty, scope, identities, positions, input_bytes)
-        _cache_snapshot(key, entry)
+        if research_catalog_cutoff is None:
+            _cache_snapshot(key, entry)
         return entry.project(requested, scope_only)
     except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise ValueError(f"invalid snapshot {pin} for {_cells(requested)[:3]}: {exc}") from exc
+
+
+def _verify_research_snapshot_scope(
+    root: Path, pin: str
+) -> tuple[dict[CoverageCell, datetime], frozenset[CoverageCell]]:
+    """Verify every retained batch at its recorded export cutoff without authorizing consumption."""
+    root = root.resolve()
+    try:
+        manifest_path = _inside(root, root / f"{_pin(pin)}.json")
+        identity = _identity(manifest_path)
+        doc = _load(root, pin)
+        scope = _demand_from_json(doc["scope"])
+        if not scope:
+            raise ValueError("research snapshot scope is empty")
+        before = _snapshot_identities(root, pin, doc)
+        _, clocks, empty = _select(root, doc, scope, _research_integrity_only=True)
+        if _snapshot_identities(root, pin, doc) != before or _identity(manifest_path) != identity:
+            raise ValueError("snapshot files changed while verifying scope")
+        return clocks, empty
+    except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError) as exc:
+        raise ValueError(f"invalid research snapshot {pin}: {exc}") from exc
+
+
+def _research_snapshot_evidence(
+    root: Path, pin: str, demand: Iterable[CoverageCell], *, cutoff: datetime
+) -> dict[CoverageCell, dict[str, Any]]:
+    """Project source evidence from pinned revision files, never from selected rows."""
+    from joseph_dal.row_store import _read_research_catalog_evidence
+
+    root = root.resolve()
+    cells = frozenset(demand)
+    _snapshot_inputs(root, pin, cells, research_catalog_cutoff=cutoff)
+    doc = _load(root, pin)
+    policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
+    result: dict[CoverageCell, dict[str, Any]] = {}
+    for batch in doc["batches"]:
+        for chunk in batch["manifest"]["chunks"]:
+            for rev in chunk["revisions"]:
+                scope = frozenset(_demand_from_json(rev["scope"])) & cells
+                selected = {
+                    cell
+                    for cell in scope
+                    if chunk["source"]
+                    == (
+                        policy.history
+                        if cell.day is not None and cell.day <= policy.day
+                        else policy.increment
+                    )
+                }
+                if not selected:
+                    continue
+                record = RevisionRecord.model_validate(rev["record"])
+                revision = admit_receipt_file(
+                    _inside(root, root / rev["root"]), "receipt.json", record
+                )
+                _, evidence, _ = _read_research_catalog_evidence(revision)
+                for cell in selected:
+                    if cell in result or cell not in evidence:
+                        raise ValueError("ambiguous research snapshot source evidence")
+                    result[cell] = evidence[cell]
+    if set(result) != set(cells):
+        raise ValueError("research snapshot source evidence is incomplete")
+    return result
 
 
 def snapshot_inputs(
@@ -602,6 +759,7 @@ def publish_snapshot(
     *,
     cutover: Cutover,
     parent: str | None,
+    research_catalog_cutoff: datetime | None = None,
 ) -> str:
     root = root.resolve(strict=True)
     scope = frozenset(demand)
@@ -616,7 +774,7 @@ def publish_snapshot(
             "scope": _cells(scope),
             "batches": [_stage(root, item, scope) for item in exports],
         }
-        _select(root, doc, scope)
+        _select(root, doc, scope, research_catalog_cutoff=research_catalog_cutoff)
         raw = _json(doc)
         pin = _digest(raw)
         path = _inside(root, root / f"{pin}.json")

@@ -34,6 +34,7 @@ from joseph_dal.capability_ids import retired_replacement
 from joseph_dal.contract_binding import (
     ContractBinding,
     ManifestRef,
+    _require_fixed_catalog,
     _resolve_catalog_binding,
     check_manifest_pin,
     is_canonical_product_name,
@@ -73,6 +74,7 @@ from joseph_dal.row_provider import (
     CapabilityDescriptorRegistry,
     ProviderPolicyFlags,
 )
+from joseph_dal.row_registration import _prepare_research_request, _research_catalog_provenance
 from joseph_dal.schemas import (
     collect_capability_declarations,
     default_capability_registry,
@@ -227,6 +229,7 @@ class AdmissionRequest:
     manifest: ManifestRef | None = None
     lake_snapshots: Mapping[str, LakePin] = field(default_factory=dict)
     physical_member_demands: tuple[PhysicalMemberDemand, ...] = ()
+    research_catalog_cutoff: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.manifest is not None:
@@ -651,6 +654,7 @@ class AdmittedWindow:
         )
         if self.lake_snapshot:
             provenance["lake_snapshot"] = self.lake_snapshot
+        provenance.update(_research_catalog_provenance(result.revisions))
         if len(selections) > 1:
             provenance["providers"] = [candidate.provider_id for candidate, _ in selections]
         selector = _selector_metadata(self.context)
@@ -2038,6 +2042,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     """Admit grouped capability demands through one validation sequence."""
     if not isinstance(request, AdmissionRequest):
         raise TypeError("admission requires an AdmissionRequest")
+    request = _prepare_research_request(request)
     declared = _declared_ids(request)
     registry = default_capability_registry(declared=declared)
     if not isinstance(request.demands, Mapping) or not request.demands:
@@ -2081,6 +2086,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     member_proofs, member_binding = prepare_member_proofs(request, bundle, validated_sources)
     lake = m.bundle_lake_checks(request, bundle, registry, validated_sources, LakeChecks)
     request = lake.request
+    m.require_research_terms_proof(request, bundle, lake)
     revision_raw: dict[str, Any] = {}
     for capability, value in request.revisions.items():
         canonical = registry.validate(capability)
@@ -2503,17 +2509,9 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         wanted_for_gap = frozenset(
             CoverageCell(_BINDING_CATALOG_CAPABILITY, day, product) for product, day in pairs
         )
-        if request.read_policy == "strict_local" and not cat_pins and cat_manifest is None:
-            raise GapError(
-                wanted_for_gap,
-                payload={
-                    "type": "catalog_binding_gap",
-                    "reason": "strict_local catalog binding requires catalog pins or a replay manifest",
-                    "target_capability_id": capability,
-                    "catalog_capability_id": _BINDING_CATALOG_CAPABILITY,
-                    "catalog_cells": _cells(wanted_for_gap),
-                },
-            )
+        _require_fixed_catalog(
+            request.read_policy, cat_pins, cat_manifest, lake, wanted_for_gap, capability
+        )
         if not context.session_days:
             raise AdmissionError(
                 f"capability {capability!r}: product contract binding requires "
@@ -2595,7 +2593,9 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         primary_provider = provider_ids[0]
         primary_flags = effective_flags[capability, primary_provider]
         corporate = active_corporate[capability, primary_provider]
-        fixed_decl = m.declared_fixed(request.providers, provider_ids)
+        fixed_decl = m.declared_fixed(request.providers, provider_ids) or (
+            request.research_catalog_cutoff is not None and capability in lake.pins
+        )
         runner = (
             m.fixed_preflight if bundle is not None or fixed_decl or pinned else select_preflight
         )
