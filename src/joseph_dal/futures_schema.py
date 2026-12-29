@@ -17,6 +17,7 @@ from joseph_dal.schemas import (
     CONTRACT_CATALOG_V2,
     EXECUTION_TERMS,
     FUTURES_V2_SCHEMAS,
+    INTRADAY_OPEN_FIELDS,
     MARGIN_FIELDS,
 )
 
@@ -212,7 +213,7 @@ def validate_trading_row(
         raise RowProviderError(f"{owner}: invalid day or {first}/{last}") from None
     for name in _numeric_validation_fields(terms=terms):
         value = row.get(name)
-        if value is None and name in MARGIN_FIELDS:
+        if value is None and terms and name in EXECUTION_TERMS.optional_fields:
             continue
         if (
             not isinstance(value, (int, float))
@@ -319,4 +320,13 @@ def trading_inputs(
         if len(eligible) != 1:
             raise ValueError(f"{owner}: expected one eligible row, got {len(eligible)} {reasons}")
         result.update({name: eligible[0][name] for name in fields})
+        if schema is EXECUTION_TERMS:
+            selected = eligible[0]
+            for name in INTRADAY_OPEN_FIELDS:
+                if selected.get(name) is None or any(
+                    name in (selected.get(k) or ()) for k in ("missing", "_dal_missing")
+                ):
+                    continue
+                _clocked_fields(dict(selected), cutoff, (name,))
+                result[name] = selected[name]
     return result

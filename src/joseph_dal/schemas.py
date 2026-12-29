@@ -243,18 +243,20 @@ MARGIN_FIELDS = (
     "hedge_margin_rate_long",
     "hedge_margin_rate_short",
 )
+INTRADAY_OPEN_FIELDS = ("intraday_open_rate", "intraday_open_fixed_per_lot")
 _TERMS_FIELDS = (
     "effective_from",
     "effective_to",
     *(name for name in EXECUTION_COSTS.fields if name != "multiplier"),
     *MARGIN_FIELDS,
+    *INTRADAY_OPEN_FIELDS,
 )
 EXECUTION_TERMS = CapabilitySchema(
     capability_id="execution-terms",
     schema_version="1",
     fields=_TERMS_FIELDS,
     pit_fields=_TERMS_FIELDS,
-    optional_fields=MARGIN_FIELDS,
+    optional_fields=(*MARGIN_FIELDS, *INTRADAY_OPEN_FIELDS),
     require_field_clocks=True,
 )
 FUTURES_V2_SCHEMAS = (CONTRACT_DAY_V2, CONTRACT_CATALOG_V2, EXECUTION_TERMS)

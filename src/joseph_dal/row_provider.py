@@ -1366,6 +1366,16 @@ def missing_required_fields(
 
 def normalize_row(spec: RowProviderSpec | CapabilitySchema, row: Row) -> Row:
     """Normalize supported values before either storage or memory admission."""
+    if spec.capability_id == "execution-terms":
+        from joseph_dal.schemas import INTRADAY_OPEN_FIELDS
+
+        # Providers using the registry projection before the optional pair existed
+        # can omit both keys. Explicit nulls still require a missing diagnostic.
+        if not any(name in row for name in INTRADAY_OPEN_FIELDS):
+            absent = [name for name in INTRADAY_OPEN_FIELDS if name in spec.fields]
+            missing = row.get(MISSING_KEY, ())
+            if absent and isinstance(missing, (tuple, list)) and not set(absent).issubset(missing):
+                return {**row, MISSING_KEY: [*missing, *absent]}
     if spec.capability_id == "corporate-action":
         result = dict(row)
         for name in ("publication_date", "record_date", "ex_date", "payment_date"):

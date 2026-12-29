@@ -1249,3 +1249,10 @@ can coexist. Historical revisions are replayed only from explicit pins.
 The receipt binds the supplied field names. A cached revision is reusable only
 when it contains every requested field. Older revisions use their Parquet
 column names for this check.
+
+### Intraday opening terms
+
+`execution-terms` accepts optional `intraday_open_rate` (fraction of notional)
+and `intraday_open_fixed_per_lot` (currency per lot). Each has its own visibility
+clock. A provider may omit both from its projection. Providers declaring them
+must report unavailable values in `missing`. Zero is a value. No fee is inferred.
