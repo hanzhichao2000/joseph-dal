@@ -157,6 +157,26 @@ for item in found:
   are rejected before writes and never followed on reads. Readers holding an
   old pin keep reproducing the old snapshot after `CURRENT` advances.
 
+Explicit rebuilds use `backend="auto"` by default. With one compatible installed
+native plugin they use its verifier, otherwise they use Python. Absence is silent.
+A failed compatibility probe or multiple candidates produce a RuntimeWarning
+before Python verification. Force `backend="python"` to skip discovery entirely,
+or `backend="native"` to require the plugin. The CLI accepts the same choices
+with `--backend`. The result remains an integer (CLI JSON field `indexed`).
+Automatic index recovery, incremental writes and reads do not probe plugins.
+Once selected, executor startup, verification and worker failures propagate
+without a second attempt. A native verifier may use the ordinary decoder for
+unsupported partitions.
+
+Install only trusted plugins. A single entry point named `native` in group
+`joseph_dal_lake.rebuild` must expose a factory accepting API version 1. It
+checks compatibility before receiving data and returns two callables. The
+first accepts the worker count and creates an isolated executor supporting
+the concurrent.futures context and submit protocol, including one-worker
+and interactive use. The second verifies a library root and registration path
+and returns a complete Registration with the same semantics as Python.
+The host controls enumeration, ordering, writer exclusion and publication.
+
 For a large explicit rebuild, pass `--workers 12` to `rebuild-index` or use
 `lib.rebuild_index(workers=12)`. Choose 1–32 according to available cores and
 memory. The default is 1, including automatic recovery. With multiple workers,

@@ -2025,7 +2025,7 @@ def test_legacy_host_publish_register_and_rebuild(tmp_path, monkeypatch):
         )
         == reg
     )
-    assert lib.rebuild_index() == 1
+    assert lib.rebuild_index(backend="python") == 1
     assert lib.discover(current_only=True) == [reg]
     assert read_snapshot(leaf, reg.pin, scope)[0]["close"] == 10 + D1.day
 
@@ -2084,7 +2084,7 @@ def test_reader_type_error_is_not_retried(reader_library, monkeypatch):
 
     monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", broken)
     with pytest.raises(TypeError, match="reader failure"):
-        reader_library.rebuild_index()
+        reader_library.rebuild_index(backend="python")
     assert calls == [False]
 
 
@@ -2106,7 +2106,7 @@ def test_cold_rebuild_verifies_rows_without_populating_replay_cache(tmp_path, mo
         return select(*args, **kwargs)
 
     monkeypatch.setattr(lake_snapshot, "_select", track)
-    assert lib.rebuild_index() == 1
+    assert lib.rebuild_index(backend="python") == 1
     assert calls == [scope]
     assert not lake_snapshot._PURE_CACHE
     rows = read_snapshot(leaf, reg.pin, scope)
@@ -2135,7 +2135,7 @@ def test_rebuild_rejects_wrong_row_source_and_preserves_index(tmp_path, monkeypa
 
     monkeypatch.setattr(lake_snapshot, "_select", wrong_source)
     with pytest.raises(ValueError, match="rows disagree"):
-        lib.rebuild_index()
+        lib.rebuild_index(backend="python")
     assert lib.discover() == [reg]
 
 
@@ -2245,6 +2245,127 @@ def test_parallel_worker_crash_does_not_publish(two_leaf_library, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(library, "_verify_registration_file", _crash_verifier)
         with pytest.raises(BrokenProcessPool):
-            lib.rebuild_index(workers=2)
+            lib.rebuild_index(workers=2, backend="python")
     assert not lib.index_path.exists()
     assert lib.rebuild_index(workers=2) == 2
+
+
+def _rebuild_plugins(monkeypatch, *plugins):
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    def discover(*, group, name):
+        assert (group, name) == ("joseph_dal_lake.rebuild", "native")
+        return [SimpleNamespace(load=lambda p=plugin: p) for plugin in plugins]
+
+    monkeypatch.setattr(metadata, "entry_points", discover)
+
+
+def test_backend_selection_and_python_bypass(two_leaf_library, monkeypatch, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from joseph_dal_lake.library import _verify_registration_file
+
+    lib = two_leaf_library
+    expected = lib.discover()
+    calls = []
+
+    def plugin(version):
+        assert version == 1
+
+        def pool(n):
+            calls.append(n)
+            return ThreadPoolExecutor(n)
+
+        return pool, _verify_registration_file
+
+    _rebuild_plugins(monkeypatch, plugin)
+    assert lib.rebuild_index() == 2
+    assert main([str(lib.root), "rebuild-index", "--backend", "native", "--workers", "2"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"indexed": 2}
+    assert calls == [1, 2]
+    assert lib.discover() == expected
+
+    from importlib import metadata
+
+    monkeypatch.setattr(metadata, "entry_points", lambda **kw: pytest.fail("unexpected discovery"))
+    assert lib.rebuild_index(backend="python") == 2
+    lib.index_path.unlink()
+    assert lib.discover() == expected
+    with pytest.raises(ValueError, match="backend"):
+        lib.rebuild_index(backend="other")
+    with pytest.raises(SystemExit):
+        main([str(lib.root), "rebuild-index", "--backend", "other"])
+
+
+def test_rebuild_missing_backend(tmp_path, monkeypatch):
+    import warnings
+
+    _rebuild_plugins(monkeypatch)
+    lib = LakeLibrary(tmp_path)
+    with pytest.raises(RuntimeError, match="not installed"):
+        lib.rebuild_index(backend="native")
+    assert not lib.index_path.exists()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert lib.rebuild_index() == 0
+
+
+@pytest.mark.parametrize("kind", ["abi", "duplicate", "import", "invalid"])
+def test_incompatible_backend_before_collection(two_leaf_library, monkeypatch, kind):
+    def plugin(version):
+        if kind == "import":
+            raise ImportError("missing extension")
+        if kind == "invalid":
+            return None, None
+        raise RuntimeError("incompatible verifier")
+
+    _rebuild_plugins(monkeypatch, *([plugin] * (2 if kind == "duplicate" else 1)))
+    lib = two_leaf_library
+    lib.index_path.unlink()
+    with pytest.raises(RuntimeError, match="unavailable"):
+        lib.rebuild_index(backend="native")
+    assert not lib.index_path.exists()
+    with pytest.warns(RuntimeWarning, match="using Python"):
+        assert lib.rebuild_index() == 2
+
+
+def test_rebuild_probe_redacts_plugin_details(tmp_path, monkeypatch):
+    import traceback
+
+    def fail(*args, **kwargs):
+        raise OSError("private-plugin-detail")
+
+    from importlib import metadata
+
+    for stage in ("discovery", "probe"):
+        if stage == "discovery":
+            monkeypatch.setattr(metadata, "entry_points", fail)
+        else:
+            _rebuild_plugins(monkeypatch, fail)
+        lib = LakeLibrary(tmp_path / stage)
+        with pytest.raises(RuntimeError, match="compatibility check failed") as error:
+            lib.rebuild_index(backend="native")
+        assert "private-plugin-detail" not in "".join(traceback.format_exception(error.value))
+        with pytest.warns(RuntimeWarning, match="using Python") as caught:
+            assert lib.rebuild_index() == 0
+        assert all("private-plugin-detail" not in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize("stage", ["executor", "verify"])
+def test_no_fallback_after_backend_selection(two_leaf_library, monkeypatch, stage):
+    from concurrent.futures import ThreadPoolExecutor
+
+    lib = two_leaf_library
+    before = lib.index_path.read_bytes()
+
+    def fail(*args):
+        raise RuntimeError("failed after selection")
+
+    pool = fail if stage == "executor" else ThreadPoolExecutor
+    _rebuild_plugins(monkeypatch, lambda version: (pool, fail))
+    with pytest.raises(RuntimeError, match="failed after selection"):
+        lib.rebuild_index()
+    assert lib.index_path.read_bytes() == before
+    with lib.writer_lock():
+        pass
