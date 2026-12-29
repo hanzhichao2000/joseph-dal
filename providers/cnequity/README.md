@@ -17,6 +17,9 @@ These labels and the live lake daily date are assumptions. The row sources
 mark `availability_basis` as `assumed`, omit `known_at` and declare no
 point-in-time fields. Their source identities isolate prior cached rows.
 
+Legacy daily terms convert the verified per-unit dividend to a float once,
+after dividing the announced per-ten-unit cash amount by ten in decimal arithmetic.
+
 Legacy daily and calendar decoders also mark replay labels as assumed. The historical
 daily `known_at` value is retained for compatibility only. Explicit cutoff reads
 reject those assumptions without modifying the original receipts.

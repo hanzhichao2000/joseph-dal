@@ -215,7 +215,7 @@ def _normalize_source(
             key = (day, symbol)
             if key in terms:
                 raise ValueError("conflicting daily terms")
-            terms[key] = {"dividend": float(cash * 10) / 10, "payment": payment}
+            terms[key] = {"dividend": float(cash), "payment": payment}
     for evidence in inventories.values():
         for item in evidence["conversions"]:
             ratio = item["split"]

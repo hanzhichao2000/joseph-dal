@@ -310,3 +310,19 @@ def test_retired_publishers_refuse_before_reading_source(tmp_path):
     with pytest.raises(ValueError, match="cnequity_calendar_rows with trading-calendar"):
         publish_calendar_revision(tmp_path, destination, start=day, end=day)
     assert not destination.exists()
+
+
+def test_dividend_uses_verified_per_unit_cash(evidence, tmp_path: Path) -> None:
+    _, notices, _, inventory = evidence
+    page = notices / "000001.html"
+    page.write_text(page.read_text().replace("派现金1元", "派现金0.35元"))
+    with pytest.raises(ValueError, match="action inventory differs"):
+        _validated_source(evidence, tmp_path / "conflict")
+
+    data = json.loads(inventory.read_text())
+    data["symbols"]["SSE.000001"]["events"][0]["cash"] = "0.035"
+    inventory.write_text(json.dumps(data))
+    _, _, terms = _validated_source(evidence, tmp_path / "verified")
+    dividend = terms[date(2030, 1, 8), "SSE.000001"]["dividend"]
+    assert dividend == 0.035
+    assert 4 * dividend == 0.14
