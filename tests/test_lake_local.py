@@ -1993,6 +1993,101 @@ def test_terms_backfill_resumes_verified_bound_batch(tmp_path, monkeypatch):
     } == {"CFFEX.IF2401", "CFFEX.IF2402"}
 
 
+def test_legacy_host_publish_register_and_rebuild(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot
+
+    original = lake_snapshot._snapshot_inputs
+
+    def legacy(root, pin, demand, *, scope_only=False, research_catalog_cutoff=None):
+        return original(
+            root,
+            pin,
+            demand,
+            scope_only=scope_only,
+            research_catalog_cutoff=research_catalog_cutoff,
+        )
+
+    monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", legacy)
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha/CN/SSE/spot-bar"
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish(
+        "alpha", "CN", "SSE", [make_batch(leaf, "a", [D1])], scope, cutover=policy([D1])
+    )
+    assert current_snapshot(leaf) == reg.pin
+    assert (
+        lib.register_leaf(
+            leaf,
+            source_family="alpha",
+            market="CN",
+            exchange="SSE",
+            acquisition_origin=NATIVE_DOWNLOAD,
+        )
+        == reg
+    )
+    assert lib.rebuild_index() == 1
+    assert lib.discover(current_only=True) == [reg]
+    assert read_snapshot(leaf, reg.pin, scope)[0]["close"] == 10 + D1.day
+
+
+@pytest.fixture
+def reader_library(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha/CN/SSE/spot-bar"
+    lib.publish(
+        "alpha",
+        "CN",
+        "SSE",
+        [make_batch(leaf, "a", [D1])],
+        demand_for("spot-bar", [D1]),
+        cutover=policy([D1]),
+    )
+    return lib
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_incompatible_reader_rejected_before_current_changes(reader_library, monkeypatch, existing):
+    from joseph_dal import lake_snapshot
+
+    lib = reader_library
+    before = lib.discover()
+    family = "alpha" if existing else "fresh"
+    leaf = lib.root / family / "CN/SSE/spot-bar"
+    batch = make_batch(leaf, "next", [D1, D2])
+    pin = current_snapshot(leaf)
+
+    def incompatible(root, pin, demand, *, scope_only=False):
+        pytest.fail("incompatible reader was called")
+
+    monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", incompatible)
+    with pytest.raises(TypeError, match="research_catalog_cutoff"):
+        lib.publish(
+            family,
+            "CN",
+            "SSE",
+            [batch],
+            demand_for("spot-bar", [D1, D2]),
+            cutover=policy([D1, D2]),
+        )
+    assert current_snapshot(leaf) == pin
+    assert lib.discover() == before
+
+
+def test_reader_type_error_is_not_retried(reader_library, monkeypatch):
+    from joseph_dal import lake_snapshot
+
+    calls = []
+
+    def broken(root, pin, demand, *, research_catalog_cutoff=None, populate_cache=True):
+        calls.append(populate_cache)
+        raise TypeError("reader failure")
+
+    monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", broken)
+    with pytest.raises(TypeError, match="reader failure"):
+        reader_library.rebuild_index()
+    assert calls == [False]
+
+
 def test_cold_rebuild_verifies_rows_without_populating_replay_cache(tmp_path, monkeypatch):
     from joseph_dal import lake_snapshot
 
