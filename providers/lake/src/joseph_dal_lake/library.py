@@ -10,11 +10,14 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import warnings
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Executor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
+from importlib import metadata
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
@@ -439,6 +442,42 @@ def _verify_registration_file(root: Path, path: Path) -> Registration:
     return reg
 
 
+# Version 1 supplies an isolated executor factory and a per-file verifier.
+# The host retains registration enumeration, ordering, locking and publication.
+_RebuildBackend = tuple[Callable[[int], Executor], Callable[[Path, Path], Registration]]
+
+
+def _resolve_rebuild_backend(backend: str) -> _RebuildBackend | None:
+    if backend == "python":
+        return None
+    if backend not in ("auto", "native"):
+        raise ValueError("backend must be auto, native or python")
+    plugins = metadata.entry_points(group="joseph_dal_lake.rebuild", name="native")
+    if not plugins:
+        if backend == "auto":
+            return None
+        raise RuntimeError("native rebuild backend is not installed")
+    try:
+        if len(plugins) != 1:
+            raise RuntimeError("multiple native rebuild backends installed")
+        plugin = next(iter(plugins)).load()
+        pool, verify = plugin(1)
+        if not callable(pool) or not callable(verify):
+            raise TypeError("invalid rebuild backend")
+        return pool, verify
+    except (ImportError, OSError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        # Only discovery and compatibility probing can fall back. No paths or
+        # data are passed to the plugin until after this handler has exited.
+        if backend == "native":
+            raise RuntimeError(f"native rebuild backend unavailable: {exc}") from exc
+        warnings.warn(
+            f"native rebuild backend unavailable: {exc}; using Python",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return None
+
+
 class LakeLibrary:
     """Manage one local lake root with a nonblocking root lock and rebuildable index."""
 
@@ -824,17 +863,22 @@ class LakeLibrary:
             self._record_index_unlocked(stored)
             return stored
 
-    def rebuild_index(self, *, workers: int = 1) -> int:
-        """Verify pins in up to `workers` processes before publishing the index."""
+    def rebuild_index(self, *, workers: int = 1, backend: str = "auto") -> int:
+        """Verify pins using auto, native or python before publishing the index."""
         if type(workers) is not int or not 1 <= workers <= 32:
             raise ValueError("workers must be an integer from 1 to 32")
+        selected = _resolve_rebuild_backend(backend)
         with self.writer_lock():
-            return self._rebuild_index_unlocked(workers=workers)
+            return self._rebuild_index_unlocked(workers=workers, selected=selected)
 
-    def _collect_verified_registrations(self, workers: int) -> list[Registration]:
+    def _collect_verified_registrations(
+        self, workers: int, selected: _RebuildBackend | None = None
+    ) -> list[Registration]:
         self._ensure_meta()
         paths = sorted(self.registrations_dir.rglob("*.json"))
-        if workers == 1 or len(paths) < 2:
+        if not paths:
+            return []
+        if selected is None and (workers == 1 or len(paths) < 2):
             return [_verify_registration_file(self.root, path) for path in paths]
 
         from collections import deque
@@ -843,15 +887,22 @@ class LakeLibrary:
 
         # Spawn without inheriting the writer lock or SQLite connections. Ordered
         # results preserve registration order. Join workers before opening SQLite.
-        with ProcessPoolExecutor(
-            max_workers=min(workers, len(paths)), mp_context=get_context("spawn")
-        ) as pool:
+        count = min(workers, len(paths))
+        if selected is None:
+            executor: Executor = ProcessPoolExecutor(
+                max_workers=count, mp_context=get_context("spawn")
+            )
+            verify = _verify_registration_file
+        else:
+            create_executor, verify = selected
+            executor = create_executor(count)
+        with executor as pool:
             # Bound queued work even on Python versions without map(buffersize).
             pending: deque[Future[Registration]] = deque()
             verified = []
             try:
                 for path in paths:
-                    pending.append(pool.submit(_verify_registration_file, self.root, path))
+                    pending.append(pool.submit(verify, self.root, path))
                     if len(pending) >= 4 * workers:
                         verified.append(pending.popleft().result())
                 verified.extend(job.result() for job in pending)
@@ -860,9 +911,11 @@ class LakeLibrary:
                     job.cancel()
             return verified
 
-    def _rebuild_index_unlocked(self, *, workers: int = 1) -> int:
+    def _rebuild_index_unlocked(
+        self, *, workers: int = 1, selected: _RebuildBackend | None = None
+    ) -> int:
         self._ensure_meta()
-        verified = self._collect_verified_registrations(workers)
+        verified = self._collect_verified_registrations(workers, selected)
         self._check_base_paths()
 
         def populate(conn: sqlite3.Connection, *, fresh: bool) -> None:
@@ -1189,6 +1242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_rebuild = sub.add_parser("rebuild-index", help="rebuild the SQLite index from registrations")
 
+    p_rebuild.add_argument("--backend", choices=("auto", "native", "python"), default="auto")
     p_rebuild.add_argument("--workers", type=int, default=1, help="verification processes (1-32)")
     p_disc = sub.add_parser("discover", help="discover registered snapshots")
     p_disc.add_argument("--market", default=None)
@@ -1228,7 +1282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(result, sort_keys=True))
         return 0
     if args.command == "rebuild-index":
-        result: Any = {"indexed": lib.rebuild_index(workers=args.workers)}
+        result: Any = {"indexed": lib.rebuild_index(workers=args.workers, backend=args.backend)}
     elif args.command == "register-leaf":
         reg = lib.register_leaf(
             args.leaf,
