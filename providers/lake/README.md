@@ -145,7 +145,10 @@ for item in found:
   interval match the pinned manifest cutover. Writers update a healthy index
   in short upsert transactions; a rebuild commits schema, rows, `user_version`
   and completion marker in one transaction (`rebuild_index()` rebuilds
-  explicitly). Symlinks in metadata, registration, index, lock or leaf paths
+  explicitly). Rebuild still verifies all registered snapshots, including
+  historical pins. On a cold rebuild, verification consumes the decoded rows
+  directly without warming the replay cache. Budget for a cold first read
+  after recovery. Symlinks in metadata, registration, index, lock or leaf paths
   are rejected before writes and never followed on reads. Readers holding an
   old pin keep reproducing the old snapshot after `CURRENT` advances.
 

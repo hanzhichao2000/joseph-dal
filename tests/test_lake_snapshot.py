@@ -548,6 +548,17 @@ def test_pure_cache_full_scope_reads_select_once(tmp_path, inputs, monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("scope_only", [True, False])
+def test_no_cache_population_for_subset(tmp_path, inputs, monkeypatch, scope_only):
+    pin = publish(tmp_path, inputs)
+    calls = track_select(monkeypatch)
+    subset = frozenset({next(iter(DEMAND))})
+    _snapshot_inputs(tmp_path, pin, subset, scope_only=scope_only, populate_cache=False)
+    read_snapshot(tmp_path, pin, DEMAND)
+    read_snapshot(tmp_path, pin, DEMAND)
+    assert len(calls) == 2
+
+
 def test_pure_cache_hit_skips_manifest_load(tmp_path, inputs, monkeypatch):
     pin = publish(tmp_path, inputs)
     loads = track_load(monkeypatch)

@@ -352,13 +352,21 @@ def _verify_registration(
         _verify_research_snapshot_scope,
     )
 
-    if _integrity_only and _is_research_catalog_snapshot(leaf_root, pin):
+    if (
+        _integrity_only
+        and capability == "future-contract-catalog"
+        and _is_research_catalog_snapshot(leaf_root, pin)
+    ):
         clocks, _ = _verify_research_snapshot_scope(leaf_root, pin)
         if set(clocks) != scope:
             raise ValueError("research snapshot lacks complete catalog clocks")
     else:
         rows, clocks, empty = _snapshot_inputs(
-            leaf_root, pin, scope, research_catalog_cutoff=research_catalog_cutoff
+            leaf_root,
+            pin,
+            scope,
+            research_catalog_cutoff=research_catalog_cutoff,
+            populate_cache=not _integrity_only,
         )
         if (not rows and (empty != scope or set(clocks) != scope)) or any(
             row.get("data_provider") != exact_source for row in rows

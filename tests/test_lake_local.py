@@ -1991,3 +1991,92 @@ def test_terms_backfill_resumes_verified_bound_batch(tmp_path, monkeypatch):
             leaf, result["pin"], [CoverageCell("execution-terms", d, None) for d in days]
         )
     } == {"CFFEX.IF2401", "CFFEX.IF2402"}
+
+
+def test_cold_rebuild_verifies_rows_without_populating_replay_cache(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot
+
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish(
+        "alpha", "CN", "SSE", [make_batch(leaf, "a", [D1])], scope, cutover=policy([D1])
+    )
+    lake_snapshot._clear_snapshot_pure_cache()
+    select = lake_snapshot._select
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(args[2])
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(lake_snapshot, "_select", track)
+    assert lib.rebuild_index() == 1
+    assert calls == [scope]
+    assert not lake_snapshot._PURE_CACHE
+    rows = read_snapshot(leaf, reg.pin, scope)
+    rows[0]["close"] = -1
+    assert read_snapshot(leaf, reg.pin, scope)[0]["close"] != -1
+    assert calls == [scope, scope]
+    assert lib.discover() == [reg]
+
+
+def test_rebuild_rejects_wrong_row_source_and_preserves_index(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot
+
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish(
+        "alpha", "CN", "SSE", [make_batch(leaf, "a", [D1])], scope, cutover=policy([D1])
+    )
+    lake_snapshot._clear_snapshot_pure_cache()
+    select = lake_snapshot._select
+
+    def wrong_source(*args, **kwargs):
+        rows, clocks, empty = select(*args, **kwargs)
+        rows[0]["data_provider"] = "other"
+        return rows, clocks, empty
+
+    monkeypatch.setattr(lake_snapshot, "_select", wrong_source)
+    with pytest.raises(ValueError, match="rows disagree"):
+        lib.rebuild_index()
+    assert lib.discover() == [reg]
+
+
+def test_interrupted_rebuild_keeps_existing_coverage(tmp_path, monkeypatch):
+    lib = LakeLibrary(tmp_path / "lake")
+    for name in ("alpha", "beta"):
+        leaf = lib.root / name / "CN" / "SSE" / "spot-bar"
+        lib.publish(
+            name,
+            "CN",
+            "SSE",
+            [make_batch(leaf, name, [D1])],
+            demand_for("spot-bar", [D1]),
+            cutover=policy([D1]),
+        )
+
+    def contents():
+        conn = sqlite3.connect(lib.index_path)
+        try:
+            assert lib._index_current(conn)
+            return (
+                conn.execute("SELECT * FROM registrations ORDER BY leaf, pin").fetchall(),
+                conn.execute("SELECT * FROM coverage ORDER BY leaf, pin, day, symbol").fetchall(),
+            )
+        finally:
+            conn.close()
+
+    before = contents()
+    assert len(before[0]) == len(before[1]) == 2
+    insert = lib._index_registration
+
+    def interrupt(conn, reg):
+        insert(conn, reg)
+        raise RuntimeError("interrupted after first pin")
+
+    monkeypatch.setattr(lib, "_index_registration", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        lib.rebuild_index()
+    assert contents() == before
