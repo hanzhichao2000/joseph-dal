@@ -5,6 +5,11 @@ Install `joseph-dal-lake` alongside its matching DAL host. Each
 needed entries and pass a root path string and an externally pinned
 manifest SHA-256 for each. One entry spans both sides of a source cutover.
 
+Lake also supports the DAL 0.4.12 snapshot reader without the optional
+`populate_cache` keyword. Rebuilding with that reader retains its normal
+cache behavior and verifies the same inputs. Publication checks the reader
+signature before advancing `CURRENT`. Reader errors propagate without retry.
+
 ```python
 from joseph_dal.batch import select_preflight
 from joseph_dal.export import discover_export_providers
@@ -145,7 +150,10 @@ for item in found:
   interval match the pinned manifest cutover. Writers update a healthy index
   in short upsert transactions; a rebuild commits schema, rows, `user_version`
   and completion marker in one transaction (`rebuild_index()` rebuilds
-  explicitly). Symlinks in metadata, registration, index, lock or leaf paths
+  explicitly). Rebuild still verifies all registered snapshots, including
+  historical pins. On a cold rebuild, verification consumes the decoded rows
+  directly without warming the replay cache. Budget for a cold first read
+  after recovery. Symlinks in metadata, registration, index, lock or leaf paths
   are rejected before writes and never followed on reads. Readers holding an
   old pin keep reproducing the old snapshot after `CURRENT` advances.
 

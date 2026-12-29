@@ -1493,3 +1493,15 @@ def test_auxiliary_classification_accepts_receipt_file_without_first_observed(tm
     admitted = admit_receipt_file(root, "receipt.json", record)
     assert admitted.read_bytes("raw") == raw
     assert partitioned.read_partition_manifest(admitted).first_observed is None
+
+
+def test_ambiguous_interval_in_decoded_row_is_rejected(tmp_path):
+    from dataclasses import replace
+
+    root, record = _publish(tmp_path, _batch((JAN_31, "A", STAMP, 1)))
+    revision = admit_receipt_file(root, "receipt.json", record)
+    part = partitioned.read_partition_manifest(revision).partitions[0]
+    one = CoverageCell("future-bar-minute", JAN_31, "A", 1)
+    part = replace(part, cells=frozenset({one, replace(one, interval=5)}))
+    with pytest.raises(RevisionVerificationError, match="ambiguous interval"):
+        list(partitioned._iter_partition_rows(revision, part, frozenset({one}), (), 1))

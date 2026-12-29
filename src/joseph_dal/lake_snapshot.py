@@ -641,6 +641,7 @@ def _snapshot_inputs(
     demand: Iterable[CoverageCell],
     *,
     scope_only: bool = False,
+    populate_cache: bool = True,
     research_catalog_cutoff: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     root = root.resolve()
@@ -670,13 +671,17 @@ def _snapshot_inputs(
             raise ValueError("snapshot files changed while loading")
         if research_catalog_cutoff is not None:
             return ([] if scope_only else [_isolate_payload(row) for row in rows], clocks, empty)
+        if not populate_cache and not scope_only and requested == scope:
+            # A cold full-scope verifier owns these fresh rows. Nothing is shared
+            # with the replay cache, so no positions or isolated copy are needed.
+            return rows, clocks, empty
         positions: dict[CoverageCell, list[int]] = {}
         for index, row in enumerate(rows):
             positions.setdefault(snapshot_cell(key[2], row), []).append(index)
         # File signatures include st_size. Directory signatures omit size and timestamps.
         input_bytes = sum(sig[3] for _, sig in identities if len(sig) > 3)
         entry = _PureSnapshot(rows, clocks, empty, scope, identities, positions, input_bytes)
-        if research_catalog_cutoff is None:
+        if populate_cache:
             _cache_snapshot(key, entry)
         return entry.project(requested, scope_only)
     except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError) as exc:

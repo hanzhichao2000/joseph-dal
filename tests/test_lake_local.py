@@ -1991,3 +1991,187 @@ def test_terms_backfill_resumes_verified_bound_batch(tmp_path, monkeypatch):
             leaf, result["pin"], [CoverageCell("execution-terms", d, None) for d in days]
         )
     } == {"CFFEX.IF2401", "CFFEX.IF2402"}
+
+
+def test_legacy_host_publish_register_and_rebuild(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot
+
+    original = lake_snapshot._snapshot_inputs
+
+    def legacy(root, pin, demand, *, scope_only=False, research_catalog_cutoff=None):
+        return original(
+            root,
+            pin,
+            demand,
+            scope_only=scope_only,
+            research_catalog_cutoff=research_catalog_cutoff,
+        )
+
+    monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", legacy)
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha/CN/SSE/spot-bar"
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish(
+        "alpha", "CN", "SSE", [make_batch(leaf, "a", [D1])], scope, cutover=policy([D1])
+    )
+    assert current_snapshot(leaf) == reg.pin
+    assert (
+        lib.register_leaf(
+            leaf,
+            source_family="alpha",
+            market="CN",
+            exchange="SSE",
+            acquisition_origin=NATIVE_DOWNLOAD,
+        )
+        == reg
+    )
+    assert lib.rebuild_index() == 1
+    assert lib.discover(current_only=True) == [reg]
+    assert read_snapshot(leaf, reg.pin, scope)[0]["close"] == 10 + D1.day
+
+
+@pytest.fixture
+def reader_library(tmp_path):
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha/CN/SSE/spot-bar"
+    lib.publish(
+        "alpha",
+        "CN",
+        "SSE",
+        [make_batch(leaf, "a", [D1])],
+        demand_for("spot-bar", [D1]),
+        cutover=policy([D1]),
+    )
+    return lib
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_incompatible_reader_rejected_before_current_changes(reader_library, monkeypatch, existing):
+    from joseph_dal import lake_snapshot
+
+    lib = reader_library
+    before = lib.discover()
+    family = "alpha" if existing else "fresh"
+    leaf = lib.root / family / "CN/SSE/spot-bar"
+    batch = make_batch(leaf, "next", [D1, D2])
+    pin = current_snapshot(leaf)
+
+    def incompatible(root, pin, demand, *, scope_only=False):
+        pytest.fail("incompatible reader was called")
+
+    monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", incompatible)
+    with pytest.raises(TypeError, match="research_catalog_cutoff"):
+        lib.publish(
+            family,
+            "CN",
+            "SSE",
+            [batch],
+            demand_for("spot-bar", [D1, D2]),
+            cutover=policy([D1, D2]),
+        )
+    assert current_snapshot(leaf) == pin
+    assert lib.discover() == before
+
+
+def test_reader_type_error_is_not_retried(reader_library, monkeypatch):
+    from joseph_dal import lake_snapshot
+
+    calls = []
+
+    def broken(root, pin, demand, *, research_catalog_cutoff=None, populate_cache=True):
+        calls.append(populate_cache)
+        raise TypeError("reader failure")
+
+    monkeypatch.setattr(lake_snapshot, "_snapshot_inputs", broken)
+    with pytest.raises(TypeError, match="reader failure"):
+        reader_library.rebuild_index()
+    assert calls == [False]
+
+
+def test_cold_rebuild_verifies_rows_without_populating_replay_cache(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot
+
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish(
+        "alpha", "CN", "SSE", [make_batch(leaf, "a", [D1])], scope, cutover=policy([D1])
+    )
+    lake_snapshot._clear_snapshot_pure_cache()
+    select = lake_snapshot._select
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(args[2])
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(lake_snapshot, "_select", track)
+    assert lib.rebuild_index() == 1
+    assert calls == [scope]
+    assert not lake_snapshot._PURE_CACHE
+    rows = read_snapshot(leaf, reg.pin, scope)
+    rows[0]["close"] = -1
+    assert read_snapshot(leaf, reg.pin, scope)[0]["close"] != -1
+    assert calls == [scope, scope]
+    assert lib.discover() == [reg]
+
+
+def test_rebuild_rejects_wrong_row_source_and_preserves_index(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot
+
+    lib = LakeLibrary(tmp_path / "lake")
+    leaf = lib.root / "alpha" / "CN" / "SSE" / "spot-bar"
+    scope = demand_for("spot-bar", [D1])
+    reg = lib.publish(
+        "alpha", "CN", "SSE", [make_batch(leaf, "a", [D1])], scope, cutover=policy([D1])
+    )
+    lake_snapshot._clear_snapshot_pure_cache()
+    select = lake_snapshot._select
+
+    def wrong_source(*args, **kwargs):
+        rows, clocks, empty = select(*args, **kwargs)
+        rows[0]["data_provider"] = "other"
+        return rows, clocks, empty
+
+    monkeypatch.setattr(lake_snapshot, "_select", wrong_source)
+    with pytest.raises(ValueError, match="rows disagree"):
+        lib.rebuild_index()
+    assert lib.discover() == [reg]
+
+
+def test_interrupted_rebuild_keeps_existing_coverage(tmp_path, monkeypatch):
+    lib = LakeLibrary(tmp_path / "lake")
+    for name in ("alpha", "beta"):
+        leaf = lib.root / name / "CN" / "SSE" / "spot-bar"
+        lib.publish(
+            name,
+            "CN",
+            "SSE",
+            [make_batch(leaf, name, [D1])],
+            demand_for("spot-bar", [D1]),
+            cutover=policy([D1]),
+        )
+
+    def contents():
+        conn = sqlite3.connect(lib.index_path)
+        try:
+            assert lib._index_current(conn)
+            return (
+                conn.execute("SELECT * FROM registrations ORDER BY leaf, pin").fetchall(),
+                conn.execute("SELECT * FROM coverage ORDER BY leaf, pin, day, symbol").fetchall(),
+            )
+        finally:
+            conn.close()
+
+    before = contents()
+    assert len(before[0]) == len(before[1]) == 2
+    insert = lib._index_registration
+
+    def interrupt(conn, reg):
+        insert(conn, reg)
+        raise RuntimeError("interrupted after first pin")
+
+    monkeypatch.setattr(lib, "_index_registration", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        lib.rebuild_index()
+    assert contents() == before

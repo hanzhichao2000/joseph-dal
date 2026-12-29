@@ -615,6 +615,12 @@ def _iter_partition_rows(
                 if set(_row_groups(file, frozenset({cell}))) <= set(groups)
             )
             rows: dict[CoverageCell, list[tuple[int, Any, dict[str, Any]]]] = {}
+            # Rows carry no interval. Preserve ambiguity even for a subset request,
+            # but reject it only when that coordinate is actually decoded.
+            by_coordinate: dict[tuple[date | None, str | None], CoverageCell | None] = {}
+            for declared in part.cells:
+                coordinate = (declared.day, declared.symbol)
+                by_coordinate[coordinate] = None if coordinate in by_coordinate else declared
             ordinal = 0
             for batch in file.iter_batches(
                 batch_size=batch_size, row_groups=groups, columns=projection, use_threads=False
@@ -622,18 +628,13 @@ def _iter_partition_rows(
                 days, symbols, stamps = (batch.column(name) for name in _KEY_COLUMNS)
                 payload = tuple((name, batch.column(name)) for name in columns)
                 for i, (day, symbol) in enumerate(zip(days, symbols, strict=True)):
-                    matches = [
-                        cell
-                        for cell in part.cells
-                        if cell.day == day.as_py() and cell.symbol == symbol.as_py()
-                    ]
-                    if not matches:
+                    coordinate = (day.as_py(), symbol.as_py())
+                    if coordinate not in by_coordinate:
                         raise ValueError("decoded row is outside manifest coverage")
-                    if len(matches) != 1:
+                    matched = by_coordinate[coordinate]
+                    if matched is None:
                         raise ValueError("ambiguous interval in partition coverage")
-                    cell = matches[0]
-                    if cell not in part.cells:
-                        raise ValueError("decoded row is outside manifest coverage")
+                    cell = matched
                     stamp = stamps[i].as_py()
                     row = {name: values[i].as_py() for name, values in payload}
                     rows.setdefault(cell, []).append((ordinal, stamp, row))
