@@ -1256,3 +1256,49 @@ column names for this check.
 and `intraday_open_fixed_per_lot` (currency per lot). Each has its own visibility
 clock. A provider may omit both from its projection. Providers declaring them
 must report unavailable values in `missing`. Zero is a value. No fee is inferred.
+
+### Single-source preparation and request limits
+
+Use `joseph_dal.preparation.resolve_profile(request)` before grouped admission to
+restrict each capability to the first configured provider. Different capabilities
+can have different providers. For an authorized alternative, pass explicit
+`selections` and a separately approved `allowed` mapping. Recompute the full
+window, configuration identity, budget and pins. Never fill an individual cell
+from a second provider. Unresolved dependencies remain gaps. The ordinary
+priority API retains its existing behavior.
+
+`joseph_dal.preflight.plan_preflight` checks explicitly supplied file revisions
+through trusted local callbacks. It neither discovers live sources nor authorizes
+acquisition. Read `manifest["offline_plan"]` for estimates and unknowns. Use
+existing local discovery for eligible closed-week coverage. For durable replay
+retain the original revision roots and convert each complete successful manifest
+with `role_from_preflight_manifest`. Use `write_bundle_manifest` on a fresh path
+and keep its external digest. Replay each canonical role with exactly one
+configured provider. Preserve original acquisition times when available and
+label missing history unknown. An assumed publication time for ordinary bar
+research cannot override known later availability or prove historical release.
+
+For a reviewed request-count-only transport, provision one
+`joseph_dal.budget.Authorization` per grant with source limits and scopes from
+`TransportBudget.scope_for(provider_id, cells, requests, revision)`. The execution owner must fix a
+single protected ledger directory and immutable grant identity across all
+batches, replans and processes. Call `BudgetLedger.create(path, authorization)`
+once, then reopen with `BudgetLedger(path, authorization)`. Never recreate lost
+state. The file and its checkpoint require local cross-process locking, durable
+sync and protection against deletion or joint rollback. Refuse execution when
+these guarantees, exact scopes or any additional cost limits cannot be enforced.
+
+Pass the same `TransportBudget(ledger, source, provider_id, cells, requests, revision)` object in
+`provider_settings[provider_id]["transport_budget"]` at discovery and preflight.
+Build the approved set of physical requests with `TransportBudget.request_key(endpoint, payload)`
+including authentication (null payload) and any extra history window. Never include secrets.
+Pass `trusted_budget_factories={provider_id: (reviewed_factory, revision)}` to
+`discover_batch_providers` from an independent, version-verified registration.
+An unverified factory or unknown page must stop before transmission.
+Use only audited factories that surround every physical attempt, including
+authentication, pagination and retries, with `with transport_budget.attempt(endpoint, payload):`.
+Do not construct external sessions for restricted work. Unsupported paths,
+including unmetered exports, must stay offline. The ledger summary separates
+reserved, finished, pending and remaining counts. Finished attempts do not prove a physical send. Uncertain attempts remain
+charged. Source counters are separate evidence and unmeasured counts cannot
+establish zero traffic. See the Lake provider README for explicit target grants.

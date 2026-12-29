@@ -586,6 +586,8 @@ def _check_cache_overlap(
     left: AdmittedRevision,
     right: AdmittedRevision,
     overlap: frozenset[CoverageCell],
+    *,
+    require_nonempty: bool = False,
 ) -> None:
     """Prove whole partitions equal or compare the remaining per-cell sequences."""
     from joseph_dal.partitioned import _proved_overlap_cells
@@ -624,6 +626,8 @@ def _check_cache_overlap(
             for cell, event in events(stack, left, overlap):
                 pending[cell].append(event)
         left_nonempty = {cell for cell, rows in pending.items() if rows}
+        if require_nonempty and left_nonempty != set(overlap):
+            raise ValueError("overlap has no equality evidence")
         right_nonempty: set[CoverageCell] = set()
         with ExitStack() as stack:
             for cell, event in events(stack, right, overlap):
@@ -662,6 +666,8 @@ def _check_cache_overlap(
                 rhs = events(stack, right, cells)
                 a, b = next(lhs, end), next(rhs, end)
                 if a is end and b is end:
+                    if require_nonempty:
+                        raise ValueError("overlap has no equality evidence")
                     continue
                 if a is end or b is end:
                     raise ValueError("missing overlap data")
@@ -676,6 +682,56 @@ def _check_cache_overlap(
             "cache overlap conflict or incomparable pins: "
             f"{left.record.revision_id}, {right.record.revision_id}"
         ) from None
+
+
+def plan_preflight(
+    demand: Iterable[CoverageCell],
+    source: SourceSpec | Any,
+    *,
+    expected_record: RevisionRecord | None = None,
+    contract_binding: ContractBinding | None = None,
+) -> PreflightResult:
+    """Inspect supplied local revisions without dispatching or persisting a manifest.
+
+    As with preflight, provider coverage and row callbacks are trusted local code.
+    This does not discover a cache or authorize acquisition or publication.
+    """
+    from joseph_dal.batch import BatchProviderRegistration
+
+    provider = source.source if isinstance(source, SourceSpec) else source
+    registration = getattr(provider, "registration", None)
+    if registration is not None:
+        safe = (
+            isinstance(registration, BatchProviderRegistration)
+            and registration.transports == ("file",)
+            and registration.trusted_local is True
+        )
+    else:
+        safe = getattr(provider, "transports", None) == ("file",)
+    if not safe:
+        raise ValueError("offline planning requires a trusted file transport")
+    result = _preflight(
+        demand,
+        source,
+        allow_partial=True,
+        persist_manifest=False,
+        expected_record=expected_record,
+        contract_binding=contract_binding,
+        compare_explicit_overlaps=True,
+    )
+    has_gaps = bool(result.gaps)
+    result.manifest["offline_plan"] = {
+        "batches": None if has_gaps else 0,
+        "request_cost": None if has_gaps else 0,
+        "quota": None,
+        "unknown_reason": (
+            "Provider batching, physical request cost and quota are not established by "
+            "local coverage; any fixed pins cannot be repaired in place."
+            if has_gaps
+            else "Quota has not been inspected."
+        ),
+    }
+    return result
 
 
 def preflight(
@@ -708,6 +764,7 @@ def _preflight(
     cache_provenance: Mapping[str, Any] | None = None,
     contract_binding: ContractBinding | None = None,
     catalog_binding_provenance: Mapping[str, Any] | None = None,
+    compare_explicit_overlaps: bool = False,
 ) -> PreflightResult:
     if type(persist_manifest) is not bool:
         raise TypeError("persist_manifest must be bool")
@@ -1003,7 +1060,9 @@ def _preflight(
         jobj.outcome(run_id, "request", cast(Iterable[Cell], observed))
         journal = jobj.events()
 
-    def scan_field_rows(items: list[Any], target: set[CoverageCell]) -> _FieldScan:
+    def scan_field_rows(
+        items: list[Any], target: set[CoverageCell], *, record_pit: bool = True
+    ) -> _FieldScan:
         from joseph_dal.row_provider import missing_required_fields
         from joseph_dal.streaming import _decode_scoped
 
@@ -1081,7 +1140,8 @@ def _preflight(
                 close = getattr(events, "close", None)
                 if callable(close):
                     close()
-            pit_tally.update(item_pit)
+            if record_pit:
+                pit_tally.update(item_pit)
         if field_schema.unique_per_cell and target - schema_seen:
             raise ValueError(f"{spec.capability_id}: missing row for covered cell")
         for (cell, contract), names in sorted(
@@ -1413,6 +1473,7 @@ def _preflight(
                 file=sys.stderr,
             )
         schema_pinned_scopes: list[Any] = []
+        explicit_candidates: list[tuple[AdmittedRevision, frozenset[CoverageCell]]] = []
         for index, row in enumerate(inputs):
             root = Path(row["root"])
             expected = (
@@ -1449,14 +1510,37 @@ def _preflight(
             ):
                 schema_pinned_scopes.append(ScopedRevision(reader, value.cells, spec.provider))
             cells = value.cells & requested if value.supported else frozenset()
+            if compare_explicit_overlaps and replay_rows is None:
+                for previous, previous_cells in explicit_candidates:
+                    for cell in previous_cells & cells:
+                        try:
+                            _check_cache_overlap(
+                                spec.provider,
+                                previous,
+                                reader,
+                                frozenset({cell}),
+                                require_nonempty=True,
+                            )
+                        except ValueError as exc:
+                            raise ValueError(f"{exc}; coordinate: {_cells([cell])}") from exc
+                explicit_candidates.append((reader, frozenset(cells)))
             if replay_rows is not None:
                 replay_scope = replay_scopes[index]
+                if compare_explicit_overlaps and replay_scope <= cells:
+                    for previous in scoped:
+                        overlap = previous.scope & replay_scope
+                        if overlap:
+                            raise ValueError(
+                                "manifest duplicate scope for pins "
+                                f"{previous.revision.record.revision_id}, {record.revision_id}; "
+                                f"coordinates: {_cells(overlap)}"
+                            )
                 if not replay_scope <= cells or (
                     spec.exclusive_scopes and not replay_scope <= remaining
                 ):
                     raise ValueError("manifest scope mismatch")
                 cells = replay_scope
-            elif spec.exclusive_scopes:
+            elif spec.exclusive_scopes or compare_explicit_overlaps:
                 cells = cells & remaining
             if cells:
                 scoped.append(ScopedRevision(reader, frozenset(cells), spec.provider))
@@ -1577,12 +1661,21 @@ def _preflight(
                     )
                 ):
                     covered_before = {cell for item in scoped for cell in item.scope} & requested
-                    pinned_ids = {item.revision.record.revision_id for item in schema_pinned_scopes}
-                    scan_items = schema_pinned_scopes + [
-                        item
-                        for item in scoped
-                        if item.revision.record.revision_id not in pinned_ids
-                    ]
+                    if compare_explicit_overlaps:
+                        # Validate each complete physical revision independently, then
+                        # compute field gaps only from the selected ownership scopes.
+                        for item in schema_pinned_scopes:
+                            scan_field_rows([item], set(item.scope), record_pit=False)
+                        scan_items = list(scoped)
+                    else:
+                        pinned_ids = {
+                            item.revision.record.revision_id for item in schema_pinned_scopes
+                        }
+                        scan_items = schema_pinned_scopes + [
+                            item
+                            for item in scoped
+                            if item.revision.record.revision_id not in pinned_ids
+                        ]
                     scan_target = {cell for item in scan_items for cell in item.scope}
                     initial_scan = scan_field_rows(scan_items, scan_target)
                     initial_scan.entries = [

@@ -1150,6 +1150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run = sub.add_parser("backfill-execute", help="execute a pinned backfill plan")
     p_run.add_argument("plan", type=Path, help="JSON output from backfill-plan")
     p_run.add_argument("--authorize-acquisition", action="store_true")
+    p_run.add_argument("--authorize-target", type=Path, help="exact leaf authorized for writing")
     p_run.add_argument("--strict-local", action="store_true")
 
     args = parser.parse_args(argv)
@@ -1166,6 +1167,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lib,
                 json.loads(args.plan.read_text()),
                 authorize=args.authorize_acquisition,
+                authorized_target=args.authorize_target,
                 strict_local=args.strict_local,
             )
         print(json.dumps(result, sort_keys=True))

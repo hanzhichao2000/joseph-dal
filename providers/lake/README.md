@@ -188,14 +188,20 @@ passed through. Add any required provider settings and calendar source to `dal`.
 ```sh
 joseph-dal-lake ROOT backfill-plan request.json > plan.json
 joseph-dal-lake ROOT backfill-execute plan.json --strict-local
-joseph-dal-lake ROOT backfill-execute plan.json --authorize-acquisition
+joseph-dal-lake ROOT backfill-execute plan.json --authorize-acquisition \
+  --authorize-target ROOT/feed_a/CN/SSE/spot-bar
 ```
 
 Planning reads and verifies the current parent and returns a stable plan with its
 pin and missing cells. Each batch groups identical symbol rosters on consecutive
 calendar days within one month; different rosters and date gaps split batches.
-It never expands a sparse request to extra symbols or dates. Execution requires explicit
-acquisition authorization. Strict-local does not acquire external data; it reads
+It never expands a sparse request to extra symbols or dates. Execution that fills a gap
+requires both explicit acquisition authorization and authorization for the exact target
+leaf before any acquisition. Existing callers must add `--authorize-target` or pass
+`authorized_target=Path(...)` to `backfill.execute` when filling gaps. Planning,
+strict-local execution and already covered requests do not require target authorization.
+This path does not enforce per-request acquisition budgets and must not be used for
+restricted acquisition requiring such enforcement. Strict-local does not acquire external data; it reads
 and validates the full existing parent and reports remaining cells.
 An already covered request reads back the full scope and returns its pin.
 

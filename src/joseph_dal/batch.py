@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from functools import cache, partial
 from hashlib import sha256
@@ -29,6 +29,7 @@ from joseph_dal._cache_store import (
     record_access,
     retire_corrupt,
 )
+from joseph_dal.budget import TransportBudget
 from joseph_dal.cache_policy import check_uncached_features, resolve_cache_policy
 from joseph_dal.capability_ids import (
     CANONICAL_CAPABILITY_IDS,
@@ -226,6 +227,8 @@ class BatchProviderRegistration:
         default_factory=_BatchMaintenance, repr=False, compare=False
     )
 
+    _transport_budget: TransportBudget | None = field(default=None, repr=False, compare=False)
+
     @property
     def cache_default(self) -> bool:
         """The provider's declared cache default; providers that declare none cache."""
@@ -298,10 +301,20 @@ def _check_rejected_environment(provider: object, offline_config: Mapping[str, s
             raise ProviderDiscoveryError(f"rejected environment field {item}")
 
 
+def _restrict_fetch(spec: RowProviderSpec, budget: TransportBudget) -> RowProviderSpec:
+    def fetch(cells: frozenset[CoverageCell]) -> Any:
+        if not cells or not cells <= budget.cells:
+            raise ProviderDiscoveryError("fetch outside authorized transport scope")
+        return spec.fetch(cells)
+
+    return replace(spec, fetch=fetch)
+
+
 def discover_batch_providers(
     modules: Sequence[ModuleType],
     *,
     trusted_local_providers: Mapping[str, type[Any]] | None = None,
+    trusted_budget_factories: Mapping[str, tuple[RowProviderFactory, str]] | None = None,
     registry: Registry | None = None,
     explicit: Mapping[str, str] | None = None,
     controlled: bool = False,
@@ -340,6 +353,24 @@ def discover_batch_providers(
             selected[name] = provider
 
     for name, provider in selected.items():
+        settings_for_source = (provider_settings or {}).get(name, {})
+        binding = None
+        if isinstance(settings_for_source, Mapping) and "transport_budget" in settings_for_source:
+            binding = settings_for_source["transport_budget"]
+            if (
+                not isinstance(binding, TransportBudget)
+                or binding.provider_id != name
+                or not isinstance(provider, RowProviderFactory)
+                or any(cell.capability_id != provider.capability_id for cell in binding.cells)
+            ):
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} requires a matching budget-aware row factory"
+                )
+            trusted = (trusted_budget_factories or {}).get(name)
+            if trusted is None or trusted[0] is not provider or trusted[1] != binding.revision:
+                raise ProviderDiscoveryError(
+                    f"provider {name!r} lacks an audited transport binding"
+                )
         if isinstance(provider, RowProviderFactory):
             from inspect import Parameter, signature
 
@@ -387,6 +418,8 @@ def discover_batch_providers(
                 )
             try:
                 factory_signature = signature(provider.create)
+                if binding is not None and "session" in factory_signature.parameters:
+                    raise TypeError("restricted acquisition cannot use a caller-managed session")
                 if any(
                     p.kind == Parameter.VAR_KEYWORD for p in factory_signature.parameters.values()
                 ):
@@ -413,7 +446,7 @@ def discover_batch_providers(
             _check_rejected_environment(spec, offline_config)
             _refuse_mixed_provider(name, spec)
             _refuse_row_schema_version(name, spec, spec.capability_id)
-            specs[name] = spec
+            specs[name] = _restrict_fetch(spec, binding) if binding is not None else spec
             continue
         if isinstance(provider, RowProviderSpec):
             if provider.provider_id != name:
@@ -523,6 +556,9 @@ def discover_batch_providers(
         providers[name] = register_row_provider(
             spec, registry=schemas, controlled=controlled, offline_config=offline_config
         )
+        binding = (provider_settings or {}).get(name, {}).get("transport_budget")
+        if binding is not None:
+            providers[name] = replace(providers[name], _transport_budget=binding)
     ready = True
     return providers
 
@@ -929,6 +965,14 @@ def select_preflight(
     missing = set(provider_ids) - providers.keys()
     if missing:
         raise ProviderDiscoveryError(f"providers not registered: {sorted(missing)}")
+    for pid in provider_ids:
+        settings = (provider_settings or {}).get(pid, {})
+        if providers[pid]._transport_budget is not None and len(provider_ids) != 1:
+            raise ProviderDiscoveryError("budgeted preflight requires exactly one provider")
+        if isinstance(settings, Mapping) and "transport_budget" in settings:
+            bound = providers[pid]._transport_budget
+            if bound is None or bound is not settings["transport_budget"] or len(provider_ids) != 1:
+                raise ProviderDiscoveryError("budget must be bound at single-provider discovery")
     pinned = bool(revisions) or manifest is not None
     policies = {
         pid: resolve_cache_policy(providers[pid], provider_settings) for pid in provider_ids

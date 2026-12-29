@@ -496,6 +496,7 @@ def execute(
     *,
     authorize: bool = False,
     strict_local: bool = False,
+    authorized_target: Path | None = None,
     research_request: Any | None = None,
 ) -> dict[str, Any]:
     """Execute a pinned plan, reusing only independently verified batch snapshots."""
@@ -538,6 +539,8 @@ def execute(
             return {"pin": parent, "missing": planned["batches"]}
         if not authorize:
             raise PermissionError("acquisition requires explicit authorization")
+        if authorized_target is None or Path(authorized_target).resolve() != leaf.resolve():
+            raise PermissionError("backfill requires authorization for the exact target leaf")
         if cutoff is not None and research_request is None:
             raise ValueError("research backfill requires a fixed research request")
         leaf.mkdir(parents=True, exist_ok=True)

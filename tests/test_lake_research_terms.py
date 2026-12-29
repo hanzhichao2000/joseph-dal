@@ -155,7 +155,12 @@ def test_research_backfill_binds_roll_and_rejects_mismatch_without_publishing(
         cells=request["cells"][:1],
         catalog_binding=dict(binding, cutoffs={DAYS[0].isoformat(): cutoffs[DAYS[0].isoformat()]}),
     )
-    first = backfill.execute(lib, backfill.plan(lib, first_request), authorize=True)
+    first = backfill.execute(
+        lib,
+        backfill.plan(lib, first_request),
+        authorize=True,
+        authorized_target=lib.root / "example/CN/CFFEX/execution-terms",
+    )
     leaf = lib.root / leaf_relative_path("example", "CN", "CFFEX", "execution-terms")
     pending = backfill.plan(lib, request)
     acquisition_times = backfill._acquisition_times
@@ -165,11 +170,21 @@ def test_research_backfill_binds_roll_and_rejects_mismatch_without_publishing(
 
     monkeypatch.setattr(backfill, "_acquisition_times", interrupt)
     with pytest.raises(RuntimeError, match="synthetic interruption"):
-        backfill.execute(lib, pending, authorize=True)
+        backfill.execute(
+            lib,
+            pending,
+            authorize=True,
+            authorized_target=lib.root / "example/CN/CFFEX/execution-terms",
+        )
     assert current_snapshot(leaf) == first["pin"]
     fetched_before_resume = list(seen)
     monkeypatch.setattr(backfill, "_acquisition_times", acquisition_times)
-    result = backfill.execute(lib, pending, authorize=True)
+    result = backfill.execute(
+        lib,
+        pending,
+        authorize=True,
+        authorized_target=lib.root / "example/CN/CFFEX/execution-terms",
+    )
     assert seen == fetched_before_resume
     assert result["pin"] and result["pin"] != first["pin"]
     assert all(policy == "strict_local" and at == cutoff for policy, at, cutoff in admission_calls)
@@ -200,13 +215,23 @@ def test_research_backfill_binds_roll_and_rejects_mismatch_without_publishing(
     from joseph_dal.exceptions import DalHostError
 
     with pytest.raises((ValueError, DalHostError)):
-        backfill.execute(other, backfill.plan(other, request), authorize=True)
+        backfill.execute(
+            other,
+            backfill.plan(other, request),
+            authorize=True,
+            authorized_target=other.root / "example/CN/CFFEX/execution-terms",
+        )
     other_leaf = other.root / leaf_relative_path("example", "CN", "CFFEX", "execution-terms")
     assert current_snapshot(other_leaf) is None
     bad["mode"] = "foreign"
     third = LakeLibrary(tmp_path / "foreign")
     with pytest.raises((ValueError, DalHostError)):
-        backfill.execute(third, backfill.plan(third, request), authorize=True)
+        backfill.execute(
+            third,
+            backfill.plan(third, request),
+            authorize=True,
+            authorized_target=third.root / "example/CN/CFFEX/execution-terms",
+        )
     third_leaf = third.root / leaf_relative_path("example", "CN", "CFFEX", "execution-terms")
     assert current_snapshot(third_leaf) is None
     assert current_snapshot(leaf) == result["pin"]

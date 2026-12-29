@@ -43,6 +43,7 @@ providers/cnequity/tests/test_daily_rows.py
 providers/lake/README.md
 providers/lake/pyproject.toml
 providers/lake/src/joseph_dal_lake/__init__.py
+providers/lake/src/joseph_dal_lake/backfill.py
 providers/lake/src/joseph_dal_lake/library.py
 providers/tiingo/README.md
 providers/tiingo/pyproject.toml
@@ -61,6 +62,7 @@ src/joseph_dal/_locks.py
 src/joseph_dal/_selection.py
 src/joseph_dal/admission.py
 src/joseph_dal/batch.py
+src/joseph_dal/budget.py
 src/joseph_dal/cache_policy.py
 src/joseph_dal/capability_ids.py
 src/joseph_dal/cli.py
@@ -95,6 +97,7 @@ src/joseph_dal/physical_member.py
 src/joseph_dal/pit_availability.py
 src/joseph_dal/preflight.py
 src/joseph_dal/preflight_cache.py
+src/joseph_dal/preparation.py
 src/joseph_dal/protocols.py
 src/joseph_dal/publish.py
 src/joseph_dal/py.typed
@@ -124,6 +127,7 @@ tests/integration_execution_costs_wheel.py
 tests/test_admitted_window.py
 tests/test_batch_preflight.py
 tests/test_binding_carrier.py
+tests/test_budget_ledger.py
 tests/test_cache_daily_verify.py
 tests/test_cache_identity_window_extension.py
 tests/test_cache_lifecycle.py
@@ -190,12 +194,13 @@ tests/test_index_constituents.py
 tests/test_index_daily_merge.py
 tests/test_ingest_cli.py
 tests/test_lake_admission.py
+tests/test_lake_backfill_authorization.py
 tests/test_lake_daily_research.py
 tests/test_lake_local.py
+tests/test_lake_reader.py
 tests/test_lake_research_library.py
 tests/test_lake_research_sessions.py
 tests/test_lake_research_terms.py
-tests/test_lake_reader.py
 tests/test_lake_snapshot.py
 tests/test_legacy_adapter.py
 tests/test_legacy_pin_incompatible.py
@@ -216,6 +221,7 @@ tests/test_preflight_auth_source.py
 tests/test_preflight_cache.py
 tests/test_preflight_cache_fixture.py
 tests/test_preflight_memo.py
+tests/test_preflight_plan.py
 tests/test_preflight_schema_compatibility.py
 tests/test_preflight_streaming.py
 tests/test_preflight_verification_evidence.py
@@ -257,4 +263,3 @@ tests/test_v2_export.py
 tests/test_verified_stream.py
 tests/test_verify.py
 uv.lock
-providers/lake/src/joseph_dal_lake/backfill.py
