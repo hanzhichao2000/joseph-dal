@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import inspect
 import json
 import os
 import re
@@ -361,12 +362,21 @@ def _verify_registration(
         if set(clocks) != scope:
             raise ValueError("research snapshot lacks complete catalog clocks")
     else:
+        # Older hosts verify the same inputs but always populate their replay cache.
+        options = {}
+        if _integrity_only:
+            parameter = inspect.signature(_snapshot_inputs).parameters.get("populate_cache")
+            if parameter is not None and parameter.kind in (
+                inspect.Parameter.KEYWORD_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                options["populate_cache"] = False
         rows, clocks, empty = _snapshot_inputs(
             leaf_root,
             pin,
             scope,
             research_catalog_cutoff=research_catalog_cutoff,
-            populate_cache=not _integrity_only,
+            **options,
         )
         if (not rows and (empty != scope or set(clocks) != scope)) or any(
             row.get("data_provider") != exact_source for row in rows
@@ -723,6 +733,13 @@ class LakeLibrary:
         self._check_leaf_paths(leaf_rel, must_exist=False)
         leaf_root.mkdir(exist_ok=True)
         self._check_leaf_paths(leaf_rel, must_exist=True)
+        # publish_snapshot advances CURRENT before registration verifies the new pin.
+        # Check the host call shape first, without catching errors from the reader.
+        from joseph_dal.lake_snapshot import _snapshot_inputs
+
+        inspect.signature(_snapshot_inputs).bind(
+            leaf_root, None, scope, research_catalog_cutoff=research_catalog_cutoff
+        )
         chosen_parent = current_snapshot(leaf_root) if parent is _CURRENT else parent
         if chosen_parent is not None:
             _pin(chosen_parent)

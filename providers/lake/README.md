@@ -5,6 +5,11 @@ Install `joseph-dal-lake` alongside its matching DAL host. Each
 needed entries and pass a root path string and an externally pinned
 manifest SHA-256 for each. One entry spans both sides of a source cutover.
 
+Lake also supports the DAL 0.4.12 snapshot reader without the optional
+`populate_cache` keyword. Rebuilding with that reader retains its normal
+cache behavior and verifies the same inputs. Publication checks the reader
+signature before advancing `CURRENT`. Reader errors propagate without retry.
+
 ```python
 from joseph_dal.batch import select_preflight
 from joseph_dal.export import discover_export_providers
