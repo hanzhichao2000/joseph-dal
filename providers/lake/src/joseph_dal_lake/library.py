@@ -452,30 +452,31 @@ def _resolve_rebuild_backend(backend: str) -> _RebuildBackend | None:
         return None
     if backend not in ("auto", "native"):
         raise ValueError("backend must be auto, native or python")
-    plugins = metadata.entry_points(group="joseph_dal_lake.rebuild", name="native")
-    if not plugins:
-        if backend == "auto":
-            return None
-        raise RuntimeError("native rebuild backend is not installed")
     try:
-        if len(plugins) != 1:
-            raise RuntimeError("multiple native rebuild backends installed")
-        plugin = next(iter(plugins)).load()
-        pool, verify = plugin(1)
-        if not callable(pool) or not callable(verify):
-            raise TypeError("invalid rebuild backend")
-        return pool, verify
-    except (ImportError, OSError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
-        # Only discovery and compatibility probing can fall back. No paths or
-        # data are passed to the plugin until after this handler has exited.
-        if backend == "native":
-            raise RuntimeError(f"native rebuild backend unavailable: {exc}") from exc
-        warnings.warn(
-            f"native rebuild backend unavailable: {exc}; using Python",
-            RuntimeWarning,
-            stacklevel=3,
-        )
-        return None
+        plugins = metadata.entry_points(group="joseph_dal_lake.rebuild", name="native")
+        if len(plugins) == 1:
+            plugin = next(iter(plugins)).load()
+            pool, verify = plugin(1)
+            if not callable(pool) or not callable(verify):
+                raise TypeError("invalid rebuild backend")
+            return pool, verify
+    except (ImportError, OSError, AttributeError, RuntimeError, TypeError, ValueError):
+        # Do not echo plugin exceptions or include them in CLI tracebacks.
+        reason = "compatibility check failed"
+    else:
+        if not plugins:
+            if backend == "auto":
+                return None
+            raise RuntimeError("native rebuild backend is not installed")
+        reason = "multiple plugins installed"
+
+    # No data or registration paths are passed to the probe. Once selected,
+    # executor and verification errors must propagate without a retry.
+    message = f"native rebuild backend unavailable: {reason}"
+    if backend == "native":
+        raise RuntimeError(message)
+    warnings.warn(f"{message}; using Python", RuntimeWarning, stacklevel=3)
+    return None
 
 
 class LakeLibrary:
