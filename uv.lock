@@ -172,15 +172,15 @@ wheels = [
 
 [[package]]
 name = "joseph-api"
-version = "0.2.2"
-source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.2#adcf41e7ef6b98c36a0c8849e7ac9a570d71c860" }
+version = "0.2.3"
+source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.3#0457536f61e053b31a6679aa17abcfa25ea3fdb6" }
 dependencies = [
     { name = "pydantic" },
 ]
 
 [[package]]
 name = "joseph-dal"
-version = "0.4.10"
+version = "0.4.11"
 source = { editable = "." }
 dependencies = [
     { name = "joseph-api" },
@@ -200,7 +200,7 @@ parquet = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.2" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.3" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },
     { name = "pyarrow", marker = "extra == 'dev'", specifier = ">=17" },
@@ -212,7 +212,7 @@ provides-extras = ["dev", "parquet"]
 
 [[package]]
 name = "joseph-dal-cnequity"
-version = "0.1.11"
+version = "0.1.12"
 source = { editable = "providers/cnequity" }
 dependencies = [
     { name = "joseph-api" },
@@ -222,14 +222,14 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.2" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.3" },
     { name = "joseph-dal", editable = "." },
     { name = "pyarrow", specifier = ">=17" },
 ]
 
 [[package]]
 name = "joseph-dal-lake"
-version = "0.1.8"
+version = "0.1.9"
 source = { editable = "providers/lake" }
 dependencies = [
     { name = "joseph-dal", extra = ["parquet"] },
@@ -240,7 +240,7 @@ requires-dist = [{ name = "joseph-dal", extras = ["parquet"], editable = "." }]
 
 [[package]]
 name = "joseph-dal-tiingo"
-version = "0.1.7"
+version = "0.1.8"
 source = { editable = "providers/tiingo" }
 dependencies = [
     { name = "joseph-dal" },
