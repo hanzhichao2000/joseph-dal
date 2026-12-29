@@ -22,6 +22,8 @@ STAMP = datetime(2024, 1, 2, 7, 0, tzinfo=UTC)
 
 EXPECTED_OPTIONAL = {
     "execution-terms": {
+        "intraday_open_rate",
+        "intraday_open_fixed_per_lot",
         "margin_rate_long",
         "margin_rate_short",
         "hedge_margin_rate_long",

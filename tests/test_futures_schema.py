@@ -173,6 +173,16 @@ def test_physical_inputs():
         )
 
     row = terms_row()
+    from joseph_dal.schemas import INTRADAY_OPEN_FIELDS
+
+    legacy = {k: v for k, v in row.items() if k not in INTRADAY_OPEN_FIELDS}
+    assert "intraday_open_rate" not in match([legacy])
+    assert match([row])["intraday_open_fixed_per_lot"] == 0
+    assert match([row | {"intraday_open_rate": 0.00004}])["intraday_open_rate"] == 0.00004
+    with pytest.raises(ValueError):
+        match([row | {"field_known_at": {"intraday_open_rate": STAMP.replace(hour=8)}}])
+    with pytest.raises(ValueError):
+        match([row | {"intraday_open_fixed_per_lot": -1}])
     late = row | {"rate": 0.01, "field_known_at": {"rate": STAMP.replace(hour=8)}}
     assert match([row, late])["rate"] == 0
     for key, value in [
