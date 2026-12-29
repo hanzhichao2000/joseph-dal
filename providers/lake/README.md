@@ -152,6 +152,16 @@ for item in found:
   are rejected before writes and never followed on reads. Readers holding an
   old pin keep reproducing the old snapshot after `CURRENT` advances.
 
+For a large explicit rebuild, pass `--workers 12` to `rebuild-index` or use
+`lib.rebuild_index(workers=12)`. Choose 1–32 according to available cores and
+memory. The default is 1, including automatic recovery. With multiple workers,
+each spawned interpreter verifies complete registrations independently and
+uses its own memory. Only the parent holds the writer lock and updates SQLite,
+in sorted registration order after all workers succeed. A verification error
+or worker crash aborts before index publication. In Python, start parallel
+rebuilds from an importable script guarded by `if __name__ == "__main__":`.
+Use the CLI or one worker in interactive environments.
+
 Migration CLI (packaged in Lake, no scripts added to storage):
 
 ```sh

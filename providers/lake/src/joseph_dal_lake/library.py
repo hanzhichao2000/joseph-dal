@@ -395,6 +395,40 @@ def _verify_registration(
     )
 
 
+def _verify_registration_file(root: Path, path: Path) -> Registration:
+    registrations = root / _META_DIR / "registrations"
+    rel_to_meta = path.relative_to(registrations)
+    _check_chain(registrations, rel_to_meta, must_exist=True)
+    leaf_rel = Path(*rel_to_meta.parts[:-1])
+    if len(leaf_rel.parts) not in (4, 5) or not all(
+        _TOKEN.fullmatch(part) for part in leaf_rel.parts
+    ):
+        raise ValueError(f"invalid registration leaf path {leaf_rel}")
+    if not _PIN.fullmatch(path.stem) or path.name != f"{path.stem}.json":
+        raise ValueError(f"invalid registration file name {path.name}")
+    record = json.loads(path.read_bytes())
+    if not isinstance(record, dict) or record.get("version") != 1:
+        raise ValueError(f"unsupported registration version in {path}")
+    if record.get("pin") != path.stem or record.get("leaf") != leaf_rel.as_posix():
+        raise ValueError(f"registration key mismatch in {path}")
+    leaf_root = root / leaf_rel
+    reg = _verify_registration(
+        root,
+        leaf_root,
+        source_family=record["source_family"],
+        market=record["market"],
+        exchange=record["exchange"],
+        pin=path.stem,
+        source=record["source"],
+        acquisition_origin=record["acquisition_origin"],
+        imported_at=record["imported_at"],
+        _integrity_only=True,
+    )
+    if reg.to_record() != record:
+        raise ValueError(f"registration record disagrees with manifest {path}")
+    return reg
+
+
 class LakeLibrary:
     """Manage one local lake root with a nonblocking root lock and rebuildable index."""
 
@@ -773,50 +807,45 @@ class LakeLibrary:
             self._record_index_unlocked(stored)
             return stored
 
-    def rebuild_index(self) -> int:
-        """Rebuild the SQLite WAL index solely from verified per-pin registrations."""
+    def rebuild_index(self, *, workers: int = 1) -> int:
+        """Verify pins in up to `workers` processes before publishing the index."""
+        if type(workers) is not int or not 1 <= workers <= 32:
+            raise ValueError("workers must be an integer from 1 to 32")
         with self.writer_lock():
-            return self._rebuild_index_unlocked()
+            return self._rebuild_index_unlocked(workers=workers)
 
-    def _collect_verified_registrations(self) -> list[Registration]:
+    def _collect_verified_registrations(self, workers: int) -> list[Registration]:
         self._ensure_meta()
-        verified: list[Registration] = []
-        for path in sorted(self.registrations_dir.rglob("*.json")):
-            rel_to_meta = path.relative_to(self.registrations_dir)
-            _check_chain(self.registrations_dir, rel_to_meta, must_exist=True)
-            leaf_rel = Path(*rel_to_meta.parts[:-1])
-            if len(leaf_rel.parts) not in (4, 5) or not all(
-                _TOKEN.fullmatch(part) for part in leaf_rel.parts
-            ):
-                raise ValueError(f"invalid registration leaf path {leaf_rel}")
-            if not _PIN.fullmatch(path.stem) or path.name != f"{path.stem}.json":
-                raise ValueError(f"invalid registration file name {path.name}")
-            record = json.loads(path.read_bytes())
-            if not isinstance(record, dict) or record.get("version") != 1:
-                raise ValueError(f"unsupported registration version in {path}")
-            if record.get("pin") != path.stem or record.get("leaf") != leaf_rel.as_posix():
-                raise ValueError(f"registration key mismatch in {path}")
-            leaf_root = self.root / leaf_rel
-            reg = _verify_registration(
-                self.root,
-                leaf_root,
-                source_family=record["source_family"],
-                market=record["market"],
-                exchange=record["exchange"],
-                pin=path.stem,
-                source=record["source"],
-                acquisition_origin=record["acquisition_origin"],
-                imported_at=record["imported_at"],
-                _integrity_only=True,
-            )
-            if reg.to_record() != record:
-                raise ValueError(f"registration record disagrees with manifest {path}")
-            verified.append(reg)
-        return verified
+        paths = sorted(self.registrations_dir.rglob("*.json"))
+        if workers == 1 or len(paths) < 2:
+            return [_verify_registration_file(self.root, path) for path in paths]
 
-    def _rebuild_index_unlocked(self) -> int:
+        from collections import deque
+        from concurrent.futures import Future, ProcessPoolExecutor
+        from multiprocessing import get_context
+
+        # Spawn without inheriting the writer lock or SQLite connections. Ordered
+        # results preserve registration order. Join workers before opening SQLite.
+        with ProcessPoolExecutor(
+            max_workers=min(workers, len(paths)), mp_context=get_context("spawn")
+        ) as pool:
+            # Bound queued work even on Python versions without map(buffersize).
+            pending: deque[Future[Registration]] = deque()
+            verified = []
+            try:
+                for path in paths:
+                    pending.append(pool.submit(_verify_registration_file, self.root, path))
+                    if len(pending) >= 4 * workers:
+                        verified.append(pending.popleft().result())
+                verified.extend(job.result() for job in pending)
+            finally:
+                for job in pending:
+                    job.cancel()
+            return verified
+
+    def _rebuild_index_unlocked(self, *, workers: int = 1) -> int:
         self._ensure_meta()
-        verified = self._collect_verified_registrations()
+        verified = self._collect_verified_registrations(workers)
         self._check_base_paths()
 
         def populate(conn: sqlite3.Connection, *, fresh: bool) -> None:
@@ -1141,8 +1170,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=LEGACY_IMPORT,
     )
 
-    sub.add_parser("rebuild-index", help="rebuild the SQLite index from registrations")
+    p_rebuild = sub.add_parser("rebuild-index", help="rebuild the SQLite index from registrations")
 
+    p_rebuild.add_argument("--workers", type=int, default=1, help="verification processes (1-32)")
     p_disc = sub.add_parser("discover", help="discover registered snapshots")
     p_disc.add_argument("--market", default=None)
     p_disc.add_argument("--source", default=None)
@@ -1181,7 +1211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(result, sort_keys=True))
         return 0
     if args.command == "rebuild-index":
-        result: Any = {"indexed": lib.rebuild_index()}
+        result: Any = {"indexed": lib.rebuild_index(workers=args.workers)}
     elif args.command == "register-leaf":
         reg = lib.register_leaf(
             args.leaf,
