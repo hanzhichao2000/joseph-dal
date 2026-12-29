@@ -2139,7 +2139,8 @@ def test_rebuild_rejects_wrong_row_source_and_preserves_index(tmp_path, monkeypa
     assert lib.discover() == [reg]
 
 
-def test_interrupted_rebuild_keeps_existing_coverage(tmp_path, monkeypatch):
+@pytest.fixture
+def two_leaf_library(tmp_path):
     lib = LakeLibrary(tmp_path / "lake")
     for name in ("alpha", "beta"):
         leaf = lib.root / name / "CN" / "SSE" / "spot-bar"
@@ -2151,6 +2152,13 @@ def test_interrupted_rebuild_keeps_existing_coverage(tmp_path, monkeypatch):
             demand_for("spot-bar", [D1]),
             cutover=policy([D1]),
         )
+
+    return lib
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_interrupted_rebuild_keeps_existing_coverage(two_leaf_library, monkeypatch, workers):
+    lib = two_leaf_library
 
     def contents():
         conn = sqlite3.connect(lib.index_path)
@@ -2173,5 +2181,70 @@ def test_interrupted_rebuild_keeps_existing_coverage(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lib, "_index_registration", interrupt)
     with pytest.raises(RuntimeError, match="interrupted"):
-        lib.rebuild_index()
+        lib.rebuild_index(workers=workers)
     assert contents() == before
+
+
+@pytest.mark.parametrize("workers", [True, 0, -1, 1.5, 33])
+def test_rebuild_worker_bounds(tmp_path, workers):
+    lib = LakeLibrary(tmp_path)
+    with pytest.raises(ValueError, match="workers"):
+        lib.rebuild_index(workers=workers)
+    assert not lib.index_path.exists()
+
+
+def test_parallel_rebuild_sorted_parent_writes(two_leaf_library, monkeypatch, capsys):
+    lib = two_leaf_library
+    expected = lib.discover()
+    original = lib._index_registration
+    writes = []
+
+    def record(conn, reg):
+        with pytest.raises(LakeLockError), lib.writer_lock():
+            pytest.fail("writer lock released before indexing")
+        writes.append((os.getpid(), reg.leaf, reg.pin))
+        original(conn, reg)
+
+    monkeypatch.setattr(LakeLibrary, "_index_registration", staticmethod(record))
+    lib.index_path.unlink()
+    assert main([str(lib.root), "rebuild-index", "--workers", "3"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"indexed": 2}
+    assert writes == sorted((os.getpid(), r.leaf, r.pin) for r in expected)
+    assert lib.discover() == expected
+
+
+def test_parallel_verification_failure_keeps_index(two_leaf_library):
+    lib = two_leaf_library
+    before = lib.index_path.read_bytes()
+    paths = sorted(lib.registrations_dir.rglob("*.json"))
+    for path in paths:
+        record = json.loads(path.read_bytes())
+        record["cell_count"] += 1
+        path.write_text(json.dumps(record))
+    for workers in (1, 2):
+        with pytest.raises(ValueError, match="registration record disagrees") as exc:
+            lib.rebuild_index(workers=workers)
+        assert str(paths[0]) in str(exc.value)
+    assert lib.index_path.read_bytes() == before
+
+
+def _crash_verifier(root, path):
+    from multiprocessing import parent_process
+
+    assert parent_process() is not None
+    os._exit(7)
+
+
+def test_parallel_worker_crash_does_not_publish(two_leaf_library, monkeypatch):
+    from concurrent.futures.process import BrokenProcessPool
+
+    from joseph_dal_lake import library
+
+    lib = two_leaf_library
+    lib.index_path.unlink()
+    with monkeypatch.context() as patch:
+        patch.setattr(library, "_verify_registration_file", _crash_verifier)
+        with pytest.raises(BrokenProcessPool):
+            lib.rebuild_index(workers=2)
+    assert not lib.index_path.exists()
+    assert lib.rebuild_index(workers=2) == 2
