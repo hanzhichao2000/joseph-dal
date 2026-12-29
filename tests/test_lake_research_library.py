@@ -213,7 +213,9 @@ def test_research_parent_backfill_preserves_scope_and_pin(tmp_path, monkeypatch,
     )
     for invalid in (changed, missing, missing_record, wrong_calendar, holiday_fixed):
         with pytest.raises(ValueError):
-            backfill.execute(lib, planned, authorize=True, research_request=invalid)
+            backfill.execute(
+                lib, planned, authorize=True, authorized_target=leaf, research_request=invalid
+            )
         assert current_snapshot(leaf) == old_pin
     if not resume:
         batch_root.mkdir(parents=True)
@@ -223,18 +225,24 @@ def test_research_parent_backfill_preserves_scope_and_pin(tmp_path, monkeypatch,
         marker.write_text("untouched")
         (batch_root / "export").symlink_to(outside, target_is_directory=True)
         with pytest.raises(ValueError):
-            backfill.execute(lib, planned, authorize=True, research_request=fixed)
+            backfill.execute(
+                lib, planned, authorize=True, authorized_target=leaf, research_request=fixed
+            )
         assert marker.read_text() == "untouched" and current_snapshot(leaf) == old_pin
         (batch_root / "export").unlink()
         legacy = batch_root / "export" / "_fixed"
         legacy.mkdir(parents=True)
         os.link(marker, legacy / "old-input")
         with pytest.raises(ValueError, match="acquisition evidence"):
-            backfill.execute(lib, planned, authorize=True, research_request=fixed)
+            backfill.execute(
+                lib, planned, authorize=True, authorized_target=leaf, research_request=fixed
+            )
         assert current_snapshot(leaf) == old_pin
         manifest = json.loads((new_root / f"{current_snapshot(new_root)}.json").read_text())
         acquisition_log.write_text(json.dumps(manifest["batches"][0]["fetched_at"]))
-    outcome = backfill.execute(lib, planned, authorize=True, research_request=fixed)
+    outcome = backfill.execute(
+        lib, planned, authorize=True, authorized_target=leaf, research_request=fixed
+    )
     if not resume:
         assert marker.read_text() == "untouched"
     new_pin = outcome["pin"]
@@ -255,4 +263,6 @@ def test_research_parent_backfill_preserves_scope_and_pin(tmp_path, monkeypatch,
     assert [r.pin for r in lib.discover(capability=cap, current_only=True)] == [new_pin]
     assert lib.rebuild_index() == 2
     with pytest.raises(ValueError):
-        backfill.execute(lib, planned, authorize=True, research_request=fixed)
+        backfill.execute(
+            lib, planned, authorize=True, authorized_target=leaf, research_request=fixed
+        )

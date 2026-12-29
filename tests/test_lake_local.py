@@ -950,13 +950,40 @@ def test_backfill_cli_resume_and_strict_local(tmp_path, monkeypatch, capsys):
     assert len(json.loads(capsys.readouterr().out)["missing"]) == 2
     assert not calls
     with pytest.raises(RuntimeError, match="interrupted"):
-        main([str(lib_root), "backfill-execute", str(plan_file), "--authorize-acquisition"])
-    main([str(lib_root), "backfill-execute", str(plan_file), "--authorize-acquisition"])
+        main(
+            [
+                str(lib_root),
+                "backfill-execute",
+                str(plan_file),
+                "--authorize-acquisition",
+                "--authorize-target",
+                str(lib_root / "alpha/CN/SSE/spot-bar"),
+            ]
+        )
+    main(
+        [
+            str(lib_root),
+            "backfill-execute",
+            str(plan_file),
+            "--authorize-acquisition",
+            "--authorize-target",
+            str(lib_root / "alpha/CN/SSE/spot-bar"),
+        ]
+    )
     result = json.loads(capsys.readouterr().out)
     assert result["pin"]
     assert calls == [dates[0], dates[1], dates[1]]
     with pytest.raises(ValueError, match="stale"):
-        main([str(lib_root), "backfill-execute", str(plan_file), "--authorize-acquisition"])
+        main(
+            [
+                str(lib_root),
+                "backfill-execute",
+                str(plan_file),
+                "--authorize-acquisition",
+                "--authorize-target",
+                str(lib_root / "alpha/CN/SSE/spot-bar"),
+            ]
+        )
     main([str(lib_root), "backfill-plan", str(request_file)])
     new_plan = json.loads(capsys.readouterr().out)
     assert new_plan["batches"] == []
@@ -1001,11 +1028,15 @@ def test_backfill_preserves_parent_scope_and_rejects_stale_plan(tmp_path, monkey
             calendar_provider(), make_row_provider("alpha-v1", "spot-bar")
         ),
     )
-    result = backfill.execute(lib, planned, authorize=True)
+    result = backfill.execute(
+        lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+    )
     rows = read_snapshot(leaf, result["pin"], demand_for("spot-bar", [D1, D2]))
     assert {row["day"] for row in rows} == {D1, D2}
     with pytest.raises(ValueError, match="stale"):
-        backfill.execute(lib, planned, authorize=True)
+        backfill.execute(
+            lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+        )
 
 
 def test_backfill_checks_saved_batches_before_fetching(tmp_path, monkeypatch):
@@ -1050,16 +1081,22 @@ def test_backfill_checks_saved_batches_before_fetching(tmp_path, monkeypatch):
 
     monkeypatch.setattr(backfill, "export_window", interrupted)
     with pytest.raises(RuntimeError, match="stop"):
-        backfill.execute(lib, planned, authorize=True)
+        backfill.execute(
+            lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+        )
     batch = next((tmp_path / "alpha/CN/SSE/spot-bar/_backfill").rglob("CURRENT")).parent
     pin = current_snapshot(batch)
     assert pin
     (batch / f"{pin}.json").write_text("{}")
     with pytest.raises(ValueError, match="digest"):
-        backfill.execute(lib, planned, authorize=True)
+        backfill.execute(
+            lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+        )
     assert len(calls) == 2
     with lib.writer_lock(), pytest.raises(LakeLockError):
-        backfill.execute(lib, planned, authorize=True)
+        backfill.execute(
+            lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+        )
 
 
 def test_backfill_batches_months_and_exact_rosters(tmp_path):
@@ -1152,7 +1189,9 @@ def test_backfill_grouped_export_requires_producer_timestamps(tmp_path, monkeypa
             calendar_provider(), make_row_provider("alpha-v1", "spot-bar")
         ),
     )
-    result = backfill.execute(lib, planned, authorize=True)
+    result = backfill.execute(
+        lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+    )
     leaf = tmp_path / "alpha/CN/SSE/spot-bar"
     rows = read_snapshot(leaf, result["pin"], demand_for("spot-bar", [D1, D2], ("AAA", "BBB")))
     assert len(rows) == 4
@@ -1220,7 +1259,14 @@ DAL_PROVIDERS = {"alpha-v1": bars, "fixture-cal": calendar}
     planfile = tmp_path / "plan.json"
     planfile.write_text(plan_run.stdout)
     first = subprocess.run(
-        base + ["backfill-execute", str(planfile), "--authorize-acquisition"],
+        base
+        + [
+            "backfill-execute",
+            str(planfile),
+            "--authorize-acquisition",
+            "--authorize-target",
+            str(root / "alpha/CN/SSE/spot-bar"),
+        ],
         env=env,
         check=False,
         capture_output=True,
@@ -1228,7 +1274,14 @@ DAL_PROVIDERS = {"alpha-v1": bars, "fixture-cal": calendar}
     )
     assert first.returncode != 0, first.stdout
     second = subprocess.run(
-        base + ["backfill-execute", str(planfile), "--authorize-acquisition"],
+        base
+        + [
+            "backfill-execute",
+            str(planfile),
+            "--authorize-acquisition",
+            "--authorize-target",
+            str(root / "alpha/CN/SSE/spot-bar"),
+        ],
         env=env,
         check=False,
         capture_output=True,
@@ -1278,16 +1331,22 @@ def test_backfill_cache_hit_without_acquisition_evidence_fails(tmp_path, monkeyp
         backfill, "_acquisition_times", lambda *a: (_ for _ in ()).throw(RuntimeError("interrupt"))
     )
     with pytest.raises(RuntimeError, match="interrupt"):
-        backfill.execute(lib, planned, authorize=True)
+        backfill.execute(
+            lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+        )
     evidence_path = next((tmp_path / "alpha/CN/SSE/spot-bar/_backfill").rglob("acquisition.json"))
     evidence = json.loads(evidence_path.read_text())
     evidence_path.unlink()
     monkeypatch.setattr(backfill, "_acquisition_times", original)
     with pytest.raises(ValueError, match="acquisition evidence"):
-        backfill.execute(lib, planned, authorize=True)
+        backfill.execute(
+            lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+        )
     assert len(bars.calls) == 1
     external.write_text(json.dumps(evidence))
-    result = backfill.execute(lib, planned, authorize=True)
+    result = backfill.execute(
+        lib, planned, authorize=True, authorized_target=lib.root / "alpha/CN/SSE/spot-bar"
+    )
     assert result["pin"]
     assert len(bars.calls) == 1
 
@@ -1409,7 +1468,9 @@ def test_terms_backfill_binds_catalog_and_reuses_complete_day(tmp_path, monkeypa
     }
     plan = backfill.plan(lib, request)
     assert calls == []
-    result = backfill.execute(lib, plan, authorize=True)
+    result = backfill.execute(
+        lib, plan, authorize=True, authorized_target=lib.root / "terms/CN/CFFEX/execution-terms"
+    )
     assert result["pin"] and len(calls) == 1
     complete = backfill.plan(lib, request)
     assert complete["batches"] == []
@@ -1619,7 +1680,12 @@ def test_terms_backfill_four_products_offline(tmp_path, monkeypatch, product):
         "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
     }
     monkeypatch.setattr(backfill, "discover_export_providers", lambda *args, **kwargs: providers)
-    result = backfill.execute(lib, backfill.plan(lib, request), authorize=True)
+    result = backfill.execute(
+        lib,
+        backfill.plan(lib, request),
+        authorize=True,
+        authorized_target=lib.root / "fixture/CN/CFFEX/execution-terms",
+    )
     leaf = lib.root / leaf_relative_path("fixture", "CN", "CFFEX", terms)
     rows = read_snapshot(leaf, result["pin"], [CoverageCell(terms, D1, None)])
     assert len(rows) == 1 and rows[0]["symbol"] == contract
@@ -1743,7 +1809,12 @@ def test_terms_backfill_four_products_offline(tmp_path, monkeypatch, product):
         missing_margin[0] = True
         incomplete_lib = LakeLibrary(tmp_path / "incomplete-terms")
         with pytest.raises(DalHostError, match="failed acquisition"):
-            backfill.execute(incomplete_lib, backfill.plan(incomplete_lib, request), authorize=True)
+            backfill.execute(
+                incomplete_lib,
+                backfill.plan(incomplete_lib, request),
+                authorize=True,
+                authorized_target=incomplete_lib.root / "fixture/CN/CFFEX/execution-terms",
+            )
         incomplete_leaf = incomplete_lib.root / leaf_relative_path("fixture", "CN", "CFFEX", terms)
         assert current_snapshot(incomplete_leaf) is None
         assert current_snapshot(leaf) == result["pin"]
@@ -1897,10 +1968,17 @@ def test_terms_backfill_resumes_verified_bound_batch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(backfill, "export_window", interrupted)
     with pytest.raises(RuntimeError, match="interrupted"):
-        backfill.execute(lib, plan, authorize=True)
+        backfill.execute(
+            lib,
+            plan,
+            authorize=True,
+            authorized_target=lib.root / "fixture/CN/CFFEX/execution-terms",
+        )
     leaf = lib.root / leaf_relative_path("fixture", "CN", "CFFEX", "execution-terms")
     assert current_snapshot(leaf) is None
-    result = backfill.execute(lib, plan, authorize=True)
+    result = backfill.execute(
+        lib, plan, authorize=True, authorized_target=lib.root / "fixture/CN/CFFEX/execution-terms"
+    )
     assert calls == list(days)
     complete = backfill.plan(lib, request)
     assert complete["batches"] == []

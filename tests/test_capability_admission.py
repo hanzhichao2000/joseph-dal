@@ -2963,3 +2963,36 @@ def test_memory_scoped_reads_and_cutoff_share_stream_rules(tmp_path: Path) -> No
             assert opened.next()["close"] == 1.0
         finally:
             opened.close()
+
+
+def test_profile_scope_does_not_fill_from_alternative(tmp_path: Path) -> None:
+    from joseph_dal.preparation import resolve_profile
+
+    capability = "spot-bar"
+    first, second = _spot_event(DAY, "X"), _spot_event(NEXT, "X")
+    cache = tmp_path / "cache"
+    providers = {}
+    for name, event in (("one", first), ("two", second)):
+        namespace = cache / ("provider-" + sha256(name.encode()).hexdigest())
+        _event_revision(namespace / "revision", capability, [event], revision_id=name)
+        providers[name] = _file_provider(name, capability, [event])
+    request = _request(
+        tmp_path,
+        {capability: {first[0], second[0]}},
+        {capability: ["one", "two"]},
+        providers,
+        cache_dir=cache,
+        allow_partial=True,
+        read_policy="local_first",
+    )
+    primary = resolve_profile(request)
+    assert primary.sources == {capability: ("one",)}
+    assert admit_capabilities(primary).window(capability).gaps == {second[0]}
+    with pytest.raises(AdmissionError, match="not authorized"):
+        resolve_profile(request, selections={capability: "two"})
+    alternate = resolve_profile(
+        request, selections={capability: "two"}, allowed={capability: ["two"]}
+    )
+    assert alternate.demands == primary.demands
+    assert alternate.sources != primary.sources
+    assert admit_capabilities(alternate).window(capability).gaps == {first[0]}
