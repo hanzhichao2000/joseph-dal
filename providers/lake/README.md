@@ -297,3 +297,27 @@ is verified against them before reuse. Supply the original UTC acquisition log;
 no acquisition time is synthesized. Each requested date must be a trading day in
 the pinned calendar. Publication preserves the complete parent scope and rejects
 a stale parent. Ordinary calls retain their existing defaults.
+
+## Correcting a legacy market label
+
+New publications use the path market (for example CN) for `cutover.market`.
+Keep the exchange in its own field. Old pins remain readable. For an existing
+registered single-source leaf, first confirm that its registration and path
+are correct. Preview against a reviewed current pin before publishing.
+
+```sh
+joseph-dal-lake "$root" repair-market "$leaf" --expected-pin "$old"
+joseph-dal-lake "$root" repair-market "$leaf" --expected-pin "$old" --apply
+```
+
+Use the canonical relative leaf path. The successor retains the batches,
+coverage and origin. Only the parent and market change in its manifest.
+A stale parent, an already matching label or a research catalog is rejected.
+Check the new registration and run backfill-plan for the original cells.
+Consumers pinned to the old snapshot continue to use it.
+
+For local ETF observations, the reader accepts the matching historical exchange
+label or the market label on the same exchange path. New observations use CN.
+A correction does not infer units or tradability, or fill missing amounts.
+If a durability error occurs after pointer replacement, check the current pin
+and its registration before retrying with an old expected pin.

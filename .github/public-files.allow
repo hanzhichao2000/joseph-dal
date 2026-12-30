@@ -45,6 +45,8 @@ providers/lake/pyproject.toml
 providers/lake/src/joseph_dal_lake/__init__.py
 providers/lake/src/joseph_dal_lake/backfill.py
 providers/lake/src/joseph_dal_lake/library.py
+providers/lake/src/joseph_dal_lake/market_repair.py
+providers/lake/src/joseph_dal_lake/observations.py
 providers/tiingo/README.md
 providers/tiingo/pyproject.toml
 providers/tiingo/src/joseph_dal_tiingo/__init__.py
@@ -197,6 +199,9 @@ tests/test_lake_admission.py
 tests/test_lake_backfill_authorization.py
 tests/test_lake_daily_research.py
 tests/test_lake_local.py
+tests/test_lake_market_guard.py
+tests/test_lake_market_repair.py
+tests/test_lake_observations.py
 tests/test_lake_reader.py
 tests/test_lake_research_library.py
 tests/test_lake_research_sessions.py
