@@ -6,6 +6,7 @@
 AGENTS.md
 LICENSE
 README.md
+docs/provider-contracts/capability-metadata.md
 docs/provider-contracts/capability-schemas.md
 docs/provider-contracts/daily-selection.md
 docs/provider-contracts/futures-member-positions.md
@@ -138,6 +139,7 @@ tests/test_cache_retirement.py
 tests/test_capability_admission.py
 tests/test_capability_context_validation.py
 tests/test_capability_ids.py
+tests/test_capability_metadata_adapter.py
 tests/test_capability_retired_and_projection.py
 tests/test_catalog_coverage_complete.py
 tests/test_catalog_empty_proof.py
@@ -262,4 +264,5 @@ tests/test_universe_filter.py
 tests/test_v2_export.py
 tests/test_verified_stream.py
 tests/test_verify.py
+tools/capability_metadata.py
 uv.lock
