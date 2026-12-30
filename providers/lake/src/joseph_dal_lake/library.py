@@ -744,6 +744,8 @@ class LakeLibrary:
         research_catalog_cutoff: datetime | None = None,
     ) -> Registration:
         """Publish while the caller holds this library's writer lock."""
+        if cutover.market != market:
+            raise ValueError("cutover market differs from registration market")
         items = list(exports)
         scope = frozenset(demand)
         if not items or not scope:
@@ -1228,6 +1230,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("library", help="local lake library root")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    fix = sub.add_parser("repair-market", help="preview a registered leaf market correction")
+    fix.add_argument("leaf", help="canonical leaf path relative to the library")
+    fix.add_argument("--expected-pin", required=True, help="reviewed CURRENT digest")
+    fix.add_argument("--apply", action="store_true", help="publish the metadata successor")
+
     p_reg = sub.add_parser("register-leaf", help="register an existing single-source leaf")
     p_reg.add_argument("leaf", help="leaf directory relative to the library root")
     p_reg.add_argument("--source-family", required=True)
@@ -1265,8 +1272,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     lib = LakeLibrary(
-        args.library, create=args.command not in {"backfill-plan", "backfill-execute"}
+        args.library,
+        create=args.command not in {"backfill-plan", "backfill-execute", "repair-market"},
     )
+    if args.command == "repair-market":
+        from joseph_dal_lake.market_repair import repair
+
+        correction = repair(lib, args.leaf, args.expected_pin, apply=args.apply)
+        print(json.dumps(correction, sort_keys=True))
+        return 0
     if args.command in {"backfill-plan", "backfill-execute"}:
         from joseph_dal_lake.backfill import execute, plan
 
