@@ -2129,9 +2129,9 @@ def test_rebuild_rejects_wrong_row_source_and_preserves_index(tmp_path, monkeypa
     select = lake_snapshot._select
 
     def wrong_source(*args, **kwargs):
-        rows, clocks, empty = select(*args, **kwargs)
-        rows[0]["data_provider"] = "other"
-        return rows, clocks, empty
+        result = select(*args, **kwargs)
+        result[0][0]["data_provider"] = "other"
+        return result
 
     monkeypatch.setattr(lake_snapshot, "_select", wrong_source)
     with pytest.raises(ValueError, match="rows disagree"):

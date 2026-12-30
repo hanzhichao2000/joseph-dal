@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from joseph_dal.batch import select_preflight
@@ -200,6 +202,64 @@ class BundleManifestPlan:
         return role.preflight_manifest(requested) if role.kind == "receipt" else None
 
 
+@dataclass(frozen=True)
+class _PreparedBundle:
+    pid: int
+    path: Path
+    digest: str
+    roots: tuple[Path, ...]
+    plan: BundleManifestPlan
+
+
+# One immutable snapshot-only plan. Never retain providers, requests, consumer
+# cutoffs or admitted receipts. A different binding takes the normal cold path.
+_MAX_BUNDLE_BYTES = 16 * 1024**2
+_prepared_bundle: _PreparedBundle | None = None
+
+
+def _role_source(
+    request: Any, registry: Any, validated_sources: Mapping[str, tuple[str, ...]], role_key: str
+) -> tuple[Any, str, str]:
+    from joseph_dal.admission import AdmissionError
+
+    try:
+        canonical = registry.validate(role_key)
+    except ValueError as exc:
+        raise AdmissionError(f"invalid manifest role key {role_key!r}: {exc}") from None
+    if canonical != role_key:
+        raise AdmissionError(f"manifest role key must be canonical capability id, got {role_key!r}")
+    provider_ids = validated_sources.get(canonical)
+    if not provider_ids:
+        raise AdmissionError(f"manifest role {role_key!r} has no configured source")
+    if len(provider_ids) != 1:
+        raise AdmissionError(f"manifest role {role_key!r} requires exactly one source provider")
+    registration = request.providers[provider_ids[0]]
+    declaration = registration.capabilities.get(canonical)
+    if declaration is None:
+        raise AdmissionError(
+            f"manifest role provider {provider_ids[0]!r} lacks capability {canonical!r}"
+        )
+    source = declaration.source
+    schema_version = declaration.schema_version
+    return registration, source, schema_version
+
+
+def _check_bundle_demands(request: Any, registry: Any, roles: Mapping[str, BundleRole]) -> None:
+    from joseph_dal.admission import AdmissionError
+
+    for raw_capability, raw_cells in request.demands.items():
+        demanded = registry.validate(raw_capability) if isinstance(raw_capability, str) else None
+        if demanded is None or demanded not in roles:
+            raise AdmissionError(
+                f"manifest has no fixed role for demanded capability {raw_capability!r}"
+            )
+        cells = frozenset(raw_cells)
+        if cells and not cells <= roles[demanded].covered:
+            raise AdmissionError(
+                f"manifest role {demanded!r} fixed scope mismatch: demand outside fixed scope"
+            )
+
+
 def load_bundle_plan(
     request: Any,
     registry: Any,
@@ -208,6 +268,7 @@ def load_bundle_plan(
     """Authenticate manifest bytes, then independently verify every role's receipts and scope."""
     from joseph_dal.admission import AdmissionError
 
+    global _prepared_bundle
     ref = request.manifest
     if request.authority is not None:
         raise AdmissionError(
@@ -220,8 +281,27 @@ def load_bundle_plan(
         raw = manifest_path.read_bytes()
     except OSError as exc:
         raise AdmissionError(f"manifest file unreadable: {exc}") from None
-    if sha256(raw).hexdigest() != ref.sha256.lower():
+    digest = sha256(raw).hexdigest()
+    if digest != ref.sha256.lower():
         raise AdmissionError("manifest file sha256 mismatch")
+    prepared = _prepared_bundle
+    if (
+        prepared is not None
+        and prepared.pid == os.getpid()
+        and prepared.path == manifest_path
+        and prepared.digest == digest
+    ):
+        for root, role in zip(prepared.roots, prepared.plan.roles.values(), strict=True):
+            _, source, version = _role_source(request, registry, validated_sources, role.capability)
+            if (source, version) != (role.source, role.schema_version):
+                break
+            if root.resolve() != role.lake_pin.root:
+                break
+        else:
+            # LakeChecks still verifies each current provider, pin layout and
+            # interval before consumption. No caller authorization is cached.
+            _check_bundle_demands(request, registry, prepared.plan.roles)
+            return prepared.plan
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError) as exc:
@@ -232,32 +312,16 @@ def load_bundle_plan(
         raise AdmissionError("manifest bundle version must be integer 1")
     if set(doc) != {"version", "roles"} or not isinstance(doc.get("roles"), Mapping):
         raise AdmissionError("manifest bundle requires exactly version and a roles mapping")
+    roots: list[Path] = []
     roles_doc = doc["roles"]
     roles: dict[str, BundleRole] = {}
     for role_key, entry in roles_doc.items():
-        try:
-            canonical = registry.validate(role_key)
-        except ValueError as exc:
-            raise AdmissionError(f"invalid manifest role key {role_key!r}: {exc}") from None
-        if canonical != role_key:
-            raise AdmissionError(
-                f"manifest role key must be canonical capability id, got {role_key!r}"
-            )
+        canonical = role_key
+        registration, source, schema_version = _role_source(
+            request, registry, validated_sources, role_key
+        )
         if not isinstance(entry, Mapping):
             raise AdmissionError(f"manifest role {role_key!r} must be an object")
-        provider_ids = validated_sources.get(canonical)
-        if not provider_ids:
-            raise AdmissionError(f"manifest role {role_key!r} has no configured source")
-        if len(provider_ids) != 1:
-            raise AdmissionError(f"manifest role {role_key!r} requires exactly one source provider")
-        registration = request.providers[provider_ids[0]]
-        declaration = registration.capabilities.get(canonical)
-        if declaration is None:
-            raise AdmissionError(
-                f"manifest role provider {provider_ids[0]!r} lacks capability {canonical!r}"
-            )
-        source = declaration.source
-        schema_version = declaration.schema_version
         receipt_name = getattr(registration.provider, "receipt_name", "receipt.json")
 
         if any(k in entry for k in ("pin", "root", "scope")):
@@ -280,6 +344,7 @@ def load_bundle_plan(
             snap_root = Path(snap_root_value)
             if not snap_root.is_absolute():
                 snap_root = manifest_path.parent / snap_root
+            roots.append(snap_root)
             snap_root = snap_root.resolve()
             try:
                 _, interval = snapshot_layout(snap_root, pin_hex, canonical)
@@ -388,18 +453,11 @@ def load_bundle_plan(
             frozenset(covered),
             research_catalog=research_catalog,
         )
-    for raw_capability, raw_cells in request.demands.items():
-        demanded = registry.validate(raw_capability) if isinstance(raw_capability, str) else None
-        if demanded not in roles:
-            raise AdmissionError(
-                f"manifest has no fixed role for demanded capability {raw_capability!r}"
-            )
-        cells = frozenset(raw_cells)
-        if cells and not cells <= roles[demanded].covered:
-            raise AdmissionError(
-                f"manifest role {demanded!r} fixed scope mismatch: demand outside fixed scope"
-            )
-    return BundleManifestPlan(roles)
+    _check_bundle_demands(request, registry, roles)
+    plan = BundleManifestPlan(MappingProxyType(roles))
+    if len(raw) <= _MAX_BUNDLE_BYTES and len(roots) == len(roles):
+        _prepared_bundle = _PreparedBundle(os.getpid(), manifest_path, digest, tuple(roots), plan)
+    return plan
 
 
 def _without_binding(ctx: Any) -> Any:
@@ -552,9 +610,11 @@ def verify_snapshot_role_scopes(
         # cutoffs, without copying the verified rows.
         try:
             if cap == "future-contract-catalog" and _is_research_catalog_snapshot(
-                pin.root, pin.digest
+                pin.root, pin.digest, for_scope_check=True
             ):
-                clocks, _covered_empty = _verify_research_snapshot_scope(pin.root, pin.digest)
+                clocks, _covered_empty = _verify_research_snapshot_scope(
+                    pin.root, pin.digest, populate_cache=True
+                )
             else:
                 _rows, clocks, _covered_empty = _snapshot_inputs(
                     pin.root, pin.digest, pin.scope, scope_only=True

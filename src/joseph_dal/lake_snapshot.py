@@ -9,12 +9,13 @@ import re
 import sys
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
+from types import MappingProxyType
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -24,7 +25,7 @@ from joseph_dal._locks import LOCK_EX, flock
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.export import _demand_from_json
-from joseph_dal.file_reader import _document, open_export
+from joseph_dal.file_reader import _document, _scan_minute_export, open_export
 from joseph_dal.partitioned import _isolate_payload, read_partition_manifest
 from joseph_dal.preflight import _cells
 from joseph_dal.row_store import COMPLETENESS_PATH, _pack
@@ -183,6 +184,49 @@ def catalog_clocks(revision: AdmittedRevision) -> dict[CoverageCell, datetime]:
     return result
 
 
+@dataclass(frozen=True)
+class _ResearchReceipt:
+    provider: str
+    path: Path
+    record: RevisionRecord
+    scope: frozenset[CoverageCell]
+    chosen: frozenset[CoverageCell]
+
+    def authorize(
+        self, revision: AdmittedRevision, cells: frozenset[CoverageCell], cutoff: datetime
+    ) -> None:
+        from joseph_dal.file_reader import _registration
+        from joseph_dal.row_store import iter_research_catalog
+
+        registration = _registration(self.provider, self.record, revision, list(self.scope))
+        for _ in iter_research_catalog(
+            revision, spec=registration.provider.row_spec, cells=cells, cutoff=cutoff
+        ):
+            pass
+
+
+@dataclass
+class _MinuteScope:
+    """Transactional staging for disjoint batches. No row leaves before validation."""
+
+    rows: list[tuple[datetime, str, CoverageCell, dict[str, Any]]] | None
+    coordinates: set[tuple[CoverageCell, datetime, str]] = field(default_factory=set)
+
+    def add(
+        self, cell: CoverageCell, event: datetime, row: dict[str, Any], meta: dict[str, Any]
+    ) -> None:
+        symbol = str(row.get("symbol"))
+        key = cell, event, symbol
+        if key in self.coordinates:
+            raise ValueError(f"duplicate coordinate {cell}")
+        self.coordinates.add(key)
+        if self.rows is not None:
+            if len(self.rows) >= _PURE_CACHE_MAX_ROWS:
+                self.rows = None
+            else:
+                self.rows.append((event, symbol, cell, {**row, **meta}))
+
+
 def _rows(
     root: Path,
     batch: dict[str, Any],
@@ -192,6 +236,9 @@ def _rows(
     empty: dict[CoverageCell, set[str]],
     research_catalog_cutoff: datetime | None = None,
     research_requested: frozenset[CoverageCell] | None = None,
+    receipts: list[_ResearchReceipt] | None = None,
+    *,
+    minute_scope: _MinuteScope | None = None,
 ) -> Iterable[tuple[CoverageCell, datetime, dict[str, Any]]]:
     doc = copy.deepcopy(batch["manifest"])
     zone = ZoneInfo(batch["timezone"])
@@ -244,22 +291,27 @@ def _rows(
                 from joseph_dal.row_store import _read_research_catalog_evidence
 
                 _, source_evidence, _ = _read_research_catalog_evidence(revision_obj)
+                receipt = _ResearchReceipt(
+                    doc["provider"],
+                    path,
+                    revision_obj.record,
+                    rev_scope,
+                    frozenset(
+                        cell
+                        for cell in rev_scope
+                        if chunk["source"]
+                        == (
+                            policy.history
+                            if cell.day is not None and cell.day <= policy.day
+                            else policy.increment
+                        )
+                    ),
+                )
+                if receipts is not None:
+                    receipts.append(receipt)
                 selected = rev_scope & (research_requested or frozenset())
                 if selected and research_catalog_cutoff is not None:
-                    from joseph_dal.file_reader import _registration
-                    from joseph_dal.row_store import iter_research_catalog
-
-                    registration = _registration(
-                        doc["provider"], revision_obj.record, revision_obj, list(rev_scope)
-                    )
-                    list(
-                        iter_research_catalog(
-                            revision_obj,
-                            spec=registration.provider.row_spec,
-                            cells=selected,
-                            cutoff=research_catalog_cutoff,
-                        )
-                    )
+                    receipt.authorize(revision_obj, selected, research_catalog_cutoff)
                 if any(
                     cell not in source_evidence or source_evidence[cell]["fetched_at"] != when
                     for cell in rev_scope
@@ -287,83 +339,265 @@ def _rows(
         raise ValueError("research snapshot requires an explicit cutoff")
     if not research and research_catalog_cutoff is not None:
         raise ValueError("research snapshots cannot mix ordinary exports")
-    # Validate the complete retained export at its recorded cutoff.  The requested
-    # cells were independently verified above at the consumer's decision cutoff.
+    # Validate the complete retained export at its recorded cutoff. Replay
+    # authorizes requested cells separately, including on cache hits.
     stream_cutoff = datetime.fromisoformat(doc["research_catalog_cutoff"]) if research else None
-    stream = open_export(doc, research_catalog_cutoff=stream_cutoff)
-    seen = set()
-    try:
-        while (event := stream.peek()) is not None:
-            row = stream.next()
-            cell = snapshot_cell(policy.capability_id, row)
-            if cell not in revisions:
-                raise ValueError(f"row outside scope {cell}")
-            if policy.interval:
-                if not row.get("bar_timestamp"):
-                    raise ValueError("minute bars require explicit bar_timestamp")
-                bar = datetime.fromisoformat(str(row["bar_timestamp"]))
-                if bar.utcoffset() is None or bar > event:
-                    raise ValueError("invalid bar_timestamp")
-                local = bar.astimezone(zone)
-                start = batch["session_open"]
-                if not start:
-                    raise ValueError("minute bars require a local session open")
+    opening: datetime | None = None
+    interval = timedelta(minutes=policy.interval) if policy.interval else None
+    seen: set[CoverageCell] = set()
+
+    def validate(
+        event: datetime, row: dict[str, Any]
+    ) -> tuple[CoverageCell, datetime, dict[str, Any]]:
+        nonlocal opening
+        cell = snapshot_cell(policy.capability_id, row)
+        if cell not in revisions:
+            raise ValueError(f"row outside scope {cell}")
+        if interval is not None:
+            if not row.get("bar_timestamp"):
+                raise ValueError("minute bars require explicit bar_timestamp")
+            bar = datetime.fromisoformat(str(row["bar_timestamp"]))
+            if bar.utcoffset() is None or bar > event:
+                raise ValueError("invalid bar_timestamp")
+            local = bar.astimezone(zone)
+            start = batch["session_open"]
+            if not start:
+                raise ValueError("minute bars require a local session open")
+            if opening is None or opening.date() != local.date():
                 opening = datetime.combine(
                     local.date(), datetime.strptime(start, "%H:%M").time(), zone
                 )
-                if local <= opening or (local - opening) % timedelta(minutes=policy.interval):
-                    raise ValueError("ambiguous minute opening observation")
-                event = bar.astimezone(UTC)
-            if policy.capability_id != "trading-calendar" and (
-                (row.get("availability_basis") == "assumed" and not research)
-                or not row.get("known_at")
-                or datetime.fromisoformat(str(row["known_at"])).utcoffset() is None
+            if local <= opening or (local - opening) % interval:
+                raise ValueError("ambiguous minute opening observation")
+            event = bar.astimezone(UTC)
+        if policy.capability_id != "trading-calendar" and (
+            (row.get("availability_basis") == "assumed" and not research)
+            or not row.get("known_at")
+            or datetime.fromisoformat(str(row["known_at"])).utcoffset() is None
+        ):
+            raise ValueError(f"unproven known_at {cell}")
+        seen.add(cell)
+        rid, when = revisions[cell]
+        meta = {
+            "data_provider": doc["chunks"][0]["source"],
+            "source_revision": rid,
+            "fetched_at": when,
+        }
+        if any(k in row and row[k] != v for k, v in meta.items()):
+            raise ValueError(f"conflicting provenance {cell}")
+        return cell, event, meta
+
+    def observe(stamp: datetime, row: dict[str, Any]) -> None:
+        assert minute_scope is not None
+        cell, event, meta = validate(stamp, row)
+        minute_scope.add(cell, event, row, meta)
+
+    start_index = len(minute_scope.rows) if minute_scope and minute_scope.rows else 0
+    if minute_scope is None or not _scan_minute_export(doc, observe):
+        if minute_scope is not None:
+            minute_scope.coordinates.clear()
+            if minute_scope.rows is not None:
+                del minute_scope.rows[start_index:]
+            seen.clear()
+        stream = open_export(doc, research_catalog_cutoff=stream_cutoff)
+        try:
+            while (event := stream.peek()) is not None:
+                row = stream.next()
+                if minute_scope is not None:
+                    observe(event, row)
+                else:
+                    cell, event, meta = validate(event, row)
+                    yield cell, event, {**row, **meta}
+        finally:
+            stream.close()
+    if local_empty & seen:
+        overlap = sorted(local_empty & seen, key=lambda c: (str(c.day), str(c.symbol)))
+        raise ValueError(f"empty catalog cell carries rows {overlap[:3]}")
+    if set(revisions) - local_empty != seen:
+        raise ValueError(f"export gap {set(revisions) - local_empty - seen}")
+
+
+@dataclass(frozen=True)
+class _MinuteIndex:
+    """Immutable revision slices derived only from a fully verified minute pin."""
+
+    policy: Cutover
+    by_cell: Mapping[CoverageCell, tuple[int, ...]]
+    revisions: tuple[tuple[frozenset[CoverageCell], bytes], ...]
+    size: int
+
+    def window(self, requested: frozenset[CoverageCell]) -> frozenset[CoverageCell]:
+        selected = {i for cell in requested for i in self.by_cell[cell]}
+        # Never infer coverage from just one side of an overlapping cutover.
+        return frozenset(
+            cell
+            for i in selected
+            for cell in self.revisions[i][0]
+            if selected.issuperset(self.by_cell[cell])
+        )
+
+    def batches(self, cells: frozenset[CoverageCell]) -> Iterable[dict[str, Any]]:
+        for i in sorted({i for cell in cells for i in self.by_cell[cell]}):
+            yield json.loads(self.revisions[i][1])
+
+
+_MAX_INDEX_BYTES = 32 * 1024**2
+
+
+def _minute_index(doc: dict[str, Any], budget: int) -> _MinuteIndex | None:
+    policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
+    if not policy.interval:
+        return None
+    revisions: list[tuple[frozenset[CoverageCell], bytes]] = []
+    by_cell: dict[CoverageCell, tuple[int, ...]] = {}
+    size = 0
+    for batch in doc["batches"]:
+        manifest = batch["manifest"]
+        for chunk in manifest["chunks"]:
+            for rev in chunk["revisions"]:
+                cells = _demand_from_json(rev["scope"])
+                rid = rev["record"]["revision_id"]
+                # Keep one independently replayable slice, never the mutable JSON tree.
+                part = dict(chunk, revisions=[rev], demand=_cells(cells))
+                export = dict(manifest, chunks=[part], expected_chunks=[chunk["window"]])
+                times = {rid: batch["fetched_at"][rid]}
+                packed = _json(dict(batch, manifest=export, fetched_at=times))
+                size += len(packed)
+                if size > min(_MAX_INDEX_BYTES, budget):
+                    return None
+                for cell in cells:
+                    by_cell[cell] = (*by_cell.get(cell, ()), len(revisions))
+                revisions.append((cells, packed))
+    return _MinuteIndex(policy, MappingProxyType(by_cell), tuple(revisions), size)
+
+
+def _requested_batches(
+    batches: list[dict[str, Any]], requested: frozenset[CoverageCell]
+) -> Iterable[dict[str, Any]]:
+    """Replay complete intersecting revisions of an already verified snapshot."""
+    for batch in batches:
+        manifest = batch["manifest"]
+        chunks = []
+        for chunk in manifest["chunks"]:
+            revisions = []
+            demand: set[CoverageCell] = set()
+            for revision in chunk["revisions"]:
+                cells = _demand_from_json(revision["scope"])
+                if not cells.isdisjoint(requested):
+                    revisions.append(revision)
+                    demand.update(cells)
+            if revisions:
+                chunks.append(dict(chunk, revisions=revisions, demand=_cells(demand)))
+        if chunks:
+            windows = [chunk["window"] for chunk in chunks]
+            yield dict(batch, manifest=dict(manifest, chunks=chunks, expected_chunks=windows))
+
+
+def _stream_minute_scope(
+    root: Path, batches: list[dict[str, Any]], policy: Cutover, scope: frozenset[CoverageCell]
+) -> tuple[bool, list[dict[str, Any]] | None]:
+    """Check disjoint minute batches, retaining rows only within the cache budget."""
+    # Publication counts are only a retention hint. Neither coverage nor row
+    # integrity is inferred from them. Malformed or missing hints are optional.
+    estimate = 0
+    covered: set[CoverageCell] = set()
+    for batch in batches:
+        for chunk in batch["manifest"]["chunks"]:
+            markers = chunk.get("pit_availability")
+            if isinstance(markers, list):
+                estimate += sum(
+                    item["rows"]
+                    for item in markers
+                    if isinstance(item, dict) and type(item.get("rows")) is int
+                )
+            cells = _demand_from_json(chunk["demand"])
+            if chunk["source"] != batch["manifest"]["chunks"][0]["source"]:
+                return False, None
+            if not covered.isdisjoint(cells) or any(
+                cell.day is None
+                or chunk["source"]
+                != (policy.history if cell.day <= policy.day else policy.increment)
+                for cell in cells
             ):
-                raise ValueError(f"unproven known_at {cell}")
-            seen.add(cell)
-            rid, when = revisions[cell]
-            meta = {
-                "data_provider": doc["chunks"][0]["source"],
-                "source_revision": rid,
-                "fetched_at": when,
-            }
-            if any(k in row and row[k] != v for k, v in meta.items()):
-                raise ValueError(f"conflicting provenance {cell}")
-            yield cell, event, {**row, **meta}
-        if local_empty & seen:
-            overlap = sorted(local_empty & seen, key=lambda c: (str(c.day), str(c.symbol)))
-            raise ValueError(f"empty catalog cell carries rows {overlap[:3]}")
-        if set(revisions) - local_empty != seen:
-            raise ValueError(f"export gap {set(revisions) - local_empty - seen}")
-    finally:
-        stream.close()
+                # Overlaps require the normal cross-source conflict comparison.
+                return False, None
+            covered.update(cells)
+    if covered != scope:
+        return False, None
+
+    # _rows validates every revision, the exact declared scope, timestamps,
+    # provenance and gaps. Disjoint cells make duplicate checks batch-local.
+    staged = _MinuteScope(None if estimate > _PURE_CACHE_MAX_ROWS else [])
+    for batch in batches:
+        staged.coordinates.clear()
+        for _ in _rows(root, batch, policy, scope, {}, {}, minute_scope=staged):
+            raise AssertionError("scope verification returned a row")
+        covered.difference_update(cell for cell, _, _ in staged.coordinates)
+    if covered:
+        raise ValueError("minute coverage gap")
+    if staged.rows is None:
+        return True, None
+    # Match _select's stable coordinate sort after its day/symbol traversal.
+    staged.rows.sort(key=lambda x: (x[0], x[1], str(x[2].day), str(x[2].symbol)))
+    return True, [item[3] for item in staged.rows]
 
 
 def _select(
     root: Path,
-    doc: dict[str, Any],
+    doc: dict[str, Any] | None,
     requested: frozenset[CoverageCell],
     *,
     research_catalog_cutoff: datetime | None = None,
     _research_integrity_only: bool = False,
-) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
+    _scope_only: bool = False,
+    _verified: _PureSnapshot | None = None,
+    receipts: list[_ResearchReceipt] | None = None,
+) -> tuple[
+    list[dict[str, Any]] | None,
+    dict[CoverageCell, datetime],
+    frozenset[CoverageCell],
+    tuple[str, ...],
+]:
     evidence: dict[tuple[str, CoverageCell], datetime | None] = {}
     completeness: dict[CoverageCell, datetime] = {}
-    policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
-    scope = _demand_from_json(doc["scope"])
-    if doc["version"] != 1 or not requested or not requested <= scope:
-        raise ValueError("unsupported snapshot or request outside scope")
-    if not all(v.strip() for v in (policy.market, policy.history, policy.increment)) or any(
-        c.day is None or c.capability_id != policy.capability_id or c.interval != policy.interval
-        for c in scope
-    ):
-        raise ValueError("invalid cutover scope")
-    _layout(root, doc)
+    batches: Iterable[dict[str, Any]]
+    fields = _verified.layout[0] if _verified is not None else ()
+    if doc is None:
+        if _verified is None or _verified.minute_index is None or not requested <= _verified.scope:
+            raise ValueError("missing verified minute index")
+        policy = _verified.minute_index.policy
+        scope = _verified.scope
+        batches = _verified.minute_index.batches(requested)
+    else:
+        policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
+        scope = _demand_from_json(doc["scope"])
+        if doc["version"] != 1 or not requested or not requested <= scope:
+            raise ValueError("unsupported snapshot or request outside scope")
+        if not all(v.strip() for v in (policy.market, policy.history, policy.increment)) or any(
+            c.day is None
+            or c.capability_id != policy.capability_id
+            or c.interval != policy.interval
+            for c in scope
+        ):
+            raise ValueError("invalid cutover scope")
+        batches = doc["batches"]
+        if _verified is None:
+            fields = _layout(root, doc)
+            if _scope_only and policy.interval and not _research_integrity_only:
+                verified, retained = _stream_minute_scope(root, doc["batches"], policy, scope)
+                if verified:
+                    return retained, {}, frozenset(), fields
+        else:
+            # Only a full prior verification can establish coverage, layout and
+            # conflicts outside demand. Keep both sides of any requested cutover.
+            if scope != _verified.scope or _verified.receipts:
+                raise ValueError("invalid verified projection scope")
+            batches = _requested_batches(doc["batches"], requested)
     candidates: dict[CoverageCell, dict[str, dict[tuple[datetime, str], dict[str, Any]]]] = {}
     empty: dict[CoverageCell, set[str]] = {}
     selected_empty: set[CoverageCell] = set()
     daily = set()
-    for batch in doc["batches"]:
+    for batch in batches:
         chunks = batch["manifest"]["chunks"]
         source = chunks[0]["source"]
         batch_cutoff: datetime | None
@@ -385,6 +619,7 @@ def _select(
             empty,
             batch_cutoff,
             frozenset() if _research_integrity_only else requested,
+            receipts,
         ):
             coords = candidates.setdefault(cell, {}).setdefault(source, {})
             # A second daily publication for a symbol is not a second bar.
@@ -401,7 +636,8 @@ def _select(
         for source in sources:
             candidates.setdefault(empty_cell, {}).setdefault(source, {})
     result: list[tuple[tuple[datetime, str], dict[str, Any]]] = []
-    for cell in sorted(scope, key=lambda c: (str(c.day), str(c.symbol))):
+    checked = scope if _verified is None else requested
+    for cell in sorted(checked, key=lambda c: (str(c.day), str(c.symbol))):
         assert cell.day is not None
         source = policy.history if cell.day <= policy.day else policy.increment
         options = candidates.get(cell, {})
@@ -425,7 +661,7 @@ def _select(
             result.extend(selected.items())
     rows_out = [row for _, row in sorted(result, key=lambda pair: pair[0])]
     clocks_out = {cell: stamp for cell, stamp in completeness.items() if cell in requested}
-    return rows_out, clocks_out, frozenset(selected_empty)
+    return rows_out, clocks_out, frozenset(selected_empty), fields
 
 
 def _load(root: Path, pin: str) -> dict[str, Any]:
@@ -438,9 +674,20 @@ def _load(root: Path, pin: str) -> dict[str, Any]:
     return doc
 
 
-def _is_research_catalog_snapshot(root: Path, pin: str) -> bool:
+def _is_research_catalog_snapshot(root: Path, pin: str, *, for_scope_check: bool = False) -> bool:
     """Identify a pinned research catalog for integrity-only bundle checks."""
-    doc = _load(root.resolve(), pin)
+    root = root.resolve()
+    key = _capability_key(root, pin, "future-contract-catalog")
+    if for_scope_check and key is not None:
+        # Dispatch only. Both branches immediately perform full identity checks.
+        with _PURE_CACHE_LOCK:
+            entry = _PURE_CACHE.get(key)
+            if entry is not None:
+                return bool(entry.receipts)
+    cached = _cached_snapshot(key)
+    if cached is not None:
+        return bool(cached.receipts)
+    doc = _load(root, pin)
     if doc["cutover"]["capability_id"] != "future-contract-catalog":
         return False
     return any(
@@ -448,9 +695,26 @@ def _is_research_catalog_snapshot(root: Path, pin: str) -> bool:
     )
 
 
+def _bundle_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str, ...], int | None]:
+    """Compare declarations only. Never use this lookup to authorize a read."""
+    key = _capability_key(root.resolve(), pin, capability_id)
+    if key is not None:
+        with _PURE_CACHE_LOCK:
+            entry = _PURE_CACHE.get(key)
+            if entry is not None and entry.layout_version == key[3]:
+                return entry.layout
+    return snapshot_layout(root, pin, capability_id)
+
+
 def snapshot_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str, ...], int | None]:
     """Discover the pinned row declaration. Full admission occurs on every read."""
     root = root.resolve()
+    key = _capability_key(root, pin, capability_id)
+    cached = _cached_snapshot(key)
+    if cached is not None and key is not None:
+        if cached.layout_version != key[3]:
+            raise ValueError("snapshot schema version does not match requested registry")
+        return cached.layout
     doc = _load(root, pin)
     policy = doc["cutover"]
     if policy["capability_id"] != capability_id:
@@ -502,13 +766,72 @@ def read_snapshot(
 
 @dataclass(frozen=True)
 class _PureSnapshot:
-    rows: list[dict[str, Any]]
+    # None retains integrity evidence only. An empty list is a verified empty payload.
+    rows: list[dict[str, Any]] | None
     clocks: dict[CoverageCell, datetime]
     empty: frozenset[CoverageCell]
     scope: frozenset[CoverageCell]
     identities: tuple[tuple[Path, tuple[int, ...]], ...]
     positions: dict[CoverageCell, list[int]]
     input_bytes: int
+    layout: tuple[tuple[str, ...], int | None]
+    layout_version: str
+    receipts: tuple[_ResearchReceipt, ...] = ()
+    row_scope: frozenset[CoverageCell] = frozenset()
+    minute_index: _MinuteIndex | None = None
+
+    def window(self, requested: frozenset[CoverageCell]) -> frozenset[CoverageCell]:
+        if self.minute_index is not None:
+            return self.minute_index.window(requested)
+        return requested
+
+    def with_rows(
+        self, capability: str, rows: list[dict[str, Any]], cells: frozenset[CoverageCell]
+    ) -> _PureSnapshot:
+        positions: dict[CoverageCell, list[int]] = {}
+        for index, row in enumerate(rows):
+            positions.setdefault(snapshot_cell(capability, row), []).append(index)
+        return replace(self, rows=rows, positions=positions, row_scope=cells)
+
+    def authorize(
+        self,
+        requested: frozenset[CoverageCell],
+        cutoff: datetime | None,
+        evidence: dict[CoverageCell, dict[str, Any]] | None,
+    ) -> None:
+        from joseph_dal.row_store import _read_research_catalog_evidence
+
+        if not self.receipts:
+            if cutoff is not None:
+                raise ValueError("research snapshots cannot mix ordinary exports")
+            return
+        if cutoff is None:
+            raise ValueError("research snapshot requires an explicit cutoff")
+        if not requested or not requested <= self.scope:
+            raise ValueError("unsupported snapshot or request outside scope")
+        # Check every overlapping receipt, even the other side of a cutover.
+        # Only the chosen source contributes evidence to the projected rows.
+        result: dict[CoverageCell, dict[str, Any]] = {}
+        verified: set[CoverageCell] = set()
+        for receipt in self.receipts:
+            cells = requested & receipt.scope
+            if not cells:
+                continue
+            revision = admit_receipt_file(receipt.path, "receipt.json", receipt.record)
+            receipt.authorize(revision, cells, cutoff)
+            verified.update(cells)
+            if evidence is not None and (chosen := cells & receipt.chosen):
+                _, source, _ = _read_research_catalog_evidence(revision)
+                for cell in chosen:
+                    if cell in result or cell not in source:
+                        raise ValueError("ambiguous research snapshot source evidence")
+                    result[cell] = source[cell]
+        if verified != requested or (evidence is not None and result.keys() != requested):
+            raise ValueError("research snapshot source evidence is incomplete")
+        if changed := _changed_identity(self.identities):
+            raise ValueError(f"snapshot file changed during authorization: {changed}")
+        if evidence is not None:
+            evidence.update(result)
 
     def project(
         self, requested: frozenset[CoverageCell], scope_only: bool
@@ -517,7 +840,9 @@ class _PureSnapshot:
             raise ValueError("unsupported snapshot or request outside scope")
         rows = []
         if not scope_only:
-            if requested == self.scope:
+            if self.rows is None or not requested <= self.row_scope:
+                raise ValueError("snapshot scope has no cached rows")
+            if requested == self.row_scope:
                 rows = [_isolate_payload(row) for row in self.rows]
             else:
                 # Preserve the global event/symbol order, including interleaved cells.
@@ -532,6 +857,7 @@ class _PureSnapshot:
 
 _PURE_CACHE_CAPACITY = 32
 _PURE_CACHE_MAX_ROWS = 1_000_000
+_MAX_PROJECTION_ROWS = 8192
 _PURE_CACHE_MAX_INPUT_BYTES = 512 * 1024**2
 _PURE_CACHE_LOCK = Lock()
 _PURE_CACHE: OrderedDict[tuple[Path, str, str, str], _PureSnapshot] = OrderedDict()
@@ -558,7 +884,10 @@ def _pure_cache_key(
     capabilities = {cell.capability_id for cell in requested}
     if len(capabilities) != 1:
         return None
-    capability_id = next(iter(capabilities))
+    return _capability_key(root, pin, next(iter(capabilities)))
+
+
+def _capability_key(root: Path, pin: str, capability_id: str) -> tuple[Path, str, str, str] | None:
     try:
         schema_version = default_registry().for_capability(capability_id).schema_version
     except ValueError:
@@ -622,7 +951,7 @@ def _cached_snapshot(key: tuple[Path, str, str, str] | None) -> _PureSnapshot | 
 
 
 def _cache_snapshot(key: tuple[Path, str, str, str], entry: _PureSnapshot) -> None:
-    if len(entry.rows) > _PURE_CACHE_MAX_ROWS or entry.input_bytes > _PURE_CACHE_MAX_INPUT_BYTES:
+    if entry.input_bytes > _PURE_CACHE_MAX_INPUT_BYTES:
         return
     with _PURE_CACHE_LOCK:
         _PURE_CACHE[key] = entry
@@ -630,9 +959,58 @@ def _cache_snapshot(key: tuple[Path, str, str, str], entry: _PureSnapshot) -> No
         while (
             len(_PURE_CACHE) > _PURE_CACHE_CAPACITY
             or sum(item.input_bytes for item in _PURE_CACHE.values()) > _PURE_CACHE_MAX_INPUT_BYTES
-            or sum(len(item.rows) for item in _PURE_CACHE.values()) > _PURE_CACHE_MAX_ROWS
+            or sum(len(item.rows) for item in _PURE_CACHE.values() if item.rows is not None)
+            > _PURE_CACHE_MAX_ROWS
         ):
             _PURE_CACHE.popitem(last=False)
+
+
+def _index_snapshot(
+    capability: str,
+    rows: list[dict[str, Any]] | None,
+    clocks: dict[CoverageCell, datetime],
+    empty: frozenset[CoverageCell],
+    scope: frozenset[CoverageCell],
+    identities: tuple[tuple[Path, tuple[int, ...]], ...],
+    receipts: tuple[_ResearchReceipt, ...],
+    doc: dict[str, Any],
+    fields: tuple[str, ...],
+) -> _PureSnapshot:
+    # Charge the entire input even if only one small projection is retained.
+    input_bytes = sum(sig[3] for _, sig in identities if len(sig) > 3)
+    # _layout verified one common field declaration and schema across all chunks.
+    version = doc["batches"][0]["manifest"]["chunks"][0]["schema_version"]
+    layout = fields, doc["cutover"]["interval"]
+    entry = _PureSnapshot(
+        None, clocks, empty, scope, identities, {}, input_bytes, layout, version, receipts
+    )
+    if rows is None or len(rows) > _PURE_CACHE_MAX_ROWS:
+        return entry
+    return entry.with_rows(capability, rows, scope)
+
+
+def _project_oversized(
+    key: tuple[Path, str, str, str],
+    entry: _PureSnapshot,
+    rows: list[dict[str, Any]],
+    requested: frozenset[CoverageCell],
+    window: frozenset[CoverageCell],
+    populate_cache: bool,
+) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
+    limit = min(_MAX_PROJECTION_ROWS, _PURE_CACHE_MAX_ROWS)
+    if window != requested and (not populate_cache or len(rows) > limit):
+        rows = [row for row in rows if snapshot_cell(key[2], row) in requested]
+        window = requested
+    if populate_cache:
+        if len(rows) <= limit:
+            # Replace the previous projection, never accumulate windows.
+            entry = entry.with_rows(key[2], rows, window)
+            _cache_snapshot(key, entry)
+            return entry.project(requested, scope_only=False)
+        _cache_snapshot(key, entry)
+    # Fresh uncached rows are owned by this caller.
+    _, clocks, empty = entry.project(requested, scope_only=True)
+    return rows, clocks, empty
 
 
 def _snapshot_inputs(
@@ -642,15 +1020,31 @@ def _snapshot_inputs(
     *,
     scope_only: bool = False,
     populate_cache: bool = True,
+    research_evidence: dict[CoverageCell, dict[str, Any]] | None = None,
     research_catalog_cutoff: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     root = root.resolve()
     requested = frozenset(demand)
     try:
         key = _pure_cache_key(root, pin, requested)
-        cached = _cached_snapshot(key) if research_catalog_cutoff is None else None
-        if cached is not None:
-            return cached.project(requested, scope_only)
+        cached = _cached_snapshot(key)
+        if cached is not None and key is not None:
+            if not requested <= cached.scope:
+                raise ValueError("unsupported snapshot or request outside scope")
+            if scope_only or requested <= cached.row_scope:
+                cached.authorize(requested, research_catalog_cutoff, research_evidence)
+                return cached.project(requested, scope_only)
+            if not cached.receipts:
+                cached.authorize(requested, research_catalog_cutoff, research_evidence)
+                window = cached.window(requested)
+                doc = _load(root, pin) if cached.minute_index is None else None
+                rows, clocks, empty, _ = _select(root, doc, window, _verified=cached)
+                assert rows is not None
+                if changed := _changed_identity(cached.identities):
+                    raise ValueError(f"snapshot file changed during projection: {changed}")
+                if ([], clocks, empty) != cached.project(window, scope_only=True):
+                    raise ValueError("projected snapshot evidence mismatch")
+                return _project_oversized(key, cached, rows, requested, window, populate_cache)
         manifest_path = _inside(root, root / f"{_pin(pin)}.json")
         manifest = _identity(manifest_path)
         doc = _load(root, pin)
@@ -658,29 +1052,55 @@ def _snapshot_inputs(
         if not requested or not requested <= scope or key is None:
             raise ValueError("unsupported snapshot or request outside scope")
         identities = _snapshot_identities(root, pin, doc)
-        if research_catalog_cutoff is None:
-            rows, clocks, empty = _select(root, doc, scope)
+        receipts: list[_ResearchReceipt] = []
+        if scope_only and research_catalog_cutoff is None and doc["cutover"]["interval"]:
+            rows, clocks, empty, fields = _select(root, doc, scope, _scope_only=True)
+        elif research_catalog_cutoff is None:
+            rows, clocks, empty, fields = _select(root, doc, scope)
         else:
-            rows, clocks, empty = _select(
-                root, doc, requested, research_catalog_cutoff=research_catalog_cutoff
+            # Only the full export at the recorded clocks is reusable. Authorize
+            # the consumer separately on both cold and warm reads.
+            if key[2] != "future-contract-catalog":
+                raise ValueError("research cutoff requires a catalog")
+            rows, clocks, empty, fields = _select(
+                root, doc, scope, _research_integrity_only=True, receipts=receipts
             )
         if (
             _snapshot_identities(root, pin, doc) != identities
             or _identity(manifest_path) != manifest
         ):
             raise ValueError("snapshot files changed while loading")
-        if research_catalog_cutoff is not None:
-            return ([] if scope_only else [_isolate_payload(row) for row in rows], clocks, empty)
-        if not populate_cache and not scope_only and requested == scope:
+        if (
+            research_catalog_cutoff is None
+            and not populate_cache
+            and not scope_only
+            and requested == scope
+        ):
+            assert rows is not None
             # A cold full-scope verifier owns these fresh rows. Nothing is shared
             # with the replay cache, so no positions or isolated copy are needed.
             return rows, clocks, empty
-        positions: dict[CoverageCell, list[int]] = {}
-        for index, row in enumerate(rows):
-            positions.setdefault(snapshot_cell(key[2], row), []).append(index)
-        # File signatures include st_size. Directory signatures omit size and timestamps.
-        input_bytes = sum(sig[3] for _, sig in identities if len(sig) > 3)
-        entry = _PureSnapshot(rows, clocks, empty, scope, identities, positions, input_bytes)
+        entry = _index_snapshot(
+            key[2], rows, clocks, empty, scope, identities, tuple(receipts), doc, fields
+        )
+        entry.authorize(requested, research_catalog_cutoff, research_evidence)
+        if (
+            entry.rows is None
+            and populate_cache
+            and entry.input_bytes <= _PURE_CACHE_MAX_INPUT_BYTES
+            and not receipts
+        ):
+            index = _minute_index(doc, _PURE_CACHE_MAX_INPUT_BYTES - entry.input_bytes)
+            if index is not None:
+                entry = replace(
+                    entry, minute_index=index, input_bytes=entry.input_bytes + index.size
+                )
+        if entry.rows is None and not scope_only:
+            assert rows is not None
+            window = entry.window(requested)
+            if window != scope:
+                rows = [row for row in rows if snapshot_cell(key[2], row) in window]
+            return _project_oversized(key, entry, rows, requested, window, populate_cache)
         if populate_cache:
             _cache_snapshot(key, entry)
         return entry.project(requested, scope_only)
@@ -689,11 +1109,15 @@ def _snapshot_inputs(
 
 
 def _verify_research_snapshot_scope(
-    root: Path, pin: str
+    root: Path, pin: str, *, populate_cache: bool = False
 ) -> tuple[dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     """Verify every retained batch at its recorded export cutoff without authorizing consumption."""
     root = root.resolve()
     try:
+        key = _capability_key(root, pin, "future-contract-catalog")
+        cached = _cached_snapshot(key)
+        if cached is not None and cached.receipts:
+            return cached.clocks.copy(), cached.empty
         manifest_path = _inside(root, root / f"{_pin(pin)}.json")
         identity = _identity(manifest_path)
         doc = _load(root, pin)
@@ -701,54 +1125,21 @@ def _verify_research_snapshot_scope(
         if not scope:
             raise ValueError("research snapshot scope is empty")
         before = _snapshot_identities(root, pin, doc)
-        _, clocks, empty = _select(root, doc, scope, _research_integrity_only=True)
+        receipts: list[_ResearchReceipt] = []
+        rows, clocks, empty, fields = _select(
+            root, doc, scope, _research_integrity_only=True, receipts=receipts
+        )
         if _snapshot_identities(root, pin, doc) != before or _identity(manifest_path) != identity:
             raise ValueError("snapshot files changed while verifying scope")
+        if populate_cache and key is not None and receipts:
+            entry = _index_snapshot(
+                key[2], rows, clocks, empty, scope, before, tuple(receipts), doc, fields
+            )
+            _cache_snapshot(key, entry)
+            return clocks.copy(), empty
         return clocks, empty
     except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise ValueError(f"invalid research snapshot {pin}: {exc}") from exc
-
-
-def _research_snapshot_evidence(
-    root: Path, pin: str, demand: Iterable[CoverageCell], *, cutoff: datetime
-) -> dict[CoverageCell, dict[str, Any]]:
-    """Project source evidence from pinned revision files, never from selected rows."""
-    from joseph_dal.row_store import _read_research_catalog_evidence
-
-    root = root.resolve()
-    cells = frozenset(demand)
-    _snapshot_inputs(root, pin, cells, research_catalog_cutoff=cutoff)
-    doc = _load(root, pin)
-    policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
-    result: dict[CoverageCell, dict[str, Any]] = {}
-    for batch in doc["batches"]:
-        for chunk in batch["manifest"]["chunks"]:
-            for rev in chunk["revisions"]:
-                scope = frozenset(_demand_from_json(rev["scope"])) & cells
-                selected = {
-                    cell
-                    for cell in scope
-                    if chunk["source"]
-                    == (
-                        policy.history
-                        if cell.day is not None and cell.day <= policy.day
-                        else policy.increment
-                    )
-                }
-                if not selected:
-                    continue
-                record = RevisionRecord.model_validate(rev["record"])
-                revision = admit_receipt_file(
-                    _inside(root, root / rev["root"]), "receipt.json", record
-                )
-                _, evidence, _ = _read_research_catalog_evidence(revision)
-                for cell in selected:
-                    if cell in result or cell not in evidence:
-                        raise ValueError("ambiguous research snapshot source evidence")
-                    result[cell] = evidence[cell]
-    if set(result) != set(cells):
-        raise ValueError("research snapshot source evidence is incomplete")
-    return result
 
 
 def snapshot_inputs(
