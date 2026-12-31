@@ -105,3 +105,35 @@ def test_reject_symlink(tmp_path):
     path.symlink_to(target)
     with pytest.raises(ValueError, match="symlink"):
         load(tmp_path)
+
+
+def test_observed_entry_real_evidence(tmp_path, monkeypatch):
+    from importlib.metadata import entry_points, version
+
+    from joseph_dal_cnequity import pull
+
+    _fixture(tmp_path)
+    entries = entry_points(group="joseph_dal.discovery", name="cnequity-observed")
+    assert len(entries) == 1
+    factory = next(iter(entries)).load()
+    binding = {"directory": str(tmp_path), "cne_version": version("joseph-dal-cnequity")}
+    adapter = factory(binding, str(tmp_path))
+    scope = {
+        "dataset": {"asset": "etf", "exchanges": ["SSE"]},
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+    for role in ("calendar", "catalog"):
+        scoped = dict(scope, role=role)
+        report = adapter.inspect(scoped)
+        assert report["observation_only"] is True
+        assert report["historical_complete"] is False
+        assert adapter.readback(scoped, report["partitions"][0])["parent"] == report["revision"]
+        assert adapter.inspect(dict(scoped, start="2027-01-01", end="2027-01-02"))["ready"] is False
+    original = pull.market_discovery.load
+    monkeypatch.setattr(
+        pull.market_discovery, "load", lambda root: dict(original(root), candidates=[])
+    )
+    assert adapter.inspect(dict(scope, role="catalog"))["ready"] is False
+    with pytest.raises(ValueError, match="version"):
+        factory(dict(binding, cne_version="invalid"), str(tmp_path))
