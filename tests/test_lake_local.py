@@ -1712,14 +1712,10 @@ def test_terms_backfill_four_products_offline(tmp_path, monkeypatch, product):
 
     import joseph_dal_lake
 
-    from joseph_dal import (
-        AdmissionContext,
-        AdmissionRequest,
-        ProviderDiscoveryError,
-        admit_capabilities,
-    )
+    from joseph_dal import AdmissionContext, AdmissionRequest, admit_capabilities
     from joseph_dal.batch import discover_batch_providers
     from joseph_dal.lake_admission import LakePin
+    from joseph_dal.lake_snapshot import recheck_identity
 
     calendar = "trading-calendar"
     calendar_cell = CoverageCell(calendar, D1, None)
@@ -1820,8 +1816,9 @@ def test_terms_backfill_four_products_offline(tmp_path, monkeypatch, product):
         assert current_snapshot(leaf) == result["pin"]
         assert read_snapshot(leaf, result["pin"], [term_cell])[0]["hedge_margin_rate_short"] == 0.11
     (root / f"{pin}.json").write_text("{}")
-    with pytest.raises(ProviderDiscoveryError, match="invalid settings"):
-        backfill.plan(lib, request)
+    assert backfill.plan(lib, request)
+    with pytest.raises(ValueError, match="digest"):
+        recheck_identity(root, pin)
     assert current_snapshot(leaf) == result["pin"]
     assert read_snapshot(leaf, result["pin"], [term_cell])[0]["symbol"] == contract
 

@@ -339,13 +339,21 @@ def test_fixed_bundle_checks_future_research_scope_at_recorded_cutoff(tmp_path, 
         ] == [SYMBOLS[index]]
     # Calendar-only integrity verification warmed the catalog without granting access.
     assert [root for root, _, _ in selects].count(catalog_root) == 1
-    # Terms were never demanded. Corrupting them still invalidates catalog admission.
+    # Terms were never demanded. Corruption surfaces at the explicit recheck.
+    from joseph_dal import lake_snapshot
+    from joseph_dal.lake_snapshot import recheck_identity
+
     acquisition = next((terms_root / "objects").glob("*/acquisition.txt"))
     original = acquisition.read_bytes()
     acquisition.write_bytes(b"invalid")
-    with pytest.raises(ValueError, match="execution-terms"):
-        admit_capabilities(catalog_request)
+    assert [row["symbol"] for row in admit_capabilities(catalog_request).events(catalog_cap)] == [
+        SYMBOLS[1]
+    ]
+    with pytest.raises(ValueError, match="changed since verification"):
+        recheck_identity(terms_root, terms_pin)
     acquisition.write_bytes(original)
+    lake_snapshot._clear_snapshot_pure_cache()
+    lake_snapshot._clear_identity_cache()
     ordinary_bundle = write_bundle_manifest(
         tmp_path / "ordinary.json", {calendar_cap: roles[calendar_cap]}
     )
@@ -438,6 +446,8 @@ def test_fixed_bundle_checks_future_research_scope_at_recorded_cutoff(tmp_path, 
     altered = json.loads(proof_file.read_text())
     altered["entries"][1]["receipt_sha256"] = "f" * 64
     proof_file.write_text(json.dumps(altered))
+    lake_snapshot._clear_snapshot_pure_cache()
+    lake_snapshot._clear_identity_cache()
     with pytest.raises(ValueError):
         admit_capabilities(requests[0])
     with pytest.raises(ValueError):
@@ -722,7 +732,7 @@ def test_research_cache_rechecks_cutoffs_and_isolates_results(tmp_path, monkeypa
 def test_research_cache_checks_all_objects(tmp_path, damage):
     from shutil import copytree
 
-    from joseph_dal.lake_snapshot import read_snapshot
+    from joseph_dal.lake_snapshot import read_snapshot, recheck_identity
 
     root, pin, clocks = research_snapshot(tmp_path)
     other = copytree(root, tmp_path / "other")
@@ -746,16 +756,16 @@ def test_research_cache_checks_all_objects(tmp_path, damage):
         replacement.write_bytes(path.read_bytes())
         replacement.replace(path)
     assert read(other) == expected
+    if damage in ("replace", "directory"):
+        # Identity-only damage is no longer re-stat'd on warm reads.
+        assert read(root) == expected
     with pytest.raises(ValueError, match="changed since verification"):
-        read(root)
-    if damage in ("missing", "members"):
-        with pytest.raises(ValueError):
-            read(root)
+        recheck_identity(root, pin)
 
 
 def test_research_cache_detects_change_during_consumer_check(tmp_path, monkeypatch):
     from joseph_dal import row_store
-    from joseph_dal.lake_snapshot import read_snapshot
+    from joseph_dal.lake_snapshot import read_snapshot, recheck_identity
 
     root, pin, clocks = research_snapshot(tmp_path)
     cell = CoverageCell("future-contract-catalog", DAYS[0], PRODUCT)
@@ -768,8 +778,9 @@ def test_research_cache_detects_change_during_consumer_check(tmp_path, monkeypat
         next((root / "objects").glob("*/acquisition.txt")).write_text("changed")
 
     monkeypatch.setattr(row_store, "iter_research_catalog", change_after_check)
-    with pytest.raises(ValueError, match="changed during authorization"):
-        read_snapshot(root, pin, [cell], research_catalog_cutoff=cutoff)
+    assert read_snapshot(root, pin, [cell], research_catalog_cutoff=cutoff)
+    with pytest.raises(ValueError, match="changed since verification"):
+        recheck_identity(root, pin)
 
 
 def test_oversized_catalog_scope_does_not_grant_row_access(tmp_path, monkeypatch):

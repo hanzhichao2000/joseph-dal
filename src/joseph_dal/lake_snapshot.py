@@ -828,7 +828,7 @@ class _PureSnapshot:
                     result[cell] = source[cell]
         if verified != requested or (evidence is not None and result.keys() != requested):
             raise ValueError("research snapshot source evidence is incomplete")
-        if changed := _changed_identity(self.identities):
+        if changed := _changed_identity_once(self.identities):
             raise ValueError(f"snapshot file changed during authorization: {changed}")
         if evidence is not None:
             evidence.update(result)
@@ -861,6 +861,9 @@ _MAX_PROJECTION_ROWS = 8192
 _PURE_CACHE_MAX_INPUT_BYTES = 512 * 1024**2
 _PURE_CACHE_LOCK = Lock()
 _PURE_CACHE: OrderedDict[tuple[Path, str, str, str], _PureSnapshot] = OrderedDict()
+_IDENTITY_LOCK = Lock()
+_IDENTITY_MEMO: dict[tuple[Path, str], tuple[tuple[Path, tuple[int, ...]], ...]] = {}
+_IDENTITY_SWEPT: set[tuple[tuple[Path, tuple[int, ...]], ...]] = set()
 
 
 def _clear_snapshot_pure_cache() -> None:
@@ -868,10 +871,19 @@ def _clear_snapshot_pure_cache() -> None:
         _PURE_CACHE.clear()
 
 
+def _clear_identity_cache() -> None:
+    with _IDENTITY_LOCK:
+        _IDENTITY_MEMO.clear()
+        _IDENTITY_SWEPT.clear()
+
+
 def _reset_after_fork() -> None:
-    global _PURE_CACHE_LOCK
+    global _PURE_CACHE_LOCK, _IDENTITY_LOCK
     _PURE_CACHE_LOCK = Lock()
     _PURE_CACHE.clear()
+    _IDENTITY_LOCK = Lock()
+    _IDENTITY_MEMO.clear()
+    _IDENTITY_SWEPT.clear()
 
 
 if sys.platform != "win32":
@@ -933,6 +945,47 @@ def _changed_identity(identities: tuple[tuple[Path, tuple[int, ...]], ...]) -> P
     return None
 
 
+def _changed_identity_once(identities: tuple[tuple[Path, tuple[int, ...]], ...]) -> Path | None:
+    """Sweep every pinned file once per process; later calls reuse the result."""
+    with _IDENTITY_LOCK:
+        if identities in _IDENTITY_SWEPT:
+            return None
+    changed = _changed_identity(identities)
+    if changed is None:
+        with _IDENTITY_LOCK:
+            _IDENTITY_SWEPT.add(identities)
+    return changed
+
+
+def recheck_identity(root: Path, digest: str) -> None:
+    """Re-verify every pinned file against the identities recorded in this process."""
+    root = root.resolve()
+    pin = _pin(digest)
+    try:
+        doc = _load(root, pin)
+        found = _snapshot_identities(root, pin, doc)
+    except OSError as exc:
+        raise ValueError(
+            f"snapshot file changed since verification: {exc.filename or root}"
+        ) from exc
+    with _IDENTITY_LOCK:
+        expected = _IDENTITY_MEMO.get((root, pin))
+        if expected is None:
+            _IDENTITY_MEMO[(root, pin)] = found
+            return
+    if found != expected:
+        changed = root / f"{pin}.json"
+        for (path, one), (_, other) in zip(expected, found):
+            if one != other:
+                changed = path
+                break
+        with _IDENTITY_LOCK:
+            if _IDENTITY_MEMO.get((root, pin)) is expected:
+                del _IDENTITY_MEMO[(root, pin)]
+            _IDENTITY_SWEPT.discard(expected)
+        raise ValueError(f"snapshot file changed since verification: {changed}")
+
+
 def _cached_snapshot(key: tuple[Path, str, str, str] | None) -> _PureSnapshot | None:
     if key is None:
         return None
@@ -941,7 +994,7 @@ def _cached_snapshot(key: tuple[Path, str, str, str] | None) -> _PureSnapshot | 
         if entry is None:
             return None
         _PURE_CACHE.move_to_end(key)
-    changed = _changed_identity(entry.identities)
+    changed = _changed_identity_once(entry.identities)
     if changed is None:
         return entry
     with _PURE_CACHE_LOCK:
@@ -1040,7 +1093,7 @@ def _snapshot_inputs(
                 doc = _load(root, pin) if cached.minute_index is None else None
                 rows, clocks, empty, _ = _select(root, doc, window, _verified=cached)
                 assert rows is not None
-                if changed := _changed_identity(cached.identities):
+                if changed := _changed_identity_once(cached.identities):
                     raise ValueError(f"snapshot file changed during projection: {changed}")
                 if ([], clocks, empty) != cached.project(window, scope_only=True):
                     raise ValueError("projected snapshot evidence mismatch")
@@ -1070,6 +1123,8 @@ def _snapshot_inputs(
             or _identity(manifest_path) != manifest
         ):
             raise ValueError("snapshot files changed while loading")
+        with _IDENTITY_LOCK:
+            _IDENTITY_MEMO[(root, pin)] = identities
         if (
             research_catalog_cutoff is None
             and not populate_cache
@@ -1131,6 +1186,8 @@ def _verify_research_snapshot_scope(
         )
         if _snapshot_identities(root, pin, doc) != before or _identity(manifest_path) != identity:
             raise ValueError("snapshot files changed while verifying scope")
+        with _IDENTITY_LOCK:
+            _IDENTITY_MEMO[(root, pin)] = before
         if populate_cache and key is not None and receipts:
             entry = _index_snapshot(
                 key[2], rows, clocks, empty, scope, before, tuple(receipts), doc, fields

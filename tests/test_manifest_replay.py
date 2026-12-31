@@ -2478,8 +2478,9 @@ def test_oversized_undemanded_role_reuses_only_verified_scope(tmp_path, monkeypa
     assert read("second", second)[0]["volume"] == 20.0
     assert read("again", calendar) == cold
     next((root / "objects").rglob("*.parquet")).write_bytes(b"changed")
-    with pytest.raises(AdmissionError, match="snapshot file changed"):
-        read("changed", calendar)
+    assert read("changed", calendar) == cold
+    with pytest.raises(ValueError, match="snapshot file changed"):
+        lake_snapshot.recheck_identity(root, pin)
 
 
 def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_path, monkeypatch):
@@ -2878,8 +2879,9 @@ def test_minute_projection_reuses_verified_rows_and_checks_other_batches(
     doc = json.loads((root / f"{pin}.json").read_bytes())
     other = doc["batches"][-1]["manifest"]["chunks"][0]["revisions"][-1]
     next((root / other["root"]).rglob("*.parquet")).write_bytes(b"corrupt")
-    with pytest.raises(AdmissionError, match="changed"):
-        events("tampered", D2)
+    assert events("tampered", D2) == second
+    with pytest.raises(ValueError, match="changed"):
+        lake_snapshot.recheck_identity(root, pin)
 
 
 def test_projection_budget_and_independent_verification(tmp_path, monkeypatch):

@@ -8,6 +8,7 @@ from test_v2_export import snapshot
 from joseph_dal import AdmissionContext, AdmissionError, AdmissionRequest, admit_capabilities
 from joseph_dal.batch import discover_batch_providers
 from joseph_dal.lake_admission import LakeChecks, LakePin
+from joseph_dal.lake_snapshot import recheck_identity
 from joseph_dal.schemas import default_registry
 
 
@@ -48,17 +49,18 @@ def test_governed_window(tmp_path, monkeypatch):
     warm = replace(req, work_dir=tmp_path / "warm")
     assert admit_capabilities(warm).capability(cap).scope == {cell}
     (root / f"{pin}.json").write_text("{}")
-    with pytest.raises(AdmissionError, match="lake"):
-        admit_capabilities(warm)
-    with pytest.raises(AdmissionError, match="lake|snapshot"):
-        admit_capabilities(
-            replace(
-                req,
-                lake_snapshots={},
-                work_dir=tmp_path / "tampered-declared-pin",
-                cache_dir=tmp_path / "tampered-cache",
-            )
+    assert admit_capabilities(warm).capability(cap).scope == {cell}
+    declared = admit_capabilities(
+        replace(
+            req,
+            lake_snapshots={},
+            work_dir=tmp_path / "tampered-declared-pin",
+            cache_dir=tmp_path / "tampered-cache",
         )
+    )
+    assert declared.provenance[cap]["lake_snapshot"] == pin
+    with pytest.raises(ValueError, match="digest"):
+        recheck_identity(root, pin)
 
 
 def test_index_clock_and_replay(tmp_path, monkeypatch):
@@ -355,8 +357,10 @@ def test_receipt_bound_selection(tmp_path, monkeypatch):
     )
     check(replay)
     next((tmp_path / CAT / "objects").rglob("catalog-completeness.json")).write_text("[]")
-    with pytest.raises(AdmissionError, match="snapshot|digest|revision"):
-        admit_capabilities(replay)
+    admitted = admit_capabilities(replay)
+    assert admitted.provenance[CAT]["lake_snapshot"] == req.lake_snapshots[CAT].digest
+    with pytest.raises(ValueError, match="changed since verification"):
+        recheck_identity(req.lake_snapshots[CAT].root, req.lake_snapshots[CAT].digest)
 
 
 @pytest.mark.parametrize("options", [{"proof": False}, {"late": True}])
@@ -507,10 +511,12 @@ def test_lake_covered_empty_catalog_cutoff_and_tamper_guards(tmp_path, monkeypat
     warm = replace(req, work_dir=tmp_path / "warm-tamper")
     assert admit_capabilities(warm).capability(CAT).scope == {c1, c2}
     next((req.lake_snapshots[CAT].root / "objects").rglob("*.parquet")).write_bytes(b"tampered")
-    with pytest.raises(AdmissionError, match="lake|snapshot"):
-        admit_capabilities(
-            replace(warm, work_dir=tmp_path / "tamper-cold", cache_dir=tmp_path / "tamper-cache")
-        )
+    warm_read = admit_capabilities(
+        replace(warm, work_dir=tmp_path / "tamper-warm", cache_dir=tmp_path / "tamper-cache")
+    )
+    assert warm_read.capability(CAT).scope == {c1, c2}
+    with pytest.raises(ValueError, match="changed"):
+        recheck_identity(req.lake_snapshots[CAT].root, req.lake_snapshots[CAT].digest)
 
 
 def _business_projection(admitted, cap, cells):

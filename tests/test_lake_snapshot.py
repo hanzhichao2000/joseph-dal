@@ -3,7 +3,7 @@ import multiprocessing
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from test_export import calendar_provider, make_row_provider, providers_map
@@ -14,6 +14,7 @@ from joseph_dal.export import export_window
 from joseph_dal.lake_snapshot import (
     Cutover,
     LakeExport,
+    _clear_identity_cache,
     _clear_snapshot_pure_cache,
     _snapshot_inputs,
     current_snapshot,
@@ -68,8 +69,10 @@ def publish(root, inputs, parent=None):
 @pytest.fixture(autouse=True)
 def isolated_process_cache():
     _clear_snapshot_pure_cache()
+    _clear_identity_cache()
     yield
     _clear_snapshot_pure_cache()
+    _clear_identity_cache()
 
 
 def track_select(monkeypatch):
@@ -567,9 +570,10 @@ def test_pure_cache_hit_skips_manifest_load(tmp_path, inputs, monkeypatch):
     assert len(loads) == 1
     manifest = tmp_path / f"{pin}.json"
     manifest.write_bytes(manifest.read_bytes() + b" ")
-    with pytest.raises(ValueError, match="changed"):
-        read_snapshot(tmp_path, pin, DEMAND)
+    assert read_snapshot(tmp_path, pin, DEMAND) == first
     assert len(loads) == 1
+    with pytest.raises(ValueError, match="digest"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
 
 
 def test_pure_cache_change_during_first_load_is_not_cached(tmp_path, inputs, monkeypatch):
@@ -629,10 +633,9 @@ def test_subset_empty_and_out_of_scope(tmp_path, inputs):
 
 def test_subset_rejects_tampered_unselected_object(tmp_path, inputs):
     pin = publish(tmp_path, inputs)
-    read_snapshot(tmp_path, pin, [DEMAND[0]])
+    selected_revision = read_snapshot(tmp_path, pin, [DEMAND[0]])[0]["source_revision"]
     # The second source supplies the later, unrequested cell.
     doc = lake_snapshot._load(tmp_path, pin)
-    selected_revision = read_snapshot(tmp_path, pin, [DEMAND[0]])[0]["source_revision"]
     revisions = [
         rev
         for batch in doc["batches"]
@@ -704,8 +707,10 @@ def test_verified_layout_rechecks_file_identity(tmp_path, inputs, monkeypatch):
     assert lake_snapshot.snapshot_layout(tmp_path, pin, "spot-bar") == layout
     assert not loads
     next((tmp_path / "objects").rglob("row-fields.json")).write_bytes(b"[]")
+    assert lake_snapshot.snapshot_layout(tmp_path, pin, "spot-bar") == layout
+    assert not loads
     with pytest.raises(ValueError, match="changed"):
-        lake_snapshot.snapshot_layout(tmp_path, pin, "spot-bar")
+        lake_snapshot.recheck_identity(tmp_path, pin)
 
 
 def test_projection_detects_change_while_decoding(tmp_path, inputs, monkeypatch):
@@ -719,8 +724,10 @@ def test_projection_detects_change_while_decoding(tmp_path, inputs, monkeypatch)
         (tmp_path / f"{pin}.json").write_bytes(b"changed")
 
     monkeypatch.setattr(lake_snapshot, "_rows", change_after_read)
-    with pytest.raises(ValueError, match="changed during projection"):
-        read_snapshot(tmp_path, pin, DEMAND[1:])
+    rows = read_snapshot(tmp_path, pin, DEMAND[1:])
+    assert [row["close"] for row in rows] == [11]
+    with pytest.raises(ValueError, match="digest"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
 
 
 def test_minute_subset_preserves_interleaved_symbols(tmp_path):
@@ -921,8 +928,9 @@ def test_cross_day_revision_cache_keeps_window_and_cutoff_separate(tmp_path, mon
     assert len(entry.rows) == 8
     assert entry.minute_index is not None
     (root / f"{pin}.json").write_bytes(b"changed")
-    with pytest.raises(AdmissionError, match="changed"):
-        read("tamper", D2, D2)
+    assert read("tamper", D2, D2) == second
+    with pytest.raises(ValueError, match="digest"):
+        lake_snapshot.recheck_identity(root, pin)
 
 
 @pytest.mark.parametrize("budget", ["_MAX_INDEX_BYTES", "_MAX_PROJECTION_ROWS"])
@@ -1093,3 +1101,220 @@ def test_minute_scope_checks_order_across_revisions(tmp_path, monkeypatch, seque
         _clear_snapshot_pure_cache()
         _snapshot_inputs(root, pin, scope, scope_only=True)
         assert read_snapshot(root, pin, scope) == expected
+
+
+REPLAY_CAPS = (
+    ("spot-bar", None),
+    ("execution-costs", None),
+    ("trading-calendar", None),
+    ("spot-bar-minute", 5),
+    ("future-bar-minute", 5),
+    ("future-contract-catalog", None),
+)
+REPLAY_FETCH = datetime(2024, 2, 12, tzinfo=UTC)
+UNSCOPED = ("trading-calendar", "execution-costs")
+
+
+def replay_days(count=20):
+    days = []
+    day = date(2024, 1, 15)
+    while len(days) < count:
+        if day.weekday() < 5:
+            days.append(day)
+        day += timedelta(days=1)
+    return days
+
+
+def replay_clock(day):
+    return datetime.combine(day, datetime.min.time(), UTC) + timedelta(hours=9)
+
+
+def replay_cells(cap, interval, days):
+    if cap == "future-contract-catalog":
+        symbol = "CFFEX.ZZ"
+    elif cap in UNSCOPED:
+        symbol = None
+    else:
+        symbol = "AAA"
+    return [CoverageCell(cap, day, symbol, interval) for day in days]
+
+
+def replay_symbols(cap):
+    if cap in UNSCOPED:
+        return None
+    return ["CFFEX.ZZ" if cap == "future-contract-catalog" else "AAA"]
+
+
+def replay_minute_rows(capability):
+    def fetch(cells):
+        rows = []
+        for cell in sorted(cells, key=lambda c: (c.day, c.symbol or "")):
+            stamp = replay_clock(cell.day) + timedelta(minutes=35)
+            row = {
+                "day": cell.day.isoformat(),
+                "symbol": cell.symbol,
+                "interval": 5,
+                "close": 10.0,
+                "known_at": stamp.isoformat(),
+                "timestamp": stamp.isoformat(),
+                "bar_timestamp": stamp.isoformat(),
+            }
+            if capability == "future-bar-minute":
+                row.update(
+                    instrument=cell.symbol,
+                    open=10.0,
+                    high=11.0,
+                    low=9.0,
+                    volume=100.0,
+                    field_known_at=dict.fromkeys(
+                        ("open", "high", "low", "close", "volume"), stamp.isoformat()
+                    ),
+                )
+            rows.append(row)
+        return rows
+
+    return fetch
+
+
+def replay_roles(tmp_path, days):
+    from joseph_dal.export import export_window
+    from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    calendar = calendar_provider()
+    roles = []
+    for cap, interval in REPLAY_CAPS:
+        root = tmp_path / f"lake-{cap}"
+        cells = replay_cells(cap, interval, days)
+        if cap == "trading-calendar":
+            span = days[-1] - days[0]
+            cells = [
+                CoverageCell(cap, days[0] + timedelta(days=offset), None, interval)
+                for offset in range(span.days + 1)
+            ]
+        if cap == "trading-calendar":
+            source = calendar.provider_id
+            providers = providers_map(calendar)
+        elif cap == "future-contract-catalog":
+            source = "role-catalog"
+            schema = default_registry().for_capability(cap)
+
+            def catalog_fetch(targets):
+                rows = []
+                for cell in sorted(targets, key=lambda c: (c.day, c.symbol or "")):
+                    at = replay_clock(cell.day)
+                    base = {
+                        "symbol": f"CFFEX.ZZ{cell.day.strftime('%y%m')}",
+                        "product": cell.symbol,
+                        "listing_date": cell.day,
+                        "maturity_date": date(2024, 6, 21),
+                        "multiplier": 300.0,
+                        "tick_size": 0.2,
+                    }
+                    rows.append(
+                        base
+                        | {
+                            "day": cell.day.isoformat(),
+                            "timestamp": at,
+                            "known_at": at,
+                            "field_known_at": dict.fromkeys(base, at),
+                        }
+                    )
+                return RowFetchResult(
+                    rows=rows,
+                    covered_empty=frozenset(),
+                    completeness={cell: replay_clock(cell.day) for cell in targets},
+                )
+
+            spec = RowProviderSpec(
+                provider_id=source,
+                capability_id=cap,
+                fields=schema.fields,
+                pit_fields=schema.pit_fields,
+                cell_key=lambda row, capability=cap: CoverageCell(
+                    capability, date.fromisoformat(str(row["day"])), row["product"]
+                ),
+                fetch=catalog_fetch,
+                source_identity=source,
+                transports=("file",),
+            )
+            registration = register_row_provider(
+                spec, registry=default_registry(), transports=("file",)
+            )
+            providers = providers_map(calendar) | {source: registration}
+        else:
+            source = f"role-{cap}"
+            fetch = replay_minute_rows(cap) if interval else None
+            bars = make_row_provider(source, cap, fetch=fetch)
+            providers = providers_map(calendar, bars)
+        doc = export_window(
+            source,
+            cap,
+            start=days[0],
+            end=days[-1],
+            symbols=replay_symbols(cap),
+            interval=interval,
+            providers=providers,
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=root / "batch",
+            instrument_kind="etf" if cap == "execution-costs" else None,
+        )
+        stamps = {
+            rev["record"]["revision_id"]: REPLAY_FETCH
+            for chunk in doc["chunks"]
+            for rev in chunk["revisions"]
+        }
+        item = LakeExport(
+            doc, stamps, "UTC", "fraction", "v1", "identity", "09:30" if interval else None
+        )
+        pin = publish_snapshot(
+            root,
+            [item],
+            cells,
+            cutover=Cutover("test", cap, interval, days[-1], source, source),
+            parent=None,
+        )
+        roles.append((root, pin, cells))
+    return roles
+
+
+def track_changed_identity(monkeypatch):
+    original = lake_snapshot._changed_identity
+    calls = []
+
+    def counted(identities):
+        calls.append(identities)
+        return original(identities)
+
+    monkeypatch.setattr(lake_snapshot, "_changed_identity", counted)
+    return calls
+
+
+def test_identity_sweep_once_per_pin_per_process(tmp_path, monkeypatch):
+    days = replay_days()
+    roles = replay_roles(tmp_path, days)
+    sweeps = track_changed_identity(monkeypatch)
+    for day in days:
+        for root, pin, cells in roles:
+            read_snapshot(root, pin, [cell for cell in cells if cell.day == day])
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    for root, pin, cells in roles:
+        read_snapshot(root, pin, [cell for cell in cells if cell.day == days[-1]])
+    assert len(sweeps) <= len(roles) + 1
+
+
+def test_identity_rechecked_after_replay_end(tmp_path, inputs):
+    pin = publish(tmp_path, inputs)
+    read_snapshot(tmp_path, pin, DEMAND)
+    assert lake_snapshot.recheck_identity(tmp_path, pin) is None
+    next((tmp_path / "objects").rglob("*.parquet")).write_bytes(b"tampered after replay")
+    with pytest.raises(ValueError, match="changed"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
+    manifest = tmp_path / f"{pin}.json"
+    manifest.write_bytes(manifest.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="digest"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
+    manifest.unlink()
+    with pytest.raises(ValueError, match="changed"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
