@@ -245,6 +245,33 @@ def test_filtered(env):
     assert call(*args)["requests"] == 1
 
 
+def test_filtered_dispatches_required_dependencies_only(env, monkeypatch):
+    _policy, call = env
+    dispatched = []
+    original = Adapter.fetch
+
+    def record(self, scope, part, request, guard):
+        dispatched.append((scope["dataset"]["sources"][scope["role"]], scope["role"]))
+        return original(self, scope, part, request, guard)
+
+    monkeypatch.setattr(Adapter, "fetch", record)
+    result = call("pull", "index-futures", "--source", "ifind")
+    assert result["exit"] == 0
+    assert set(dispatched) == {
+        ("acme", "calendar"),
+        ("acme", "membership"),
+        ("ifind", "catalog"),
+        ("ifind", "daily"),
+    }
+    assert len(dispatched) == 4
+    assert result["requests"] == 4
+    dispatched.clear()
+    repeat = call("pull", "index-futures", "--source", "ifind")
+    assert repeat["exit"] == 0
+    assert repeat["requests"] == 0
+    assert dispatched == []
+
+
 def test_sealed_recovery(env):
     p, call = env
     b = p["bindings"]["acme"]["etf"]["daily"]
