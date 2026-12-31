@@ -69,3 +69,15 @@ and `verified_daily_terms` accept `spot-bar` keys in `dal.revisions` and
 both names are supplied in the same mapping they must agree; conflicting values
 are rejected. The expected record remains independent, and admission verifies
 the original `daily_bars` receipt and its event evidence without rewriting it.
+
+### Observed calendar and ETF catalog
+
+The `cnequity-observed` discovery entry point supplies read-only calendar and
+ETF catalog roles from a local CNE directory. Bind an absolute `directory` and
+an exact installed `cne_version` (the `joseph-dal-cnequity` plugin version,
+not the third-party CNE version). Install the optional `duckdb` dependency to read
+the local catalog. Inspection returns an observed revision;
+readback checks that the revision remains unchanged. These observations do not
+establish historical completeness. `joseph_dal_cnequity.pull.etf_days` returns
+observed trading days within listing intervals, using the Shanghai observation
+date when a listing date is absent and treating the interval end as exclusive.

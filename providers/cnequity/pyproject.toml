@@ -24,4 +24,5 @@ joseph-dal = { workspace = true }
 
 [project.entry-points."joseph_dal.discovery"]
 market-directory = "joseph_dal_cnequity.market_discovery:load"
+cnequity-observed = "joseph_dal_cnequity.pull:Adapter"
 market-archive = "joseph_dal_cnequity.market_archive:load"

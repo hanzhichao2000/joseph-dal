@@ -52,9 +52,11 @@ providers/cnequity/src/joseph_dal_cnequity/legacy_adapter.py
 providers/cnequity/src/joseph_dal_cnequity/market_archive.py
 providers/cnequity/src/joseph_dal_cnequity/market_discovery.py
 providers/cnequity/src/joseph_dal_cnequity/observations.py
+providers/cnequity/src/joseph_dal_cnequity/pull.py
 providers/cnequity/src/joseph_dal_cnequity/py.typed
 providers/cnequity/src/joseph_dal_cnequity/rows.py
 providers/cnequity/tests/test_daily_rows.py
+providers/cnequity/tests/test_pull.py
 providers/lake/README.md
 providers/lake/pyproject.toml
 providers/lake/src/joseph_dal_lake/__init__.py
