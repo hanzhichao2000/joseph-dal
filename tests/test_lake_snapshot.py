@@ -11,6 +11,7 @@ from test_export import calendar_provider, make_row_provider, providers_map
 from joseph_dal import lake_snapshot
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.export import export_window
+from joseph_dal.lake_admission import LakeRows
 from joseph_dal.lake_snapshot import (
     Cutover,
     LakeExport,
@@ -22,6 +23,7 @@ from joseph_dal.lake_snapshot import (
     read_snapshot,
     snapshot_inputs,
 )
+from joseph_dal.partitioned import decoded_rows
 
 D = date(2024, 1, 31)
 E = date(2024, 2, 1)
@@ -1310,6 +1312,37 @@ def test_identity_sweep_once_per_pin_per_process(tmp_path, monkeypatch):
     assert len(sweeps) <= len(roles) + 1
 
 
+def _pushdown_lake(tmp_path):
+    days = replay_days(48)
+    symbols = [f"A{i:02d}" for i in range(10)]
+    bars = make_row_provider("perf-src", "spot-bar")
+    cells = [CoverageCell("spot-bar", day, symbol) for day in days for symbol in symbols]
+    root = tmp_path / "lake"
+    root.mkdir()
+    doc = export_window(
+        "perf-src",
+        "spot-bar",
+        start=days[0],
+        end=days[-1],
+        symbols=symbols,
+        providers=providers_map(calendar_provider(), bars),
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=root / "_staging" / "perf-src",
+    )
+    stamps = {
+        rev["record"]["revision_id"]: FETCH for chunk in doc["chunks"] for rev in chunk["revisions"]
+    }
+    item = LakeExport(doc, stamps, "UTC", "fraction", "v1", "identity")
+    pin = publish_snapshot(
+        root,
+        [item],
+        cells,
+        cutover=Cutover("test", "spot-bar", None, days[-1], "perf-src", "perf-src"),
+        parent=None,
+    )
+    return root, pin, cells, days
+
+
 def test_identity_rechecked_after_replay_end(tmp_path, inputs):
     pin = publish(tmp_path, inputs)
     read_snapshot(tmp_path, pin, DEMAND)
@@ -1324,3 +1357,79 @@ def test_identity_rechecked_after_replay_end(tmp_path, inputs):
     manifest.unlink()
     with pytest.raises(ValueError, match="changed"):
         lake_snapshot.recheck_identity(tmp_path, pin)
+
+
+def _pushdown_cells(cells, symbols):
+    return frozenset(cell for cell in cells if cell.symbol in symbols)
+
+
+def test_select_decodes_only_requested_contracts(tmp_path, monkeypatch):
+    import pyarrow.compute as pc
+
+    root, pin, cells, days = _pushdown_lake(tmp_path)
+    requested = _pushdown_cells(cells, ("A00", "A01"))
+    predicate = pc.field("day").isin(days) & pc.field("symbol").isin(["A00", "A01"])
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    assert len(read_snapshot(root, pin, cells)) == 480
+    before = decoded_rows()
+    assert len(read_snapshot(root, pin, requested)) == 96
+    assert decoded_rows() - before == 480
+    before = decoded_rows()
+    rows, _clocks, _empty = _snapshot_inputs(root, pin, requested, predicate=predicate)
+    assert decoded_rows() - before == 96
+    assert len(rows) == 96
+
+
+def test_select_predicate_none_unchanged(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    expected = read_snapshot(tmp_path, pin, DEMAND)
+    assert [r["close"] for r in expected] == [41, 11]
+    assert _snapshot_inputs(tmp_path, pin, DEMAND, predicate=None)[0] == expected
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    _clear_snapshot_pure_cache()
+    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
+    replay = _snapshot_inputs(tmp_path, pin, DEMAND, predicate=None)
+    assert replay[0] == expected
+    assert _snapshot_inputs(tmp_path, pin, DEMAND) == replay
+
+
+def test_select_predicate_result_equals_post_filter(tmp_path, monkeypatch):
+    import pyarrow.compute as pc
+
+    root, pin, cells, days = _pushdown_lake(tmp_path)
+    requested = _pushdown_cells(cells, ("A00", "A01"))
+    keys = {(cell.day, cell.symbol) for cell in requested}
+    full = read_snapshot(root, pin, cells)
+    expected = [row for row in full if (row["day"], row["symbol"]) in keys]
+    assert len(expected) == 96
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    _clear_snapshot_pure_cache()
+    plain = _snapshot_inputs(root, pin, requested)
+    assert plain[0] == expected
+    predicate = pc.field("day").isin(days) & pc.field("symbol").isin(["A00", "A01"])
+    predicated = _snapshot_inputs(root, pin, requested, predicate=predicate)
+    assert predicated == plain
+    assert LakeRows(root=root, pin=pin)(requested).rows == expected
+
+
+def test_select_predicate_bad_falls_back(tmp_path, monkeypatch):
+    import pyarrow.compute as pc
+
+    root, pin, cells, _ = _pushdown_lake(tmp_path)
+    requested = _pushdown_cells(cells, ("A00", "A01"))
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    assert len(read_snapshot(root, pin, cells)) == 480
+    _clear_snapshot_pure_cache()
+    before = decoded_rows()
+    plain = _snapshot_inputs(root, pin, requested)
+    assert decoded_rows() - before == 480
+    bad = [
+        pc.field("missing_column") == "A00",
+        pc.field("close") == "not-a-number",
+        42,
+    ]
+    for predicate in bad:
+        before = decoded_rows()
+        fell_back, clocks, empty = _snapshot_inputs(root, pin, requested, predicate=predicate)
+        assert (fell_back, clocks, empty) == plain
+        assert decoded_rows() - before == 480

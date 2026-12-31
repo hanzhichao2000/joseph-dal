@@ -16,7 +16,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from joseph_api import RevisionRecord
@@ -27,7 +27,12 @@ from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.export import _demand_from_json
 from joseph_dal.file_reader import _document, _scan_minute_export, open_export
-from joseph_dal.partitioned import _isolate_payload, read_partition_manifest
+from joseph_dal.partitioned import (
+    PartitionPushdown,
+    _isolate_payload,
+    partition_predicate_scope,
+    read_partition_manifest,
+)
 from joseph_dal.preflight import _cells
 from joseph_dal.row_store import COMPLETENESS_PATH, _pack
 from joseph_dal.schemas import capability_descriptor, default_registry
@@ -40,6 +45,9 @@ from joseph_dal.verify import (
     admit_receipt_file,
     trust_verified_files,
 )
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 _PROVENANCE = {"data_provider", "source_revision", "fetched_at"}
 
@@ -248,6 +256,7 @@ def _rows(
     receipts: list[_ResearchReceipt] | None = None,
     *,
     minute_scope: _MinuteScope | None = None,
+    predicate_cells: frozenset[CoverageCell] | None = None,
 ) -> Iterable[tuple[CoverageCell, datetime, dict[str, Any]]]:
     doc = copy.deepcopy(batch["manifest"])
     zone = ZoneInfo(batch["timezone"])
@@ -399,8 +408,10 @@ def _rows(
     if local_empty & seen:
         overlap = sorted(local_empty & seen, key=lambda c: (str(c.day), str(c.symbol)))
         raise ValueError(f"empty catalog cell carries rows {overlap[:3]}")
-    if set(revisions) - local_empty != seen:
-        raise ValueError(f"export gap {set(revisions) - local_empty - seen}")
+    required = set(revisions) - local_empty
+    expected = required if predicate_cells is None else required & predicate_cells
+    if required != seen and not expected <= seen:
+        raise ValueError(f"export gap {required - seen}")
 
 
 def _minute_batch_observer(
@@ -570,6 +581,8 @@ def _select(
     _scope_only: bool = False,
     _verified: _PureSnapshot | None = None,
     receipts: list[_ResearchReceipt] | None = None,
+    predicate: pa.compute.Expression | None = None,
+    predicate_cells: frozenset[CoverageCell] | None = None,
 ) -> tuple[
     list[dict[str, Any]] | None,
     dict[CoverageCell, datetime],
@@ -615,46 +628,58 @@ def _select(
     empty: dict[CoverageCell, set[str]] = {}
     selected_empty: set[CoverageCell] = set()
     daily = set()
-    for batch in batches:
-        chunks = batch["manifest"]["chunks"]
-        source = chunks[0]["source"]
-        batch_cutoff: datetime | None
-        if _research_integrity_only:
-            raw_cutoff = batch["manifest"].get("research_catalog_cutoff")
-            if not isinstance(raw_cutoff, str):
-                raise ValueError("research snapshot batch lacks recorded export cutoff")
-            batch_cutoff = datetime.fromisoformat(raw_cutoff)
-            if batch_cutoff.utcoffset() is None:
-                raise ValueError("research snapshot export cutoff must be timezone-aware")
-        else:
-            batch_cutoff = research_catalog_cutoff
-        for cell, event, row in _rows(
-            root,
-            batch,
-            policy,
-            scope,
-            evidence,
-            empty,
-            batch_cutoff,
-            frozenset() if _research_integrity_only else requested,
-            receipts,
-        ):
-            coords = candidates.setdefault(cell, {}).setdefault(source, {})
-            # A second daily publication for a symbol is not a second bar.
-            key = (event, str(row.get("symbol")))
-            if not policy.interval:
-                daily_key = (cell, source, key[1])
-                if daily_key in daily:
-                    raise ValueError(f"duplicate daily coordinate {cell}")
-                daily.add(daily_key)
-            if key in coords:
-                raise ValueError(f"duplicate coordinate {cell}")
-            coords[key] = row
+    pushdown: PartitionPushdown | None = None
+    if (
+        predicate is not None
+        and predicate_cells is not None
+        and _verified is not None
+        and predicate_cells <= requested
+    ):
+        pushdown = PartitionPushdown(predicate, predicate_cells)
+    with partition_predicate_scope(pushdown):
+        for batch in batches:
+            chunks = batch["manifest"]["chunks"]
+            source = chunks[0]["source"]
+            batch_cutoff: datetime | None
+            if _research_integrity_only:
+                raw_cutoff = batch["manifest"].get("research_catalog_cutoff")
+                if not isinstance(raw_cutoff, str):
+                    raise ValueError("research snapshot batch lacks recorded export cutoff")
+                batch_cutoff = datetime.fromisoformat(raw_cutoff)
+                if batch_cutoff.utcoffset() is None:
+                    raise ValueError("research snapshot export cutoff must be timezone-aware")
+            else:
+                batch_cutoff = research_catalog_cutoff
+            for cell, event, row in _rows(
+                root,
+                batch,
+                policy,
+                scope,
+                evidence,
+                empty,
+                batch_cutoff,
+                frozenset() if _research_integrity_only else requested,
+                receipts,
+                predicate_cells=predicate_cells if pushdown is not None else None,
+            ):
+                coords = candidates.setdefault(cell, {}).setdefault(source, {})
+                # A second daily publication for a symbol is not a second bar.
+                key = (event, str(row.get("symbol")))
+                if not policy.interval:
+                    daily_key = (cell, source, key[1])
+                    if daily_key in daily:
+                        raise ValueError(f"duplicate daily coordinate {cell}")
+                    daily.add(daily_key)
+                if key in coords:
+                    raise ValueError(f"duplicate coordinate {cell}")
+                coords[key] = row
     for empty_cell, sources in empty.items():
         for source in sources:
             candidates.setdefault(empty_cell, {}).setdefault(source, {})
     result: list[tuple[tuple[datetime, str], dict[str, Any]]] = []
-    checked = scope if _verified is None else requested
+    checked = (
+        scope if _verified is None else (pushdown.cells if pushdown is not None else requested)
+    )
     for cell in sorted(checked, key=lambda c: (str(c.day), str(c.symbol))):
         assert cell.day is not None
         source = policy.history if cell.day <= policy.day else policy.increment
@@ -1257,6 +1282,7 @@ def _snapshot_inputs(
     populate_cache: bool = True,
     research_evidence: dict[CoverageCell, dict[str, Any]] | None = None,
     research_catalog_cutoff: datetime | None = None,
+    predicate: pa.compute.Expression | None = None,
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     root = root.resolve()
     requested = frozenset(demand)
@@ -1282,11 +1308,23 @@ def _snapshot_inputs(
                 cached.authorize(requested, research_catalog_cutoff, research_evidence)
                 window = cached.window(requested)
                 doc = _load(root, pin) if cached.minute_index is None else None
-                rows, clocks, empty, _ = _select(root, doc, window, _verified=cached)
+                compared = window
+                if predicate is not None and window == requested:
+                    compared = requested
+                    rows, clocks, empty, _ = _select(
+                        root,
+                        doc,
+                        window,
+                        _verified=cached,
+                        predicate=predicate,
+                        predicate_cells=requested,
+                    )
+                else:
+                    rows, clocks, empty, _ = _select(root, doc, window, _verified=cached)
                 assert rows is not None
                 if changed := _changed_identity_once(cached.identities):
                     raise ValueError(f"snapshot file changed during projection: {changed}")
-                if ([], clocks, empty) != cached.project(window, scope_only=True):
+                if ([], clocks, empty) != cached.project(compared, scope_only=True):
                     raise ValueError("projected snapshot evidence mismatch")
                 return _project_oversized(key, cached, rows, requested, window, populate_cache)
         manifest_path = _inside(root, root / f"{_pin(pin)}.json")

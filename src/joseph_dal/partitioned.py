@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Generator, Iterable, Mapping
-from contextlib import closing
+from collections.abc import Generator, Iterable, Iterator, Mapping
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -523,6 +524,38 @@ class PartitionedExport:
 _KEY_COLUMNS = ("day", "symbol", "timestamp")
 
 
+@dataclass(frozen=True)
+class PartitionPushdown:
+    """A decoded-row filter expression together with the cells it covers."""
+
+    expression: Any
+    cells: frozenset[CoverageCell]
+
+
+_PREDICATE: ContextVar[PartitionPushdown | None] = ContextVar(
+    "joseph_dal_partition_predicate", default=None
+)
+
+_DECODED_ROWS = 0
+
+
+def decoded_rows() -> int:
+    """Count rows decoded from partitioned revisions since process start."""
+    return _DECODED_ROWS
+
+
+@contextmanager
+def partition_predicate_scope(
+    pushdown: PartitionPushdown | None,
+) -> Iterator[PartitionPushdown | None]:
+    """Push ``pushdown`` into partition decodes for the enclosed block."""
+    token = _PREDICATE.set(pushdown)
+    try:
+        yield pushdown
+    finally:
+        _PREDICATE.reset(token)
+
+
 def _day_may_match(day: date, stats: pq.Statistics | None) -> bool:
     return stats is None or not stats.has_min_max or stats.min <= day <= stats.max
 
@@ -573,22 +606,27 @@ def _iter_partition_rows(
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    global _DECODED_ROWS
+    pushdown = _PREDICATE.get()
+    predicate = None if pushdown is None else pushdown.expression
+    wanted = cells if pushdown is None else cells & pushdown.cells
     key = (
         revision.record.revision_id,
         revision.record.content_digest,
         part.path,
         part.digest,
         columns,
+        None if pushdown is None else pushdown.cells,
     )
     with revision._partition_rows_lock:
         cached = revision._partition_rows.get(key)
         if cached is not None:
             revision._partition_rows.move_to_end(key)
-    if cached is not None and cells <= cached[0]:
+    if cached is not None and wanted <= cached[0]:
         revision.verify_file(part.path)
         selected = sorted(
             (ordinal, cell, stamp, payload)
-            for cell in cells
+            for cell in wanted
             for ordinal, stamp, payload in cached[1].get(cell, ())
         )
         for _, cell, stamp, payload in selected:
@@ -609,11 +647,18 @@ def _iter_partition_rows(
             groups = _row_groups(file, cells)
             if not groups:
                 return
+            if predicate is not None:
+                try:
+                    schema.empty_table().select(projection).filter(predicate)
+                except (pa.ArrowException, AttributeError, KeyError, TypeError, ValueError):
+                    predicate = None
             covered = frozenset(
                 cell
                 for cell in part.cells
                 if set(_row_groups(file, frozenset({cell}))) <= set(groups)
             )
+            if pushdown is not None:
+                covered &= pushdown.cells
             rows: dict[CoverageCell, list[tuple[int, Any, dict[str, Any]]]] = {}
             # Rows carry no interval. Preserve ambiguity even for a subset request,
             # but reject it only when that coordinate is actually decoded.
@@ -625,6 +670,8 @@ def _iter_partition_rows(
             for batch in file.iter_batches(
                 batch_size=batch_size, row_groups=groups, columns=projection, use_threads=False
             ):
+                if predicate is not None:
+                    batch = batch.filter(predicate)
                 days, symbols, stamps = (batch.column(name) for name in _KEY_COLUMNS)
                 payload = tuple((name, batch.column(name)) for name in columns)
                 for i, (day, symbol) in enumerate(zip(days, symbols, strict=True)):
@@ -637,6 +684,7 @@ def _iter_partition_rows(
                     cell = matched
                     stamp = stamps[i].as_py()
                     row = {name: values[i].as_py() for name, values in payload}
+                    _DECODED_ROWS += 1
                     rows.setdefault(cell, []).append((ordinal, stamp, row))
                     ordinal += 1
                     if cell in cells:
