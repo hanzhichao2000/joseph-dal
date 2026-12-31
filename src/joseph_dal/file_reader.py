@@ -23,6 +23,8 @@ from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import Stream, _plan_segments, open_stream
 from joseph_dal.verify import AdmittedRevision, admit_receipt_file
 
+_VECTOR_BATCH_ROWS = 8192
+
 
 def _document(manifest: Mapping[str, Any] | str | Path) -> dict[str, Any]:
     if isinstance(manifest, (str, Path)):
@@ -165,7 +167,9 @@ def _prepare_export(
 
 
 def _scan_minute_export(
-    manifest: Mapping[str, Any], check: Callable[[datetime, dict[str, Any]], None]
+    manifest: Mapping[str, Any],
+    check: Callable[[datetime, dict[str, Any]], None],
+    check_batch: Callable[[list[tuple[datetime, dict[str, Any]]]], None] | None = None,
 ) -> bool:
     """Fuse scope-only checks with the local decoder. Publish no events.
 
@@ -194,6 +198,7 @@ def _scan_minute_export(
         ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
             assert observer is not None
             first = last = None
+            buffer: list[tuple[datetime, dict[str, Any]]] = []
             for cell, stamp, row in original.iter_events_scoped(revision, capability, cells=cells):
                 yield cell, stamp, row
                 if cell not in cells or errors:
@@ -205,9 +210,32 @@ def _scan_minute_export(
                         raise ValueError("event time decreased")
                     first = first or stamp
                     last = stamp
-                    observer(stamp, row)
+                    if check_batch is None:
+                        check(stamp, row)
+                    else:
+                        buffer.append((stamp, row))
+                        if len(buffer) >= _VECTOR_BATCH_ROWS:
+                            pending = buffer
+                            buffer = []
+                            check_batch(pending)
                 except ValueError as exc:
-                    # Only apply the failure to a matching final selection.
+                    failure = exc
+                    if check_batch is not None and buffer:
+                        # Buffered rows precede this failure and the row path
+                        # would have validated them first.
+                        pending = buffer
+                        buffer = []
+                        try:
+                            check_batch(pending)
+                        except ValueError as earlier:
+                            failure = earlier
+                    errors.append(failure)
+            if check_batch is not None and buffer and not errors:
+                pending = buffer
+                buffer = []
+                try:
+                    check_batch(pending)
+                except ValueError as exc:
                     errors.append(exc)
             scans.append((revision, cells, first, last))
 

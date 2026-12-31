@@ -8,9 +8,9 @@ import os
 import re
 import sys
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from joseph_api import RevisionRecord
 
-from joseph_dal import verify_cache
+from joseph_dal import vector_validate, verify_cache
 from joseph_dal._locks import LOCK_EX, flock
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError
@@ -351,49 +351,22 @@ def _rows(
     # Validate the complete retained export at its recorded cutoff. Replay
     # authorizes requested cells separately, including on cache hits.
     stream_cutoff = datetime.fromisoformat(doc["research_catalog_cutoff"]) if research else None
-    opening: datetime | None = None
-    interval = timedelta(minutes=policy.interval) if policy.interval else None
     seen: set[CoverageCell] = set()
+    validator = vector_validate.make_scope(
+        policy.capability_id,
+        revisions,
+        doc["chunks"][0]["source"],
+        zone,
+        batch["session_open"],
+        policy.interval,
+        research,
+    )
 
     def validate(
         event: datetime, row: dict[str, Any]
     ) -> tuple[CoverageCell, datetime, dict[str, Any]]:
-        nonlocal opening
-        cell = snapshot_cell(policy.capability_id, row)
-        if cell not in revisions:
-            raise ValueError(f"row outside scope {cell}")
-        if interval is not None:
-            if not row.get("bar_timestamp"):
-                raise ValueError("minute bars require explicit bar_timestamp")
-            bar = datetime.fromisoformat(str(row["bar_timestamp"]))
-            if bar.utcoffset() is None or bar > event:
-                raise ValueError("invalid bar_timestamp")
-            local = bar.astimezone(zone)
-            start = batch["session_open"]
-            if not start:
-                raise ValueError("minute bars require a local session open")
-            if opening is None or opening.date() != local.date():
-                opening = datetime.combine(
-                    local.date(), datetime.strptime(start, "%H:%M").time(), zone
-                )
-            if local <= opening or (local - opening) % interval:
-                raise ValueError("ambiguous minute opening observation")
-            event = bar.astimezone(UTC)
-        if policy.capability_id != "trading-calendar" and (
-            (row.get("availability_basis") == "assumed" and not research)
-            or not row.get("known_at")
-            or datetime.fromisoformat(str(row["known_at"])).utcoffset() is None
-        ):
-            raise ValueError(f"unproven known_at {cell}")
+        cell, event, meta = validator.check(event, row)
         seen.add(cell)
-        rid, when = revisions[cell]
-        meta = {
-            "data_provider": doc["chunks"][0]["source"],
-            "source_revision": rid,
-            "fetched_at": when,
-        }
-        if any(k in row and row[k] != v for k, v in meta.items()):
-            raise ValueError(f"conflicting provenance {cell}")
         return cell, event, meta
 
     def observe(stamp: datetime, row: dict[str, Any]) -> None:
@@ -401,8 +374,12 @@ def _rows(
         cell, event, meta = validate(stamp, row)
         minute_scope.add(cell, event, row, meta)
 
+    batch_observe = None
+    if minute_scope is not None and vector_validate.vector_ready():
+        batch_observe = _minute_batch_observer(validator, seen, minute_scope)
+
     start_index = len(minute_scope.rows) if minute_scope and minute_scope.rows else 0
-    if minute_scope is None or not _scan_minute_export(doc, observe):
+    if minute_scope is None or not _scan_minute_export(doc, observe, batch_observe):
         if minute_scope is not None:
             minute_scope.coordinates.clear()
             if minute_scope.rows is not None:
@@ -424,6 +401,34 @@ def _rows(
         raise ValueError(f"empty catalog cell carries rows {overlap[:3]}")
     if set(revisions) - local_empty != seen:
         raise ValueError(f"export gap {set(revisions) - local_empty - seen}")
+
+
+def _minute_batch_observer(
+    scope: vector_validate.ValidationScope,
+    seen: set[CoverageCell],
+    minute_scope: _MinuteScope,
+) -> Callable[[list[tuple[datetime, dict[str, Any]]]], None]:
+    """Stage buffered rows after column validation, preserving stream order."""
+
+    def observe_batch(stamped: list[tuple[datetime, dict[str, Any]]]) -> None:
+        rows = [row for _, row in stamped]
+        scoped = scope.with_events(vector_validate.stamp_array([stamp for stamp, _ in stamped]))
+        table = vector_validate.row_table(rows)
+        mask = vector_validate.validate_batch(scoped, table)
+        first = vector_validate.index_of_invalid(mask)
+        cells, events, metas = vector_validate.project(scoped, table)
+        limit = len(rows) if first < 0 else first
+        for index in range(limit):
+            cell = cells[index]
+            seen.add(cell)
+            minute_scope.add(cell, events[index], rows[index], metas[index])
+        if first >= 0:
+            issue = vector_validate.first_invalid(table, mask)
+            if issue is None:
+                raise AssertionError("vector mask rejected a row the row-wise path accepts")
+            raise issue
+
+    return observe_batch
 
 
 @dataclass(frozen=True)

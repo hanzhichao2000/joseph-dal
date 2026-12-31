@@ -111,6 +111,7 @@ src/joseph_dal/row_store.py
 src/joseph_dal/schemas.py
 src/joseph_dal/streaming.py
 src/joseph_dal/universe_filter.py
+src/joseph_dal/vector_validate.py
 src/joseph_dal/verify_cache.py
 src/joseph_dal/verify.py
 tests/cne_legacy_fixture.py
@@ -266,4 +267,5 @@ tests/test_v2_export.py
 tests/test_verified_stream.py
 tests/test_verify_cache.py
 tests/test_verify.py
+tests/test_vector_validate.py
 uv.lock
