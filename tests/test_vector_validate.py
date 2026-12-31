@@ -360,6 +360,12 @@ def test_row_validate_switch(tmp_path, monkeypatch):
 
     monkeypatch.delenv("JOSEPH_DAL_ROW_VALIDATE", raising=False)
     assert vector_validate.vector_ready()
+    # The identity memo, pure cache and cross-process verification cache all
+    # short-circuit a warm read before any decoding. Drain them so the read
+    # really reaches the fused vector hook and its refuse sentinel.
+    monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(tmp_path / "vector-switch-cache"))
+    _clear_snapshot_pure_cache()
+    _clear_identity_cache()
     # The host wraps the sentinel AssertionError while decoding, the snapshot
     # reader wraps that again, so only the exception class name survives.
     with pytest.raises(ValueError, match=r"failed revision decoding \(AssertionError\)"):
