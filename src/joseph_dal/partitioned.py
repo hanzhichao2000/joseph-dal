@@ -652,13 +652,12 @@ def _iter_partition_rows(
                     schema.empty_table().select(projection).filter(predicate)
                 except (pa.ArrowException, AttributeError, KeyError, TypeError, ValueError):
                     predicate = None
+            coverage_candidates = part.cells if pushdown is None else part.cells & pushdown.cells
             covered = frozenset(
                 cell
-                for cell in part.cells
+                for cell in coverage_candidates
                 if set(_row_groups(file, frozenset({cell}))) <= set(groups)
             )
-            if pushdown is not None:
-                covered &= pushdown.cells
             rows: dict[CoverageCell, list[tuple[int, Any, dict[str, Any]]]] = {}
             # Rows carry no interval. Preserve ambiguity even for a subset request,
             # but reject it only when that coordinate is actually decoded.

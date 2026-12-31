@@ -1505,3 +1505,52 @@ def test_ambiguous_interval_in_decoded_row_is_rejected(tmp_path):
     part = replace(part, cells=frozenset({one, replace(one, interval=5)}))
     with pytest.raises(RevisionVerificationError, match="ambiguous interval"):
         list(partitioned._iter_partition_rows(revision, part, frozenset({one}), (), 1))
+
+
+def test_projection_coverage_checks_only_requested_cells(tmp_path, monkeypatch):
+    import pyarrow.compute as pc
+
+    root, record = _publish(
+        tmp_path,
+        _batch((FEB_1, "A", STAMP, 1)),
+        _batch((FEB_1, "B", STAMP, 2)),
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    a, b = CoverageCell("bars", FEB_1, "A"), CoverageCell("bars", FEB_1, "B")
+    original = partitioned._row_groups
+    checked = []
+
+    def track(file, cells):
+        checked.append(cells)
+        return original(file, cells)
+
+    monkeypatch.setattr(partitioned, "_row_groups", track)
+    with partitioned.partition_predicate_scope(
+        partitioned.PartitionPushdown(pc.field("symbol") == "A", frozenset({a}))
+    ):
+        first = list(
+            partitioned.iter_partitioned_rows(
+                revision, cells=frozenset({a, b}), columns=("quantity",)
+            )
+        )
+        assert first == [(a, STAMP, {"quantity": 1})]
+        assert checked == [frozenset({a, b}), frozenset({a})]
+        checked.clear()
+        assert (
+            list(
+                partitioned.iter_partitioned_rows(
+                    revision, cells=frozenset({a}), columns=("quantity",)
+                )
+            )
+            == first
+        )
+        assert checked == []
+    # A different projection is decoded, never served from the A-only cache.
+    with partitioned.partition_predicate_scope(
+        partitioned.PartitionPushdown(pc.field("symbol") == "B", frozenset({b}))
+    ):
+        assert list(
+            partitioned.iter_partitioned_rows(
+                revision, cells=frozenset({a, b}), columns=("quantity",)
+            )
+        ) == [(b, STAMP, {"quantity": 2})]
