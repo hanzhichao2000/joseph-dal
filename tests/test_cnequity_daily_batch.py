@@ -326,3 +326,24 @@ def test_dividend_uses_verified_per_unit_cash(evidence, tmp_path: Path) -> None:
     dividend = terms[date(2030, 1, 8), "SSE.000001"]["dividend"]
     assert dividend == 0.035
     assert 4 * dividend == 0.14
+
+
+@pytest.mark.parametrize("high", [11.0, 9.0, float("nan"), None])
+def test_daily_raw_prices_are_preserved_only_when_valid(evidence, tmp_path, high):
+    path = evidence[0] / "daily_bars" / "part.parquet"
+    rows = pq.read_table(path).to_pylist()
+    rows[0].update(open=9.75, high=high, low=9.5)
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    if high != 11.0:
+        with pytest.raises(ValueError, match="OHLC"):
+            _validated_source(evidence, tmp_path / "invalid")
+        return
+    bars, _, _ = _validated_source(evidence, tmp_path / "valid")
+    assert bars["SSE.000001", date(2030, 1, 7)] == {
+        "open": 9.75,
+        "high": 11.0,
+        "low": 9.5,
+        "close": 10.0,
+        "volume": 100,
+    }
+    assert "open" not in bars["SSE.000001", date(2030, 1, 8)]

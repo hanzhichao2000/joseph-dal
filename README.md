@@ -1007,7 +1007,19 @@ a declaration alone does not establish an applicability rule. `missing` is a res
 `amount_basis`; an estimate additionally requires the declared input list, estimator and version,
 and `amount_exact=False`. An amount NaN is treated as missing and needs a diagnostic.
 
+### Batch catalog proofs
+
+In strict local replay, each product and trading day in an `AdmitItem` has
+its own cutoff. A roster proof names the admitted snapshot pin or the actual
+revision covering that cell, including when the roster is explicitly empty.
+A missing or ambiguous identity cannot produce a proof. Relative revision
+paths use the request's `base_dir`.
+
 ### Ingesting rows and reading older layouts
+
+For a shared Lake, use `joseph-dal-lake ROOT preflight request.json` to inspect
+coverage, then [ingest missing cells](providers/lake/README.md#check-coverage-and-ingest-in-one-step)
+with explicit source and target authorization.
 
 `joseph-dal ingest --provider ID --capability ID --cells '[{"day":"2024-01-02","symbol":"EXAMPLE"}]'`
 fetches the exact JSON array of dated cells and publishes one DAL-layout revision under

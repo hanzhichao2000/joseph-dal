@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import tempfile
 from datetime import date, datetime, timedelta
@@ -38,6 +39,7 @@ from joseph_dal_lake.library import (
     LakeLibrary,
     _check_chain,
     _check_doc_source,
+    _check_reader,
     _read_verified_manifest,
     _scope_from_json,
     leaf_relative_path,
@@ -424,6 +426,16 @@ def _check_research_batch(doc: dict[str, Any], fixed: AdmissionRequest, cutoff: 
             raise ValueError("staged research batch revision mismatch")
 
 
+def target_leaf(lib: LakeLibrary, request: dict[str, Any]) -> Path:
+    return lib.root / leaf_relative_path(
+        request["source_family"],
+        request["market"],
+        request["exchange"],
+        request["capability"],
+        request.get("interval"),
+    )
+
+
 def plan(
     lib: LakeLibrary, request: dict[str, Any], *, research_request: AdmissionRequest | None = None
 ) -> dict[str, Any]:
@@ -448,13 +460,13 @@ def plan(
     interval = request.get("interval")
     if any(c.capability_id != request["capability"] or c.interval != interval for c in cells):
         raise ValueError("cells disagree with capability or interval")
-    leaf = lib.root / leaf_relative_path(
-        request["source_family"],
-        request["market"],
-        request["exchange"],
-        request["capability"],
-        interval,
-    )
+    leaf = target_leaf(lib, request)
+    _check_reader(leaf, cells, cutoff)
+    if request.get("fixed_calendar"):
+        try:
+            inspect.signature(export_window).bind_partial(fixed_calendar=())
+        except TypeError as exc:
+            raise ValueError("fixed_calendar requires a newer joseph-dal host") from exc
     lib._check_leaf_paths(leaf.relative_to(lib.root), must_exist=False)
     parent = current_snapshot(leaf)
     old: frozenset[CoverageCell] = frozenset()
@@ -516,13 +528,7 @@ def execute(
         fresh = plan(lib, request, research_request=research_request)
         if fresh != planned:
             raise ValueError("stale or altered backfill plan")
-        leaf = lib.root / leaf_relative_path(
-            request["source_family"],
-            request["market"],
-            request["exchange"],
-            request["capability"],
-            request.get("interval"),
-        )
+        leaf = target_leaf(lib, request)
         parent = planned["parent"]
         old_doc = _read_verified_manifest(leaf, parent) if parent else None
         old_scope = _scope_from_json(old_doc["scope"]) if old_doc else frozenset()
@@ -620,6 +626,9 @@ def execute(
                     request["catalog_binding"]["product"],
                 )
             items.extend(_exports(batch_root, doc))
+        calendar_options: dict[str, Any] = {}
+        if request.get("fixed_calendar"):
+            calendar_options["fixed_calendar"] = tuple(Path(r) for r in request["fixed_calendar"])
         for batch, batch_cells, batch_root in pending:
             if providers is None:
                 names = {request["provider"], *sources.get("trading-calendar", [])}
@@ -649,7 +658,7 @@ def execute(
                     lake_dir=batch_root / "export",
                     instrument_kind=request.get("instrument_kind"),
                     research_request=export_research,
-                    fixed_calendar=tuple(Path(r) for r in request.get("fixed_calendar", ())),
+                    **calendar_options,
                     contract_binding=(
                         ContractBinding(
                             by_product_day={

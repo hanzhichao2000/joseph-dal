@@ -1348,15 +1348,19 @@ def missing_required_fields(
     schema-required fields); absent keys and ``None`` or NaN values count as absent.
     Uncached memory admission does not apply this check and keeps ``missing`` rows.
     """
-    required = set(schema.required_fields)
+    required = schema.required_fields
     if supplied_fields is not None:
-        required &= set(supplied_fields)
+        supplied = set(supplied_fields)
+        required = tuple(name for name in required if name in supplied)
+    return _missing_fields(row, required)
+
+
+def _missing_fields(row: Row, required: tuple[str, ...]) -> tuple[str, ...]:
+    """Check a precomputed projection in schema order."""
     raw_named = row.get(MISSING_KEY, ()) or ()
     named = set(raw_named) if isinstance(raw_named, (list, tuple)) else set()
     gaps = []
-    for name in schema.fields:
-        if name not in required:
-            continue
+    for name in required:
         value = row.get(name)
         absent = value is None or (isinstance(value, float) and isnan(value))
         if name in named or absent:

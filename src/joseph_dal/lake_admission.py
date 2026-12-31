@@ -41,18 +41,54 @@ class LakeRows:
     def __call__(self, cells: frozenset[CoverageCell]) -> RowFetchResult:
         from joseph_dal.lake_snapshot import _snapshot_inputs
 
+        evidence: dict[CoverageCell, dict[str, Any]] = {}
         rows, clocks, covered_empty = _snapshot_inputs(
-            self.root, self.pin, cells, research_catalog_cutoff=self.research_catalog_cutoff
+            self.root,
+            self.pin,
+            cells,
+            research_catalog_cutoff=self.research_catalog_cutoff,
+            research_evidence=evidence,
+            predicate=_lake_predicate(cells),
         )
         if self.research_catalog_cutoff is not None:
-            from joseph_dal.lake_snapshot import _research_snapshot_evidence
-
-            evidence = _research_snapshot_evidence(
-                self.root, self.pin, cells, cutoff=self.research_catalog_cutoff
-            )
             members = {cell: item["contracts"] for cell, item in evidence.items()}
             return RowFetchResult(rows, covered_empty, clocks, members, True, evidence)
         return RowFetchResult(rows, covered_empty=covered_empty, completeness=clocks)
+
+
+def _lake_predicate(cells: frozenset[CoverageCell]) -> Any:
+    """Build a row predicate for requested cells; None falls back to full decode."""
+    if not cells:
+        return None
+    try:
+        import pyarrow.compute as pc
+
+        from joseph_dal.schemas import capability_descriptor, default_registry
+
+        capabilities = {cell.capability_id for cell in cells}
+        if len(capabilities) != 1:
+            return None
+        capability = capabilities.pop()
+        days = {cell.day for cell in cells}
+        if None in days:
+            return None
+        day_list = sorted(day for day in days if day is not None)
+        predicate = pc.field("day").isin(day_list)
+        if capability_descriptor(capability).demand_shape.symbol_scoped:
+            symbols = {cell.symbol for cell in cells}
+            if None in symbols:
+                return None
+            symbol_list = sorted(symbol for symbol in symbols if symbol is not None)
+            column = "product" if capability == "future-contract-catalog" else "symbol"
+            matching = pc.field(column).isin(symbol_list)
+            if "subject" in default_registry().for_capability(capability).fields:
+                subject = pc.field("subject")
+                chosen = pc.and_kleene(pc.is_valid(subject), pc.not_equal(subject, ""))
+                matching = pc.if_else(chosen, pc.field("subject").isin(symbol_list), matching)
+            predicate = pc.and_(predicate, matching)
+        return predicate
+    except (ImportError, ValueError, TypeError, KeyError):
+        return None
 
 
 def _key(row: Row) -> str:
@@ -91,7 +127,7 @@ class LakeChecks:
         snapshot_pins: Mapping[str, LakePin] | None = None,
     ) -> None:
         from joseph_dal.admission import AdmissionError
-        from joseph_dal.lake_snapshot import _load, snapshot_layout
+        from joseph_dal.lake_snapshot import _bundle_layout, _load, snapshot_layout
         from joseph_dal.schemas import default_registry
 
         self.request = request
@@ -250,7 +286,10 @@ class LakeChecks:
                     ):
                         raise AdmissionError(f"snapshot pin identity mismatch for {cap}")
             try:
-                fields, interval = snapshot_layout(pin.root, pin.digest, cap)
+                # Manifest roles always pass through row verification or the
+                # final complete scope check before admission can succeed.
+                layout = _bundle_layout if snapshot_pins is not None else snapshot_layout
+                fields, interval = layout(pin.root, pin.digest, cap)
                 if tuple(spec.fields) != tuple(fields) or any(
                     c.capability_id != cap or c.interval != interval for c in pin.scope
                 ):
@@ -308,15 +347,18 @@ class LakeChecks:
             if result.gaps or not cells or not cells <= pin.scope:
                 raise ValueError("scope mismatch")
             expected: Counter[tuple[CoverageCell, datetime, str]] = Counter()
+            research_cutoff = (
+                self.request.research_catalog_cutoff if cap == "future-contract-catalog" else None
+            )
+            expected_evidence: dict[CoverageCell, dict[str, Any]] | None = (
+                {} if research_cutoff is not None else None
+            )
             rows, clocks, covered_empty = _snapshot_inputs(
                 pin.root,
                 pin.digest,
                 cells,
-                research_catalog_cutoff=(
-                    self.request.research_catalog_cutoff
-                    if cap == "future-contract-catalog"
-                    else None
-                ),
+                research_catalog_cutoff=research_cutoff,
+                research_evidence=expected_evidence,
             )
             if cap == "future-contract-catalog" and (
                 set(clocks) != cells
@@ -336,16 +378,6 @@ class LakeChecks:
                             set(row.get("availability", {})) | set(row.get("field_known_at", {})),
                         )
                 expected[(cell, stamp, _key(row))] += 1
-            expected_evidence = None
-            if (
-                cap == "future-contract-catalog"
-                and self.request.research_catalog_cutoff is not None
-            ):
-                from joseph_dal.lake_snapshot import _research_snapshot_evidence
-
-                expected_evidence = _research_snapshot_evidence(
-                    pin.root, pin.digest, cells, cutoff=self.request.research_catalog_cutoff
-                )
             actual_evidence: dict[CoverageCell, dict[str, Any]] = {}
             actual: Counter[tuple[CoverageCell, datetime, str]] = Counter()
             verified_scope: set[CoverageCell] = set()

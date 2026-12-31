@@ -86,6 +86,7 @@ src/joseph_dal/_futures_market.py
 src/joseph_dal/_locks.py
 src/joseph_dal/_selection.py
 src/joseph_dal/admission.py
+src/joseph_dal/admission_batch.py
 src/joseph_dal/batch.py
 src/joseph_dal/budget.py
 src/joseph_dal/cache_policy.py
@@ -146,7 +147,9 @@ src/joseph_dal/schemas.py
 src/joseph_dal/streaming.py
 src/joseph_dal/sync.py
 src/joseph_dal/universe_filter.py
+src/joseph_dal/vector_validate.py
 src/joseph_dal/verify.py
+src/joseph_dal/verify_cache.py
 tests/cne_legacy_fixture.py
 tests/conftest.py
 tests/fake_cne.py
@@ -160,6 +163,7 @@ tests/fixtures/option-revision/option_bars.revision.json
 tests/fixtures/option-revision/option_bars/year=2023/month=11/data_0.parquet
 tests/installed_universe_scenario.py
 tests/integration_execution_costs_wheel.py
+tests/test_admission_batch.py
 tests/test_admitted_window.py
 tests/test_ak_observations.py
 tests/test_batch_preflight.py
@@ -324,7 +328,9 @@ tests/test_transport.py
 tests/test_universe_cost_provider_contract.py
 tests/test_universe_filter.py
 tests/test_v2_export.py
+tests/test_vector_validate.py
 tests/test_verified_stream.py
 tests/test_verify.py
+tests/test_verify_cache.py
 tools/capability_metadata.py
 uv.lock

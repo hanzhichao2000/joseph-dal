@@ -80,7 +80,7 @@ def _rows(revision: Any, dataset: str) -> Iterator[dict[str, Any]]:
 def _snapshot(
     revision: Any,
 ) -> tuple[
-    dict[tuple[str, date], tuple[float, int | float]],
+    dict[tuple[str, date], dict[str, float | int]],
     dict[str, date],
     dict[tuple[date, str], dict[str, Any]],
 ]:
@@ -97,7 +97,7 @@ def _snapshot(
 def _normalize_source(
     revision: Any,
 ) -> tuple[
-    dict[tuple[str, date], tuple[float, int | float]],
+    dict[tuple[str, date], dict[str, float | int]],
     dict[str, date],
     dict[tuple[date, str], dict[str, Any]],
 ]:
@@ -255,7 +255,7 @@ def _normalize_source(
         ):
             raise ValueError("invalid conversion evidence")
         terms[key] = {"split": action["split"], "round_up": action["round_up"]}
-    bars: dict[tuple[str, date], tuple[float, int | float]] = {}
+    bars: dict[tuple[str, date], dict[str, float | int]] = {}
     bar_key: tuple[str, date]
     for row in _rows(revision, "daily_bars"):
         symbol, day = native.get(row.get("symbol")), row.get("trade_date")
@@ -268,7 +268,19 @@ def _normalize_source(
         close, volume = float(cast(float, close)), cast(int | float, volume)
         if not math.isfinite(close) or not math.isfinite(volume) or close <= 0 or volume < 0:
             raise ValueError("invalid or duplicate daily bar")
-        bars[bar_key] = (close, volume)
+        bar = {"close": close, "volume": volume}
+        prices: dict[str, Any] = {field: row.get(field) for field in ("open", "high", "low")}
+        if any(value is not None for value in prices.values()):
+            if any(
+                type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                for value in prices.values()
+            ) or not (
+                prices["low"] <= min(prices["open"], close)
+                and max(prices["open"], close) <= prices["high"]
+            ):
+                raise ValueError("invalid daily OHLC")
+            bar.update(prices)
+        bars[bar_key] = bar
     expected_cells = {
         (s, d) for s in symbols for d in sessions if d >= listing[s] and (s, d) not in halts
     }
@@ -281,9 +293,8 @@ def _normalize_source(
     if not math.isfinite(tolerance) or not 0 < tolerance < 1:
         raise ValueError("an explicit price tolerance is required")
     previous: dict[str, float] = {}
-    for (symbol, day), (close, _) in sorted(
-        bars.items(), key=lambda item: (item[0][1], item[0][0])
-    ):
+    for (symbol, day), bar in sorted(bars.items(), key=lambda item: (item[0][1], item[0][0])):
+        close = bar["close"]
         action = terms.get((day, symbol), {})
         if symbol in previous:
             basis = previous[symbol] - action.get("dividend", 0.0)
@@ -419,9 +430,7 @@ class CnequityDailyBatchProvider:
         if capability != CAPABILITY:
             raise ValueError("daily capability mismatch")
         bars, _, _ = _snapshot(revision)
-        for (symbol, day), (close, volume) in sorted(
-            bars.items(), key=lambda pair: (pair[0][1], pair[0][0])
-        ):
+        for (symbol, day), bar in sorted(bars.items(), key=lambda pair: (pair[0][1], pair[0][0])):
             cell = CoverageCell(CAPABILITY, day, symbol)
             if cell in cells:
                 moment = datetime.combine(day, time(7), UTC)
@@ -437,8 +446,7 @@ class CnequityDailyBatchProvider:
                         "timestamp": stamp,
                         "known_at": stamp,
                         "availability_basis": "assumed",
-                        "close": close,
-                        "volume": volume,
+                        **bar,
                     },
                 )
 
