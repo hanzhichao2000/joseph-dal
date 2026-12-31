@@ -1,0 +1,18 @@
+version = 2
+id = "index-futures"
+asset = "futures"
+market = "CN"
+timezone = "Asia/Shanghai"
+frequency = ["1d", "1m", "5m"]
+exchanges = ["CFFEX"]
+products = ["IF", "IH", "IC", "IM"]
+universe = "verified-index-roster"
+start = "2016-01-04"
+purpose = "research"
+[sources]
+calendar = "acme"
+membership = "acme"
+catalog = "ifind"
+daily = "ifind"
+minute = "acme"
+terms = "acme"

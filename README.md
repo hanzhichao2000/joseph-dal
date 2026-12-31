@@ -1601,3 +1601,9 @@ Interactive progress is driver specific. Use `--preview --json` to inspect
 the selected source, approved window and any pause reason before applying.
 
 For bounded imports, `--offline` is read-only and skips local publication.
+
+### Optional composed pull profiles
+
+See [the operator guide](docs/composed-pull.md) for ordered v2 datasets,
+read-only inspection, explicit migration, role admission and recovery.
+The synthetic examples require compatible installed adapters.

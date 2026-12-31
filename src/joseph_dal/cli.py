@@ -17,6 +17,15 @@ from joseph_dal.protocols import PROVIDER_ENTRY_POINT_GROUP, AuthDeclaring
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from .pull_cli import legacy_route, route
+
+    status_code = route(sys.argv[1:] if argv is None else argv)
+    if status_code is not None:
+        return status_code
+    return legacy_route(sys.argv[1:] if argv is None else argv, _legacy)
+
+
+def _legacy(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="joseph-dal")
     commands = parser.add_subparsers(dest="command", required=True)
     daily.add_arguments(commands.add_parser("daily", help="Inspect and read cached contract days"))
