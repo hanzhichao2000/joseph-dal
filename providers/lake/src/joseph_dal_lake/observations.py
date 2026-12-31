@@ -7,27 +7,34 @@ statement of trading status, units, market-calendar coverage or research readine
 from __future__ import annotations
 
 import copy
+import json
 import math
 import os
 import re
 import sqlite3
+import stat
+import sys
 import tempfile
 from contextlib import closing
 from datetime import UTC, date, datetime
-from hashlib import sha256
 from pathlib import Path
 
 from joseph_dal._locks import sync_directory
 from joseph_dal.batch import select_preflight
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.lake_snapshot import Cutover, LakeExport, current_snapshot, snapshot_inputs
+from joseph_dal.lake_snapshot import (
+    Cutover,
+    LakeExport,
+    current_snapshot,
+    snapshot_inputs,
+)
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
 from joseph_dal.schemas import default_registry
+from joseph_dal.sync import _digest
 from joseph_dal_lake.backfill import _exports
 from joseph_dal_lake.library import (
     LakeLibrary,
-    _canonical,
     _check_doc_source,
     _read_verified_manifest,
     _scope_from_json,
@@ -37,6 +44,7 @@ from joseph_dal_lake.library import (
 )
 
 _CAPABILITY = "customized-data"
+_NATIVE_SUFFIX = "-native"
 _FIELDS = (
     "symbol",
     "day",
@@ -52,14 +60,81 @@ _FIELDS = (
 _NUMBERS = ("open", "high", "low", "close", "volume", "amount")
 
 
+def _native_base(source: str) -> str:
+    match = re.fullmatch(rf"([a-z][a-z0-9]*{_NATIVE_SUFFIX})-[0-9]{{4}}(?:0[1-9]|1[0-2])", source)
+    return match[1] if match else source
+
+
 def _identity(root: Path, source: str, exchange: str) -> tuple[Path, str, Path]:
-    if source not in ("cne", "akshare") or exchange not in ("SSE", "SZSE"):
+    base = _native_base(source)
+    native = re.fullmatch(rf"[a-z][a-z0-9]*{_NATIVE_SUFFIX}", base) is not None
+    if (not native and base not in ("cne", "akshare", "ashareapi-qfq")) or exchange not in (
+        "SSE",
+        "SZSE",
+    ):
         raise ValueError("unsupported source or exchange")
     path = Path(root).expanduser().absolute()
     if path.resolve() != path:
         raise ValueError("lake root must not contain symlinks")
+    if native:
+        name = base[: -len(_NATIVE_SUFFIX)]
+        profile = Path(sys.prefix) / "etc/joseph-dal/discovery.json"
+        try:
+            binding = json.loads(profile.read_bytes())["local_imports"][name + "-daily"]
+            source_name, leaf_source, target = (
+                binding["source"],
+                binding["leaf_source"],
+                binding["target"],
+            )
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError("unregistered private native observation source") from exc
+        if (
+            source_name != name
+            or leaf_source != base
+            or target != str(path)
+            or not path.is_relative_to(Path.home().absolute())
+            or path.parts[-3:] != ("private", name + "-etf", "lake")
+        ):
+            raise ValueError("unexpected private native observation root")
+        _check_private_root(path)
+    if source == "ashareapi-qfq":
+        # The installation owns the private root. A dataset request cannot override it.
+        profile = Path(sys.prefix) / "etc/joseph-dal/sync-defaults.json"
+        settings = json.loads(profile.read_bytes())
+        if (
+            settings.get("dataset") != "personal-etf"
+            or str(path) != settings.get("root")
+            or not path.is_relative_to(Path.home().absolute())
+            or path.parts[-3:] != ("private", "ashareapi-etf", "lake")
+        ):
+            raise ValueError("ashareapi-qfq requires the private lake root")
+        _check_private_root(path)
     family = "daily-observations-" + source
-    return path, family, path / leaf_relative_path(family, "CN", exchange, _CAPABILITY, None)
+    return (
+        path,
+        family,
+        path / leaf_relative_path(family, "CN", exchange, _CAPABILITY, None),
+    )
+
+
+def _check_private_root(path: Path, *, create: bool = False) -> None:
+    """Check the private boundary without following symlinks; create it owner-only."""
+    home = Path.home().absolute()
+    current = home
+    for part in path.relative_to(home).parts:
+        current = current / part
+        private = "private" in current.relative_to(home).parts
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if not create:
+                continue
+            current.mkdir(mode=0o700)
+            info = current.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("private lake path must contain only directories, not symlinks")
+        if private and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            raise ValueError("unsafe private lake permissions or ownership")
 
 
 def _validate(rows: list[dict], exchange: str) -> list[dict]:
@@ -147,11 +222,9 @@ def read(
 
 
 def _intent(leaf, parent, rows):
-    return (
-        sha256(_canonical([leaf.name, parent, sorted(rows, key=lambda r: (r["symbol"], r["day"]))]))
-        .hexdigest()
-        .encode()
-    )
+    return _digest(
+        [leaf.name, parent, sorted(rows, key=lambda r: (r["symbol"], r["day"]))]
+    ).encode()
 
 
 def _indexed(lib, reg):
@@ -208,12 +281,22 @@ def _ensure_registered(lib, leaf, family, exchange, pin, rows):
             raise ValueError("unverified observation index")
 
 
-def append(root: Path, source: str, exchange: str, rows: list[dict], parent: str | None) -> str:
+def append(
+    root: Path, source: str, exchange: str, rows: list[dict], parent: str | None, *, recheck=None
+) -> str:
     """Append new coordinates to a real Lake snapshot, rejecting stale or conflicting parents."""
     path, family, leaf = _identity(root, source, exchange)
     incoming = _validate(rows, exchange)
+    if _native_base(source) != source and any(
+        row["day"][:7].replace("-", "") != source[-6:] for row in incoming
+    ):
+        raise ValueError("wrong observation month")
+    if source == "ashareapi-qfq" or _native_base(source).endswith(_NATIVE_SUFFIX):
+        _check_private_root(path, create=True)
     lib = LakeLibrary(path)
     with lib.writer_lock():
+        if recheck is not None:
+            recheck()
         lib._check_leaf_paths(leaf.relative_to(path), must_exist=False)
         current = current_snapshot(leaf)
         if current != parent:
@@ -241,7 +324,12 @@ def append(root: Path, source: str, exchange: str, rows: list[dict], parent: str
             {
                 "symbol": r["symbol"],
                 "day": r["day"],
-                "timestamp": r["received_at"],
+                # Daily labels sort by session. Availability remains the receipt clock.
+                "timestamp": (
+                    r["day"] + "T15:00:00+08:00"
+                    if source == "ashareapi-qfq" or _native_base(source).endswith(_NATIVE_SUFFIX)
+                    else r["received_at"]
+                ),
                 "known_at": r["received_at"],
                 "payload": r,
             }
@@ -280,7 +368,10 @@ def append(root: Path, source: str, exchange: str, rows: list[dict], parent: str
             if selected.gaps or frozenset().union(*(r.scope for r in selected.revisions)) != cells:
                 raise ValueError("observation preflight incomplete")
             chunk = copy.deepcopy(selected.manifest)
-            window = {"start": min(r["day"] for r in added), "end": max(r["day"] for r in added)}
+            window = {
+                "start": min(r["day"] for r in added),
+                "end": max(r["day"] for r in added),
+            }
             chunk.update(
                 window=window,
                 cells=copy.deepcopy(chunk["demand"]),
@@ -299,7 +390,12 @@ def append(root: Path, source: str, exchange: str, rows: list[dict], parent: str
             observed_at = datetime.now(UTC)
             times = {r["record"]["revision_id"]: observed_at for r in chunk["revisions"]}
             export = LakeExport(
-                manifest, times, "Asia/Shanghai", "unknown", "raw-observation-v1", "identity"
+                manifest,
+                times,
+                "Asia/Shanghai",
+                "unknown",
+                "raw-observation-v1",
+                "identity",
             )
             old_doc = _read_verified_manifest(leaf, current) if current else None
             exports = (_exports(leaf, old_doc) if old_doc else []) + [export]

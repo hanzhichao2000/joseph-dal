@@ -321,3 +321,4 @@ label or the market label on the same exchange path. New observations use CN.
 A correction does not infer units or tradability, or fill missing amounts.
 If a durability error occurs after pointer replacement, check the current pin
 and its registration before retrying with an old expected pin.
+Private native observations may use a monthly source suffix YYYYMM. Each partition retains its own immutable pins under the same approved root. Rows outside the named month are rejected. Use the delivery index to locate the pins and check actual coverage.

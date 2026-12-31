@@ -19,6 +19,7 @@ resolution-markers = [
 [manifest]
 members = [
     "joseph-dal",
+    "joseph-dal-akshare",
     "joseph-dal-cnequity",
     "joseph-dal-lake",
     "joseph-dal-tiingo",
@@ -209,6 +210,17 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.17.6" },
 ]
 provides-extras = ["dev", "parquet"]
+
+[[package]]
+name = "joseph-dal-akshare"
+version = "0.1.0"
+source = { editable = "providers/akshare" }
+dependencies = [
+    { name = "joseph-dal" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "joseph-dal", editable = "." }]
 
 [[package]]
 name = "joseph-dal-cnequity"

@@ -27,3 +27,9 @@ where = ["src"]
 
 [tool.uv.sources]
 joseph-dal = { workspace = true }
+
+[project.entry-points."joseph_dal.datasets"]
+etf-local = "joseph_dal_lake.etf_sync:Driver"
+
+[project.entry-points."joseph_dal.discovery"]
+market-plan = "joseph_dal_lake.market_plan:Driver"

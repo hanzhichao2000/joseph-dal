@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from joseph_api import AuthDeclaration, resolve_auth
 from joseph_api.env import Registry
 
-from joseph_dal import daily, export, ingest
+from joseph_dal import daily, export, ingest, market_cli, sync
 from joseph_dal.exceptions import ProviderDiscoveryError
 from joseph_dal.host import _entry_points, _load_entry_point, _refuse_storage_requirement
 from joseph_dal.protocols import PROVIDER_ENTRY_POINT_GROUP, AuthDeclaring
@@ -23,6 +23,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     daily.add_bars_arguments(commands.add_parser("bars", help="Read cached minute bars"))
     ingest.add_arguments(commands.add_parser("ingest", help="Publish row-provider cells"))
     export.add_arguments(commands.add_parser("export", help="Export a window to a lake location"))
+    sync.add_arguments(commands.add_parser("sync", help="Preview or run named lake profiles"))
+    sync.add_arguments(
+        commands.add_parser("pull", help="Preview or run named lake profiles"), "pull"
+    )
+    for command in ("capabilities", "inventory"):
+        sync.add_arguments(commands.add_parser(command), command)
+    for command in market_cli.ACTIONS:
+        market_cli.add(commands.add_parser(command), command)
     auth = commands.add_parser("auth")
     actions = auth.add_subparsers(dest="action", required=True)
     status = actions.add_parser("status")
@@ -32,6 +40,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return daily.run(args)
 
     try:
+        if args.command in market_cli.ACTIONS or (
+            args.command == "pull"
+            and (
+                args.discover
+                or args.mode in market_cli.ASSETS
+                or (args.config is not None and args.config.suffix.lower() == ".toml")
+                or market_cli.default_profile(args)
+            )
+        ):
+            return market_cli.run(args)
+        if args.command in ("sync", "pull", "capabilities", "inventory"):
+            if args.command == "pull" and (args.offline or args.max_requests is not None):
+                raise ValueError("These controls require a discovery installation")
+            if args.command == "pull" and args.preview and args.live:
+                raise ValueError("Preview cannot be live")
+            if args.command == "pull" and args.as_of is not None:
+                raise ValueError("Use --discover with --as-of")
+            return sync.run(args)
         if args.command == "ingest":
             return ingest.run(args)
         if args.command == "export":

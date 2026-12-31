@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "joseph-dal-akshare"
+version = "0.1.0"
+description = "Offline adapter for sealed ETF daily receipts"
+requires-python = ">=3.11"
+dependencies = ["joseph-dal"]
+license = { text = "Proprietary - license to be decided by the owner" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv.sources]
+joseph-dal = { workspace = true }

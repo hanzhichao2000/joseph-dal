@@ -649,6 +649,7 @@ def execute(
                     lake_dir=batch_root / "export",
                     instrument_kind=request.get("instrument_kind"),
                     research_request=export_research,
+                    fixed_calendar=tuple(Path(r) for r in request.get("fixed_calendar", ())),
                     contract_binding=(
                         ContractBinding(
                             by_product_day={
