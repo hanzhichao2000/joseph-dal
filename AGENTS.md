@@ -30,7 +30,7 @@ Build the host and provider wheels, then install and check them in a separate, f
 environment outside the source tree.
 
 ```sh
-for pkg in . ./providers/cnequity ./providers/tiingo; do
+for pkg in . ./providers/cnequity ./providers/tiingo ./providers/lake ./providers/akshare; do
   uv build --wheel --out-dir "$check_dir/wheels" "$pkg"
 done
 python3 -m venv "$check_dir/clean"
@@ -38,7 +38,7 @@ cp tests/installed_universe_scenario.py "$check_dir/scenario.py"
 (
   set -e
   cd "$check_dir"
-  ./clean/bin/python -m pip install wheels/joseph_dal-*.whl wheels/joseph_dal_cnequity-*.whl wheels/joseph_dal_tiingo-*.whl
+  ./clean/bin/python -m pip install wheels/joseph_dal-*.whl wheels/joseph_dal_cnequity-*.whl wheels/joseph_dal_tiingo-*.whl wheels/joseph_dal_lake-*.whl wheels/joseph_dal_akshare-*.whl
   ./clean/bin/python - <<'PYTHON'
 from importlib.metadata import entry_points
 
@@ -47,6 +47,7 @@ from joseph_dal import PROVIDER_ENTRY_POINT_GROUP
 plugins = entry_points(group=PROVIDER_ENTRY_POINT_GROUP)
 assert all(any(plugin.name == name and callable(plugin.load()) for plugin in plugins)
            for name in ("cnequity", "tiingo"))
+import joseph_dal_lake, joseph_dal_akshare  # noqa: F401 - lake's etf-local driver imports both siblings
 PYTHON
   ./clean/bin/python scenario.py
 )

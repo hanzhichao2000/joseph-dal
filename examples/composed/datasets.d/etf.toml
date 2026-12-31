@@ -1,0 +1,14 @@
+version = 2
+id = "etf"
+asset = "etf"
+market = "CN"
+timezone = "Asia/Shanghai"
+frequency = ["1d"]
+exchanges = ["SSE", "SZSE"]
+universe = "all"
+start = "2023-11-26"
+purpose = "research"
+[sources]
+calendar = "cne"
+catalog = "cne"
+daily = "acme"

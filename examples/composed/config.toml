@@ -1,0 +1,5 @@
+version = 2
+[pull]
+datasets = ["etf", "index-futures"]
+end = "latest"
+progress = true

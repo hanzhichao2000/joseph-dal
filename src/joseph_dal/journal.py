@@ -69,8 +69,13 @@ class _IntervalCell(Protocol):
     interval: int | None
 
 
+def _identity(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    return row["capability_id"], row["day"], row["symbol"], row.get("interval")
+
+
 def _cells(cells: Iterable[Cell]) -> list[dict[str, str | int | None]]:
     result = []
+    seen: set[tuple[Any, ...]] = set()
     for cell in cells:
         if not isinstance(cell.capability_id, str) or not cell.capability_id:
             raise ValueError("invalid capability id")
@@ -87,8 +92,10 @@ def _cells(cells: Iterable[Cell]) -> list[dict[str, str | int | None]]:
         }
         if interval is not None:
             item["interval"] = interval
-        if item in result:
+        key = _identity(item)
+        if key in seen:
             raise ValueError("duplicate cell")
+        seen.add(key)
         result.append(item)
     return result
 
@@ -106,6 +113,7 @@ def _read_cells(value: Any) -> list[dict[str, str | int | None]]:
     if not isinstance(value, list):
         raise ValueError("invalid journal cells")  # noqa: TRY004
     result: list[dict[str, str | int | None]] = []
+    seen: set[tuple[Any, ...]] = set()
     for cell in value:
         if not isinstance(cell, dict) or set(cell) not in (
             {"capability_id", "day", "symbol"},
@@ -131,8 +139,10 @@ def _read_cells(value: Any) -> list[dict[str, str | int | None]]:
             if cell["interval"] is None:
                 raise ValueError("invalid journal interval")
             CoverageCell(capability, parsed_day, symbol, cell["interval"])
-        if cell in result:
+        key = _identity(cell)
+        if key in seen:
             raise ValueError("duplicate journal cell")
+        seen.add(key)
         result.append(cell)
     return result
 
@@ -210,8 +220,10 @@ class RequestJournal:
                     raise ValueError("uncorrelated journal outcome")
                 observed = _read_cells(record["observed_cells"])
                 missing = _read_cells(record["missing_cells"])
-                if any(cell not in asked for cell in observed) or missing != [
-                    cell for cell in asked if cell not in observed
+                asked_keys = {_identity(c) for c in asked}
+                observed_keys = {_identity(c) for c in observed}
+                if not observed_keys <= asked_keys or missing != [
+                    cell for cell in asked if _identity(cell) not in observed_keys
                 ]:
                     raise ValueError("inconsistent journal outcome")
                 expected = "empty" if not observed else "partial" if missing else "received"
@@ -276,9 +288,11 @@ class RequestJournal:
             if len(records) != 1 or records[0].get("type") != "asked":
                 raise ValueError("request missing or already resolved")
             asked = records[0]["cells"]
-            if any(cell not in asked for cell in observed):
+            asked_keys = {_identity(c) for c in asked}
+            observed_keys = {_identity(c) for c in observed}
+            if not observed_keys <= asked_keys:
                 raise ValueError("observed cell was not requested")
-            missing = [cell for cell in asked if cell not in observed]
+            missing = [cell for cell in asked if _identity(cell) not in observed_keys]
             kind = "empty" if not observed else "partial" if missing else "received"
             self._append(
                 file,

@@ -232,6 +232,7 @@ def export_window(
     instrument_kind: str | None = None,
     contract_binding: ContractBinding | None = None,
     research_request: Any | None = None,
+    fixed_calendar: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Admit one provider's window into the lake in calendar-month chunks.
 
@@ -278,7 +279,11 @@ def export_window(
         instrument_kind,
     )
     effective_location = _location_root(provider_id, provider_settings, default_location)
-    calendar_pins: tuple[Path, ...] = ()
+    if fixed_calendar and (
+        research_request is not None or capability == TRADING_CALENDAR or len(calendar_ids) != 1
+    ):
+        raise ValueError("fixed calendar requires one ordinary calendar dependency")
+    calendar_pins = fixed_calendar
     if research_request is not None and capability != TRADING_CALENDAR:
         from joseph_dal.admission import _path_sequence
 
@@ -368,9 +373,9 @@ def export_window(
                     calendar_ids,
                     providers,
                     work_dir=cal_work,
-                    cache_dir=None if research_request is not None else default_location,
+                    cache_dir=None if calendar_pins else default_location,
                     revisions=calendar_pins,
-                    read_policy="strict_local" if research_request is not None else "local_first",
+                    read_policy="strict_local" if calendar_pins else "local_first",
                     provider_settings=provider_settings,
                     persist_manifest=False,
                     maintain=False,

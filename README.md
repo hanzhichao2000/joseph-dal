@@ -1302,3 +1302,308 @@ including unmetered exports, must stay offline. The ledger summary separates
 reserved, finished, pending and remaining counts. Finished attempts do not prove a physical send. Uncertain attempts remain
 charged. Source counters are separate evidence and unmeasured counts cannot
 establish zero traffic. See the Lake provider README for explicit target grants.
+
+### Dataset commands
+
+An operator can install a trusted dataset distribution and register its
+`joseph_dal.datasets` entry point in the environment's
+`etc/joseph-dal/datasets.json`. Each key is a dataset name. Its value must
+match the installed entry point's `entry` (module and factory), `distribution`
+and `version`. Keep the environment and registry under deployment control.
+The registry identifies trusted code and does not sandbox it. A demand file
+cannot select a Python module.
+
+Use `joseph-dal capabilities --dataset NAME` to inspect declarations.
+Use `joseph-dal inventory --dataset NAME --config FILE --root ROOT` to
+inspect local inputs. Preview with `joseph-dal sync full --dataset NAME
+--config FILE --root ROOT` or replace `full` with `update`. Drivers define
+supported sources, cohorts, date windows, limits and evidence requirements.
+For legacy datasets, the commands `joseph-dal pull all` and `joseph-dal pull update`
+accept the same options and defaults as `sync full` and `sync update`.
+
+**Data use.** Check each provider's terms for collection, storage, display
+and redistribution rights. Public code and free access grant no additional
+data rights. Keep personal, noncommercial research data in an owner-only
+Lake. Do not share those records, receipts or credentials in repositories,
+shared datasets or customer-facing reports.
+
+`all` means the configured scope of the selected dataset. Sources, dates
+and request limits remain subject to the active profile.
+The default source is `all` and cohort is `pilot`. Review the returned
+plan and pass both `--live --plan-digest SHA256` on the same sync command
+only when authorized. The host recomputes the plan before execution.
+A successful preview can report blocked work. Exit 2 on an executed plan
+indicates incomplete delivery. See the result and driver receipts for details.
+
+## Offline ETF observations
+
+Install the Lake, CNE and AKShare workspace packages. Register the following
+entry alongside other enabled datasets in the installation's
+`etc/joseph-dal/datasets.json`:
+
+```json
+{"etf-local":{"entry":"joseph_dal_lake.etf_sync:Driver","distribution":"joseph-dal-lake","version":"0.1.10"}}
+```
+
+To enable short sync commands, install a separate
+`etc/joseph-dal/sync-defaults.json` with absolute operator-owned paths:
+
+```json
+{"dataset":"etf-local","config":"/srv/data/etf.json","root":"/srv/data/lake"}
+```
+
+Explicit `--dataset` still requires both `--config` and `--root`. A profile
+contains up to twenty unique ETF symbols, the verified trading dates within
+an inclusive calendar window, and authorized local input paths. Example:
+
+```json
+{
+  "symbols":["510050.SH","159901.SZ"],
+  "days":["2025-01-02","2025-01-03"],
+  "calendar_start":"2025-01-02",
+  "calendar_end":"2025-01-03",
+  "cne_roots":["/srv/data/preserved/etf_daily_inputs"],
+  "ak_ledger":"/srv/data/receipts/ledger.sqlite3"
+}
+```
+
+For preserved CNE inputs, set `"calendar_verification": "cne-preserved"` to check
+the entire configured date list against the preserved calendar before applying.
+This does not establish historical availability. With no verification setting,
+the operator must verify the date list and extend it before requesting a
+later window. Missing dates inside the configured range are treated as closed.
+With no dates supplied, the window starts one calendar year before the
+Shanghai run date and ends yesterday before 15:05 or today thereafter.
+For a frozen calendar, pass explicit dates on both preview and apply.
+
+```sh
+joseph-dal sync full --start 2025-01-02 --end 2025-01-03
+joseph-dal sync update --start 2025-01-02 --end 2025-01-03
+```
+
+Inspect the preview, then run the complete POSIX command on its last line.
+It repeats the preview with the matching
+`--live --plan-digest SHA256` arguments. Only the etf-local profile is
+described here. Applying this profile writes directly to native Lake snapshots
+without upstream requests. Use `--json` for per-key gaps and source coverage.
+Use `--source cne` or `--source akshare` to select one adapter. By default
+CNE is preferred, and a missing bar or absent amount permits an AKShare
+receipt for that key. An AKShare bar stays in its own leaf.
+
+CNE consumes preserved native etf_daily_inputs revisions with a sibling
+preservation.json file containing files_sha256. The AKShare reader accepts
+only compatible sealed unadjusted ETF daily receipts in the read-only request
+ledger. A missing ledger contributes no observations. Neither reader downloads
+data. Retain the input materials and verify rights before importing.
+
+Full rechecks available source rows for the window. Update checks missing
+source keys throughout the window and reuses previous observations. Neither
+overwrites a changed existing key. Reconcile conflicting revisions separately.
+Each source/exchange commits independently. Exit 2 means gaps remain or a
+leaf failed. Inspect each status and pin before retrying with a fresh preview.
+After interruption a retry checks the current pin, publication intent and
+registration and can repair a missing registration or index without republishing.
+
+The native paths are `daily-observations-{cne,akshare}/CN/{SSE,SZSE}/customized-data`.
+Use `joseph_dal_lake.observations.read(root, source, exchange, pin)` for
+pinned replay. The raw payload retains source values, optional amount,
+receipt time and revision. These leaves do not assert trade eligibility,
+verified units, historical visibility or research readiness. The Lake metadata
+index and input request ledger do not serve as the bar store.
+
+### Local market discovery
+
+An installer can enable local discovery in a separate environment. The host
+reads `etc/joseph-dal/discovery.json` under that environment's prefix. Keep
+this policy under operator control. It binds the absolute TOML path, allowed
+purposes, markets, maximum window, local inputs, dependency destination and
+exact distribution, version and entry for each `joseph_dal.discovery` plugin.
+The directory adapter requires a local DuckDB installation (tested with
+2.0.1 on Python 3.12). Use a private, stable, read-only source snapshot.
+The operator must check rights before storing data. Keep personal research
+observations private. Never distribute them or use adjusted prices as fills.
+
+Use `config show` to locate the demand file. A minimal example follows.
+
+```toml
+version = 1
+[[demand]]
+id = "cn-etf"
+enabled = true
+asset = "etf"
+market = "CN"
+exchanges = ["SSE", "SZSE"]
+timezone = "Asia/Shanghai"
+frequency = "1d"
+fields = ["open","high","low","close","volume","amount"]
+adjustment = "raw"
+universe = "all"
+sources = ["cne", "akshare"]
+purpose = "research"
+```
+
+```sh
+joseph-dal config validate
+joseph-dal plugin capabilities
+joseph-dal calendar status --start 2010-01-01 --end 2026-12-29
+joseph-dal universe show --asset etf --json
+joseph-dal pull all --discover
+joseph-dal pull etf --source cne --preview
+joseph-dal pull update --discover
+joseph-dal lake gaps --json
+joseph-dal calendar update --start 2025-12-30 --end 2026-12-29
+```
+
+With this sample TOML, only `calendar update` can write. Review the emitted command
+before applying it. It stores local calendar and current directory observations
+in versioned Lake leaves, rechecks the input and publishes a collection receipt.
+Use explicit dates to resume across days. After interruption preview again
+and use the new digest. Conflicting calendar changes require reconciliation.
+Missing days block dependency import. Data requests remain disabled.
+Re-preview after updating dependencies. A zero exit on a query indicates
+successful inspection. Inspect `complete`, `ready` and `operation` separately.
+
+With `discover_default` enabled in the installation policy, plain `pull all`
+and `pull update` use discovery. Explicit legacy datasets still use the original
+driver. Without this policy keep the existing fixed dataset commands.
+Default dates span the local run date minus one calendar year through today.
+Source selection narrows bars only. Calendar and directory inputs have
+independent bindings. The local directory reports current candidates.
+Unknown historical membership yields a null expected count. A strict
+`--as-of` requires independently verified clocks. Index and futures selections
+require their own enabled demands and bindings. No assumption of shared
+sessions, constituent coverage or physical contract coverage is made.
+
+### Import local observations
+
+The installation must explicitly enable both `discover_default` and
+`auto_local`. A demand can opt in with a list such as
+`local_imports = ["preserved-etf"]` inside its TOML table. Each name must
+match an installation binding. Review the active configuration and the
+separate source purposes and price conventions before applying.
+
+```sh
+joseph-dal config show
+joseph-dal plugin capabilities
+joseph-dal pull all --preview
+joseph-dal pull all
+joseph-dal pull update
+```
+
+In this profile, bare pulls import the available local rows directly.
+Use `--preview` or `--discover` for read-only inspection. **Adding
+`--json` only changes the output format.** Use `--source` to select
+a single binding source. Both modes check the entire selected window,
+including earlier gaps, and append new cells to each source and exchange
+independently. They never call a vendor. The operator may also disable a
+binding by removing its name from the demand. Restoring the previous
+installation preserves legacy dataset routing.
+
+Inspect `observations` per leaf. The readback total counts source rows
+and can include overlapping dates. Missing amounts remain missing.
+Adjusted private samples do not satisfy raw bar demand. No market-wide
+delivery is issued. Exit 2 indicates incomplete market coverage even
+when the local import succeeded. Exit 1 indicates an error. Earlier
+leaves may have been retained. Inspect the preview and rerun with the
+same dates after resolving the error. Conflicting revisions require
+separate reconciliation. Keep all personal observations in their
+authorized private Lake. Never redistribute them or use them as fills.
+
+### Acquire observations from a free online source
+
+With an online profile enabled, **both bare pull commands can send real
+requests and write to the Lake**. The operator must enable the source
+and its free access in the installation policy. The demand must name
+the same approved binding in both `local_imports` and `online_imports`.
+Removing `online_imports` restores local operation. An installed
+`pull_window` pair fixes the default start and end for repeat runs.
+
+```sh
+joseph-dal pull all --preview --json
+joseph-dal pull all --max-requests 1
+joseph-dal pull update --offline
+```
+
+Preview makes no requests or writes. JSON alone still executes.
+Offline mode can import sealed responses after an interruption.
+A run checks the source budget, waits for rate limits and verifies each
+new batch in the Lake before requesting another. The lower of the
+installed cap and remaining allowance applies. Rerun after quota renewal.
+Inspect missing receipt rows or unresolved requests before resuming.
+Exit 2 can accompany successful imports while overall coverage is partial.
+Respect the provider's usage terms. Personal adjusted observations stay
+private for noncommercial research and cannot be redistributed or used
+as execution prices.
+
+### Discover the ETF observation scope
+
+An installation can set `calendar_window` to true with one matching
+directory binding and no fixed `pull_window`. Bare pulls then use the
+earliest local calendar date through yesterday in the market timezone.
+Explicit dates override those defaults. The online adapter must implement
+directory discovery too. Check the reported candidate count, effective
+dates and missing listing dates with `joseph-dal pull all --preview`.
+The private observation adapter prioritizes recent gaps across instruments.
+Where a listing date is unknown it starts at the directory observation date.
+Current directory coverage cannot prove historical delisting coverage.
+
+### Select a profile per invocation
+
+```sh
+joseph-dal config show --config ./funds.toml
+joseph-dal pull all --config ./funds.toml --preview
+joseph-dal pull all --config ./funds.toml
+joseph-dal pull update --config ./funds.toml
+```
+
+Pull logs the active TOML path to stderr before planning, including when
+using the installed default. JSON stays on stdout.
+A TOML path selects demand for this run. The resume command retains
+its absolute path. Omit it to use the installed default. Include each
+selected import provider in `sources` and remove unrelated imports.
+The file cannot enable a missing adapter, grant network rights or change
+a Lake destination. Use `joseph-dal plugin capabilities` to check bindings.
+Legacy JSON profiles continue to use dataset routing.
+
+### Provider-specific ETF observation imports
+
+Select one installed profile using `pull all --config PATH` or
+`pull update --config PATH`. Inspect `--preview --json` first. A managed
+source can plan gaps and replay local material with zero network allowance.
+Check `online.access`, `online.planned` and `online.needed`. The demand file
+does not confer download or storage rights. Live collection requires a
+matching installation grant, transport, account budget and authorization.
+A pending call blocks additional requests until reconciled. Local archives
+and new receipts must agree for every overlapping key. Native observations
+remain isolated by source and cannot establish execution eligibility,
+adjustment semantics or historical publication time. Never redistribute
+restricted data. Exit 2 denotes incomplete market coverage.
+
+### Installed pull drivers
+
+An installation can bind a dedicated, single-demand TOML profile to an exact
+`joseph_dal.discovery` entry point through `pull_drivers`. The installation
+pins the normalized demand digest, earliest allowed date and apply permission.
+A user TOML cannot select executable code. Use `joseph-dal config validate
+--config PATH` and `joseph-dal pull all --config PATH --preview` first.
+With apply enabled, `pull all` and `pull update` run the driver for the
+configured window through the latest verified session up to local yesterday. Both dates can
+be overridden within bounds. For these drivers `--offline`, `--discover`
+and `--preview` only inspect local coverage. Unsupported request limits and
+point-in-time overrides fail closed. Coverage does not certify strategy readiness.
+
+A deployment can set per-import date bounds in `profile_windows` using
+an inclusive pair of ISO dates. A bounded profile must be selected alone.
+Omitting dates reuses its approved interval even across midnight. Explicit
+dates cannot expand the bounds. A driver with an `apply_with_local` hook
+can hold the same account lock across local import and remote acquisition.
+Interactive progress is driver specific. Use `--preview --json` to inspect
+the selected source, approved window and any pause reason before applying.
+
+For bounded imports, `--offline` is read-only and skips local publication.
+
+### Optional composed pull profiles
+
+See [the operator guide](docs/composed-pull.md) for ordered v2 datasets,
+read-only inspection, explicit migration, role admission and recovery.
+The synthetic examples require compatible installed adapters.
