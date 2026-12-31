@@ -245,10 +245,16 @@ version = "0.1.11"
 source = { editable = "providers/lake" }
 dependencies = [
     { name = "joseph-dal", extra = ["parquet"] },
+    { name = "joseph-dal-akshare" },
+    { name = "joseph-dal-cnequity" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "joseph-dal", extras = ["parquet"], editable = "." }]
+requires-dist = [
+    { name = "joseph-dal", extras = ["parquet"], editable = "." },
+    { name = "joseph-dal-akshare", editable = "providers/akshare" },
+    { name = "joseph-dal-cnequity", editable = "providers/cnequity" },
+]
 
 [[package]]
 name = "joseph-dal-tiingo"

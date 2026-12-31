@@ -7,7 +7,7 @@ name = "joseph-dal-lake"
 version = "0.1.11"
 description = "Offline readers for pinned DAL lake snapshots"
 requires-python = ">=3.11"
-dependencies = ["joseph-dal[parquet]"]
+dependencies = ["joseph-dal[parquet]", "joseph-dal-cnequity", "joseph-dal-akshare"]
 license = { text = "Proprietary - license to be decided by the owner" }
 
 [project.scripts]
@@ -27,6 +27,8 @@ where = ["src"]
 
 [tool.uv.sources]
 joseph-dal = { workspace = true }
+joseph-dal-cnequity = { workspace = true }
+joseph-dal-akshare = { workspace = true }
 
 [project.entry-points."joseph_dal.datasets"]
 etf-local = "joseph_dal_lake.etf_sync:Driver"
