@@ -366,6 +366,34 @@ def test_row_validate_switch(tmp_path, monkeypatch):
         snap_read(monkeypatch, tmp_path, pin, demand, row_validate=False)
 
 
+@pytest.mark.parametrize("subject", [123, 1.5, b"123"])
+def test_vector_refuses_non_string_identity_columns(subject):
+    # A text coercion would match these rows against the string scope cell
+    # that the row-wise raw-value comparison rejects, so the vector path
+    # must fail the batch loudly instead of casting.
+    cells = {CoverageCell(CAP, DAY, "123", INTERVAL): ("rid-123", FETCH)}
+    stamp = bar_minute(9, 35)
+    row = dict(valid_rows()[0], symbol="123", subject=subject)
+    scope = vector_validate.make_scope(
+        CAP, cells, "early", ZONE, OPEN, INTERVAL, False, events=[stamp]
+    )
+    table = vector_validate.row_table([row])
+    with pytest.raises(ValueError, match=r"subject column must be string"):
+        vector_validate.validate_batch(scope, table)
+
+
+def test_sample_replay_surfaces_reverse_divergence():
+    cells = {CoverageCell(CAP, DAY, "AAA", INTERVAL): ("rid-AAA", FETCH)}
+    stamp = bar_minute(9, 35)
+    scope = vector_validate.make_scope(
+        CAP, cells, "early", ZONE, OPEN, INTERVAL, False, events=[stamp]
+    )
+    vector_validate.sample_replay(scope, vector_validate.row_table([valid_rows()[0]]))
+    rejected = vector_validate.row_table([dict(valid_rows()[0], known_at=None)])
+    with pytest.raises(AssertionError, match="row-wise path rejects"):
+        vector_validate.sample_replay(scope, rejected)
+
+
 def test_vector_batch_is_ten_times_faster():
     pyarrow = pytest.importorskip("pyarrow")
     import pyarrow.compute as pc

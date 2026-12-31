@@ -416,6 +416,10 @@ def _minute_batch_observer(
         table = vector_validate.row_table(rows)
         mask = vector_validate.validate_batch(scoped, table)
         first = vector_validate.index_of_invalid(mask)
+        if first < 0:
+            # The mask accepted the whole batch; sample it against the
+            # row-wise reference so a wrongly accepted row stays loud.
+            vector_validate.sample_replay(scoped, table)
         cells, events, metas = vector_validate.project(scoped, table)
         limit = len(rows) if first < 0 else first
         for index in range(limit):

@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import copy
 import os
-import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
+from threading import local as _ThreadLocal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -33,7 +33,7 @@ NULL_TEXT = "\x00null"
 _PROVENANCE_KEYS = ("data_provider", "source_revision", "fetched_at")
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
-_LOCAL = threading.local()
+_LOCAL = _ThreadLocal()
 
 
 class ValidationIssue(ValueError):
@@ -307,6 +307,43 @@ def first_invalid(table: Any, mask: Any) -> ValidationIssue | None:
     raise AssertionError("vector mask rejected a row the row-wise path accepts")
 
 
+_SAMPLE_REPLAY_ROWS = 4
+
+
+def sample_replay(scope: ValidationScope, table: Any) -> None:
+    """Replay the row-wise check on a few rows the mask accepted.
+
+    The mask decides admission, so a kernel that wrongly accepts diverges
+    without ever reaching ``first_invalid``. Sampling evenly spaced accepted
+    rows per staged batch turns such a systematic divergence into a loud
+    assertion while costing a handful of row replays per batch.
+    """
+    total = table.num_rows
+    if total == 0:
+        return
+    positions: range | list[int]
+    if total <= _SAMPLE_REPLAY_ROWS:
+        positions = range(total)
+    else:
+        positions = sorted(
+            {(total * offset) // _SAMPLE_REPLAY_ROWS for offset in range(_SAMPLE_REPLAY_ROWS)}
+        )
+    for position in positions:
+        row = table.slice(position, 1).to_pylist()[0]
+        for key in _PROVENANCE_KEYS:
+            if row.get(key) == NULL_TEXT:
+                row[key] = None
+        event: Any = None
+        if scope.events is not None and position < len(scope.events):
+            event = scope.events.slice(position, 1).to_pylist()[0]
+        try:
+            scope.check(event, row)
+        except ValueError as exc:
+            raise AssertionError(
+                f"vector mask accepted a row the row-wise path rejects: {exc}"
+            ) from exc
+
+
 def project(
     scope: ValidationScope, table: Any
 ) -> tuple[list[CoverageCell], list[Any], list[dict[str, Any]]]:
@@ -332,8 +369,9 @@ def _row_index(scope: ValidationScope, table: Any) -> Any:
     integers rather than a long string, and each column keeps its raw values
     so equality follows the row-wise cell comparison.
     """
+    _require_string_identity_columns(scope, table)
     day_vals, day_ids = _distinct(_column(table, "day"))
-    symbol_vals, symbol_ids, marked = _symbol_part(scope, table)
+    symbol_vals, symbol_ids = _symbol_part(scope, table)
     interval_vals, interval_ids = _distinct(_column(table, "interval"))
     _nd, ns, ni = len(day_vals), len(symbol_vals), len(interval_vals)
     combined = pc.add(
@@ -343,8 +381,35 @@ def _row_index(scope: ValidationScope, table: Any) -> Any:
         ),
         _as_int64(interval_ids),
     )
-    scope_ids = _scope_ids(scope, day_vals, symbol_vals, interval_vals, ns, ni, marked)
+    scope_ids = _scope_ids(scope, day_vals, symbol_vals, interval_vals, ns, ni)
     return pc.cast(_index_in(combined, scope_ids), pa.int32())
+
+
+def _require_string_identity_columns(scope: ValidationScope, table: Any) -> None:
+    """Refuse identity columns the kernels would have to coerce.
+
+    The row-wise path compares raw values, so a numeric ``subject`` matches a
+    differently-typed scope cell only if this path casts it to text. That
+    coercion widened scope membership silently, so non-string identity
+    columns fail the batch with an explicit error instead.
+    """
+    names: tuple[str, ...]
+    if scope._catalog:
+        names = ("product",)
+    elif scope._symbol_scoped:
+        names = ("subject", "symbol")
+    else:
+        return
+    for name in names:
+        column = _column(table, name)
+        if pa.types.is_null(column.type):
+            continue
+        if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+            raise ValueError(
+                f"{name} column must be string for scope matching, got {column.type}; "
+                "vector validation compares identity values without coercion while "
+                "the row-wise path compares raw values"
+            )
 
 
 def _as_int64(ids: Any) -> Any:
@@ -358,17 +423,13 @@ def _scope_ids(
     interval_vals: list[Any],
     ns: int,
     ni: int,
-    marked: bool,
 ) -> Any:
     """Combined id per scope cell; -1 marks a cell no row value can match."""
     ids: list[int] = []
     for cell in scope._cell_objects:
-        symbol_value: Any = cell.symbol
-        if marked:
-            symbol_value = "1" if cell.symbol is None else "0" + cell.symbol
         try:
             day = day_vals.index(cell.day)
-            symbol = symbol_vals.index(symbol_value)
+            symbol = symbol_vals.index(cell.symbol)
             interval = interval_vals.index(cell.interval)
         except ValueError:
             ids.append(-1)
@@ -377,18 +438,17 @@ def _scope_ids(
     return pa.array(ids, type=pa.int64())
 
 
-def _symbol_part(scope: ValidationScope, table: Any) -> tuple[list[Any], Any, bool]:
-    """Distinct symbol-part values, per-row ids, and the scope lookup mode."""
+def _symbol_part(scope: ValidationScope, table: Any) -> tuple[list[Any], Any]:
+    """Distinct symbol-part values and, per row, the slot they map to."""
     if not scope._symbol_scoped:
         width = table.num_rows
-        return [None], pc.fill_null(pa.nulls(width, type=pa.int32()), 0), False
+        return [None], pc.fill_null(pa.nulls(width, type=pa.int32()), 0)
     if scope._catalog:
-        return (*_distinct(_column(table, "product")), False)
-    # Rows overriding the symbol through a nonempty subject keep the marked
-    # per-row expression; the common case matches the raw symbol column.
-    if pc.any(_truthy_text(_column(table, "subject"))).as_py():
-        return (*_distinct(_cell_symbols(scope, table)), True)
-    return (*_distinct(_column(table, "symbol")), False)
+        return _distinct(_column(table, "product"))
+    # A nonempty subject overrides the symbol, mirroring snapshot_cell.
+    subject = _column(table, "subject")
+    chosen = pc.if_else(_truthy_text(subject), subject, _column(table, "symbol"))
+    return _distinct(chosen)
 
 
 def _column(table: Any, name: str) -> Any:
@@ -397,44 +457,12 @@ def _column(table: Any, name: str) -> Any:
     return pa.nulls(table.num_rows)
 
 
-def _cell_symbols(scope: ValidationScope, table: Any) -> Any:
-    if not scope._symbol_scoped:
-        return pa.scalar("1")
-    if scope._catalog:
-        return _marked(_column(table, "product"))
-    subject = _column(table, "subject")
-    symbol = _column(table, "symbol")
-    subject_ok = _truthy_text(subject)
-    symbol_ok = _truthy_text(symbol)
-    chosen = pc.if_else(
-        subject_ok,
-        pc.cast(subject, pa.string()),
-        pc.cast(symbol, pa.string()),
-    )
-    return pc.if_else(
-        subject_ok,
-        pc.binary_join_element_wise(pa.scalar("0"), chosen, ""),
-        pc.if_else(
-            symbol_ok, pc.binary_join_element_wise(pa.scalar("0"), chosen, ""), pa.scalar("1")
-        ),
-    )
-
-
-def _marked(column: Any) -> Any:
-    if pa.types.is_null(column.type):
-        return pa.scalar("1")
-    text = pc.cast(column, pa.string())
-    prefixed = pc.binary_join_element_wise(pa.scalar("0"), text, "")
-    return pc.if_else(pc.is_valid(column), prefixed, pa.scalar("1"))
-
-
 def _truthy_text(column: Any) -> Any:
     if pa.types.is_null(column.type):
         return pc.is_valid(column)
-    text = pc.cast(column, pa.string())
     # Kleene AND: a null text with a valid false anchor stays false instead
-    # of leaking nulls into the key join.
-    return pc.and_kleene(pc.is_valid(column), pc.not_equal(text, ""))
+    # of leaking nulls into the row choice.
+    return pc.and_kleene(pc.is_valid(column), pc.not_equal(column, ""))
 
 
 def _distinct(column: Any) -> tuple[list[Any], Any]:
