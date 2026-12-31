@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-dal-akshare"
-version = "0.1.1"
+version = "0.1.2"
 description = "Offline adapter for sealed ETF daily receipts"
 requires-python = ">=3.11"
 dependencies = ["joseph-dal"]
