@@ -31,6 +31,14 @@ class FakeProvider:
         return root
 
 
+@pytest.fixture(autouse=True)
+def isolated_verify_cache(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the cross-process verification cache outside every lake tree."""
+    monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(tmp_path_factory.mktemp("verify-cache")))
+
+
 @pytest.fixture
 def fake_provider() -> FakeProvider:
     return FakeProvider()

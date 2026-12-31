@@ -29,9 +29,7 @@ def spot_bar(revision: AdmittedRevision) -> RowProviderSpec:
     def fetch(cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
         bars, _, _ = _normalize_source(revision)
         rows = []
-        for (symbol, day), (close, volume) in sorted(
-            bars.items(), key=lambda item: (item[0][1], item[0][0])
-        ):
+        for (symbol, day), bar in sorted(bars.items(), key=lambda item: (item[0][1], item[0][0])):
             if CoverageCell("spot-bar", day, symbol) in cells:
                 stamp = datetime.combine(day, time(7), UTC)
                 rows.append(
@@ -40,8 +38,8 @@ def spot_bar(revision: AdmittedRevision) -> RowProviderSpec:
                         "symbol": symbol,
                         "timestamp": stamp,
                         "availability_basis": "assumed",
-                        "close": close,
-                        "volume": volume,
+                        "close": bar["close"],
+                        "volume": bar["volume"],
                         "asset_type": "ETF",
                     }
                 )

@@ -1063,7 +1063,8 @@ def _preflight(
     def scan_field_rows(
         items: list[Any], target: set[CoverageCell], *, record_pit: bool = True
     ) -> _FieldScan:
-        from joseph_dal.row_provider import missing_required_fields
+        from joseph_dal.row_provider import _missing_fields, _schema_clocked_fields
+        from joseph_dal.row_registration import is_research_catalog_provider
         from joseph_dal.streaming import _decode_scoped
 
         scan = _FieldScan()
@@ -1072,7 +1073,11 @@ def _preflight(
         missing_by_key: dict[tuple[CoverageCell, str], set[str]] = {}
         schema_seen: set[CoverageCell] = set()
         empty_method = getattr(provider, "covered_empty", None)
-        schema_field_names = set(field_schema.fields)
+        required = field_schema.required_fields
+        # A full current projection has the same required fields on every row.
+        # Sparse and legacy projections still depend on each decoded row.
+        supplied = frozenset(row_spec_fields or ())
+        full_projection = row_spec_fields is not None and supplied.issuperset(required)
         for item in items:
             item_scope = frozenset(cell for cell in item.scope if cell in target)
             if not item_scope:
@@ -1097,8 +1102,6 @@ def _preflight(
                     if field_schema.row_validator is not None:
                         field_schema.row_validator(cell, row)
                     if field_schema.explicit_field_clocks:
-                        from joseph_dal.row_provider import _schema_clocked_fields
-
                         _schema_clocked_fields(spec.capability_id, dict(row), _stamp)
                     if field_schema.unique_per_cell and cell in schema_seen:
                         raise ValueError(f"{spec.capability_id}: duplicate row for {cell}")
@@ -1106,28 +1109,19 @@ def _preflight(
                     item_pit.add(revision_id, cell, row)
                     contract = row_contract_name(cell, row)
                     scan.contracts.setdefault(cell, set()).add(contract)
-                    row_dict = dict(row)
-                    raw_missing = row.get("missing") or ()
-                    missing_names = (
-                        [item for item in raw_missing if isinstance(item, str)]
-                        if isinstance(raw_missing, (list, tuple))
-                        else []
-                    )
+                    row_dict = row if isinstance(row, dict) else dict(row)
+                    raw_missing = row_dict.get("missing")
+                    missing_names = raw_missing if isinstance(raw_missing, (list, tuple)) else ()
                     if row_spec_fields is None:
-                        domain = set(missing_names)
-                    elif is_current_schema:
-                        domain = {
-                            name
-                            for name in (*row_spec_fields, *row_dict)
-                            if name in schema_field_names
-                        }
+                        fields = tuple(name for name in required if name in missing_names)
+                    elif is_current_schema and full_projection:
+                        fields = required
                     else:
-                        domain = {key for key in row_dict if isinstance(key, str)} | set(
-                            missing_names
+                        extra = supplied if is_current_schema else missing_names
+                        fields = tuple(
+                            name for name in required if name in row_dict or name in extra
                         )
-                    from joseph_dal.row_registration import is_research_catalog_provider
-
-                    for field_name in missing_required_fields(field_schema, row_dict, domain):
+                    for field_name in _missing_fields(row_dict, fields):
                         if (
                             field_name == "listing_date"
                             and is_research_catalog_provider(provider)

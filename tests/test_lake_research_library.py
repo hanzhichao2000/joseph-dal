@@ -61,6 +61,10 @@ def test_empty_registration_requires_cutoff_and_proof(tmp_path):
     doc = json.loads((leaf / f"{pin}.json").read_text())
     item = doc["batches"][0]["manifest"]["chunks"][0]["revisions"][0]
     (leaf / item["root"] / "catalog-members.json").write_text("{}")
+    from joseph_dal import lake_snapshot
+
+    lake_snapshot._clear_snapshot_pure_cache()
+    lake_snapshot._clear_identity_cache()
     with pytest.raises(ValueError):
         lib.register_leaf(
             relative,

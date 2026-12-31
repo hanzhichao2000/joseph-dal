@@ -70,3 +70,80 @@ def test_target_authorization_resume_and_old_pin(tmp_path, monkeypatch):
     complete = backfill.plan(lib, request)
     assert backfill.execute(lib, complete)["pin"] == result["pin"]
     assert len(calls) == 3
+
+
+def test_one_step_ingest_and_read_only_preflight(tmp_path, monkeypatch, capsys):
+    import json
+
+    from joseph_dal_lake.library import main
+
+    from joseph_dal import lake_snapshot
+
+    root = tmp_path / "library"
+    root.mkdir()
+    leaf = root / "alpha/CN/SSE/spot-bar"
+    request = tmp_path / "request.json"
+    request.write_text(
+        json.dumps(
+            {
+                "source_family": "alpha",
+                "market": "CN",
+                "exchange": "SSE",
+                "source": "alpha-v1",
+                "provider": "alpha-v1",
+                "capability": "spot-bar",
+                "cells": [{"capability_id": "spot-bar", "day": D1.isoformat(), "symbol": "AAA"}],
+                "timezone": "UTC",
+                "units": "fraction",
+                "transform": "v1",
+                "symbol_mapping": "identity",
+                "dal": {"sources": {"trading-calendar": ["fixture-cal"]}},
+            }
+        )
+    )
+    calls = []
+
+    def providers(*a, **kw):
+        calls.append(1)
+        return providers_map(calendar_provider(), make_row_provider("alpha-v1", "spot-bar"))
+
+    monkeypatch.setattr(backfill, "discover_export_providers", providers)
+    check = [str(root), "preflight", str(request)]
+    run = [str(root), "ingest", str(request), "--authorize-acquisition", "--authorize-target"]
+    assert main(check) == 2
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["target"] == str(leaf) and preview["missing"] and preview["pin"] is None
+    assert not list(root.iterdir()) and not calls
+    with monkeypatch.context() as patch:
+        patch.setattr(lake_snapshot, "_snapshot_inputs", lambda root, pin, scope: None)
+        with pytest.raises(TypeError, match="research_catalog_cutoff"):
+            main([*run, str(leaf)])
+    assert main([*run, str(root)]) == 1
+    assert "exact target" in capsys.readouterr().err
+    bad = tmp_path / "bad.json"
+    bad.write_text("[]")
+    assert main([str(root), "preflight", str(bad)]) == 1
+    assert "JSON object" in capsys.readouterr().err
+    assert not calls and not leaf.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(backfill, "export_window", lambda provider, capability: None)
+        fixed = tmp_path / "fixed.json"
+        fixed.write_text(json.dumps({**json.loads(request.read_text()), "fixed_calendar": ["cal"]}))
+        assert main([str(root), "preflight", str(fixed)]) == 1
+        assert "fixed_calendar" in capsys.readouterr().err
+    assert not calls and not leaf.exists()
+    export = backfill.export_window
+
+    def legacy_export(*args, **kwargs):
+        assert "fixed_calendar" not in kwargs
+        return export(*args, **kwargs)
+
+    monkeypatch.setattr(backfill, "export_window", legacy_export)
+    assert main([*run, str(leaf)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["pin"] and not result["missing"] and len(calls) == 1
+    for args in (check, [*run, str(leaf)]):
+        assert main(args) == 0
+        assert json.loads(capsys.readouterr().out)["pin"] == result["pin"]
+        assert len(calls) == 1
+    assert len(read_snapshot(leaf, result["pin"], demand_for("spot-bar", [D1]))) == 1

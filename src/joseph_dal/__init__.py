@@ -15,6 +15,13 @@ from joseph_dal.admission import (
     resolve_expected_record,
     validate_admission_config,
 )
+from joseph_dal.admission_batch import (
+    AdmitItem,
+    AdmitItemResult,
+    CatalogRosterGap,
+    CatalogRosterProof,
+    CatalogRosterRefusal,
+)
 from joseph_dal.batch import (
     BatchProviderRegistration,
     cache_publication_hook,
@@ -136,6 +143,8 @@ __all__ = [
     "AdmissionError",
     "AdmissionRequest",
     "AdmissionResult",
+    "AdmitItem",
+    "AdmitItemResult",
     "AdmittedCandidate",
     "AdmittedRevision",
     "AdmittedWindow",
@@ -147,6 +156,9 @@ __all__ = [
     "CapabilityDescriptor",
     "CapabilityDescriptorRegistry",
     "CapabilityPolicy",
+    "CatalogRosterGap",
+    "CatalogRosterProof",
+    "CatalogRosterRefusal",
     "ConfigError",
     "ContractBinding",
     "CoverageCell",

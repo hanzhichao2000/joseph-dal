@@ -2385,17 +2385,14 @@ def test_manifest_snapshot_role_revisions_survive_workdir_removal_for_replay(tmp
     assert [r["volume"] for r in replay.events("future-bar")] == [10.0]
 
 
-def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_path, monkeypatch):
+def _calendar_bundle(tmp_path, bar_root, bar_pin, bar_cells, bar_providers, pid, lday, lstamp):
     import joseph_dal_lake
     from test_export import calendar_provider, providers_map
 
-    from joseph_dal import lake_snapshot
     from joseph_dal.batch import discover_batch_providers
     from joseph_dal.export import export_window
-    from joseph_dal.lake_admission import LakeChecks
     from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
 
-    lake_root, pin_hex, cell, bar_providers, pid, lday, lstamp = _lake_env(tmp_path)
     cal_cap = "trading-calendar"
     cal_cell = CoverageCell(cal_cap, lday, None)
     late_stamp = lstamp + timedelta(days=2)
@@ -2435,10 +2432,67 @@ def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_
     providers = {**bar_providers, **cal_providers}
     sources = {"future-bar": [pid], cal_cap: [cal_pid]}
     roles = {
-        "future-bar": _snap_role(lake_root, pin_hex, {cell}),
+        "future-bar": _snap_role(bar_root, bar_pin, bar_cells),
         cal_cap: _snap_role(cal_root, cal_pin, {cal_cell}),
     }
     ref = _bundle(tmp_path, roles, name="non-demand-cutoff.json")
+    return providers, sources, ref, cal_root, cal_cell
+
+
+def test_oversized_undemanded_role_reuses_only_verified_scope(tmp_path, monkeypatch):
+    from test_futures_schema import STAMP as ROW_STAMP
+    from test_lake_snapshot import track_select
+
+    from joseph_dal import lake_snapshot
+
+    root, pin, first, second, bars, pid = _two_cell_lake(tmp_path)
+    providers, sources, ref, _, calendar = _calendar_bundle(
+        tmp_path, root, pin, {first, second}, bars, pid, D1, ROW_STAMP
+    )
+    lake_snapshot._clear_snapshot_pure_cache()
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    selects = track_select(monkeypatch)
+
+    def read(tag, cell):
+        cap = cell.capability_id
+        request = _request(
+            tmp_path, tag, {cap: {cell}}, sources, providers, ref, read_policy="strict_local"
+        )
+        return list(admit_capabilities(request).events(cap))
+
+    cold = read("cold", calendar)
+    assert cold[0]["is_trading"] is True
+    checks = []
+    original = lake_snapshot._changed_identity
+
+    def checked(identities):
+        checks.append(identities[0][0])
+        return original(identities)
+
+    monkeypatch.setattr(lake_snapshot, "_changed_identity", checked)
+    assert read("warm", calendar) == cold
+    # The deferred layout comparison cannot stand in for scope verification.
+    assert checks.count(root.resolve()) == 1
+    assert [r for r, _, _ in selects].count(root) == 1
+    assert read("first", first)[0]["volume"] == 10.0
+    assert read("second", second)[0]["volume"] == 20.0
+    assert read("again", calendar) == cold
+    next((root / "objects").rglob("*.parquet")).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="changed"):
+        read("changed", calendar)
+    with pytest.raises(ValueError, match="snapshot file changed"):
+        lake_snapshot.recheck_identity(root, pin)
+
+
+def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot
+    from joseph_dal.lake_admission import LakeChecks
+
+    lake_root, pin_hex, cell, bar_providers, pid, lday, lstamp = _lake_env(tmp_path)
+    providers, sources, ref, cal_root, cal_cell = _calendar_bundle(
+        tmp_path, lake_root, pin_hex, {cell}, bar_providers, pid, lday, lstamp
+    )
+    cal_cap = cal_cell.capability_id
     reads = []
     real_select = lake_snapshot._select
 
@@ -2668,3 +2722,248 @@ def test_manifest_remaining_scope_catalog_requires_complete_clocks(tmp_path, mon
                 context=AdmissionContext(cutoff=CAT_CLOCK2 + timedelta(hours=1)),
             )
         )
+
+
+def _minute_bundle(
+    tmp_path,
+    monkeypatch,
+    bars_per_cell=2,
+    *,
+    combine=False,
+    groups=None,
+    interval=5,
+    cap="spot-bar-minute",
+):
+    from test_export import calendar_provider, make_row_provider, providers_map
+    from test_lake_admission import request_for
+    from test_lake_snapshot import FETCH
+
+    from joseph_dal.export import export_window
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+
+    symbols = ["AAA", "BBB"]
+    groups = groups or ((D1,), (D2,), (D3,))
+    days = tuple(day for group in groups for day in group)
+    scope = [CoverageCell(cap, day, symbol, interval) for day in days for symbol in symbols]
+    root = tmp_path / "minute"
+
+    def fetch(cells):
+        rows = []
+        for index in range(bars_per_cell):
+            for cell in sorted(cells, key=lambda c: (c.day, c.symbol)):
+                stamp = datetime.combine(cell.day, datetime.min.time(), UTC) + timedelta(
+                    hours=9, minutes=30 + interval * (index + 1)
+                )
+                rows.append(
+                    {
+                        "day": cell.day.isoformat(),
+                        "symbol": cell.symbol,
+                        "interval": interval,
+                        "close": 10.0 + index,
+                        "known_at": stamp.isoformat(),
+                        "timestamp": stamp.isoformat(),
+                        "bar_timestamp": stamp.isoformat(),
+                    }
+                )
+                if cap == "future-bar-minute":
+                    rows[-1].update(
+                        instrument=cell.symbol,
+                        open=10.0,
+                        high=11.0 + index,
+                        low=9.0,
+                        volume=100.0,
+                        field_known_at={
+                            name: stamp.isoformat()
+                            for name in ("open", "high", "low", "close", "volume")
+                        },
+                    )
+        return rows
+
+    bars = make_row_provider("early", cap, fetch=fetch)
+    batches = []
+    for group in groups:
+        doc = export_window(
+            "early",
+            cap,
+            start=group[0],
+            end=group[-1],
+            symbols=symbols,
+            interval=interval,
+            providers=providers_map(calendar_provider(), bars),
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=root / str(group[0]),
+        )
+        stamps = {
+            rev["record"]["revision_id"]: FETCH
+            for chunk in doc["chunks"]
+            for rev in chunk["revisions"]
+        }
+        batches.append(LakeExport(doc, stamps, "UTC", "fraction", "v1", "identity", "09:30"))
+    if combine:
+        from joseph_dal.preflight import _cells
+
+        # Exercise revision pruning even when one export chunk covers all days.
+        revisions = []
+        for batch in batches:
+            revisions.extend(batch.manifest["chunks"][0]["revisions"])
+        window = {"start": D1.isoformat(), "end": D3.isoformat()}
+        chunk = dict(doc["chunks"][0], revisions=revisions, demand=_cells(scope), window=window)
+        merged = dict(doc, effective_location=str(root), chunks=[chunk], expected_chunks=[window])
+        stamps = {rev["record"]["revision_id"]: FETCH for rev in revisions}
+        batches = [LakeExport(merged, stamps, "UTC", "fraction", "v1", "identity", "09:30")]
+    pin = publish_snapshot(
+        root,
+        batches,
+        scope,
+        cutover=Cutover("test", cap, interval, days[-1], "early", "late"),
+        parent=None,
+    )
+    req = request_for(tmp_path, monkeypatch, root, pin, scope[0])
+    ref = _bundle(tmp_path, {cap: _snap_role(root, pin, scope)})
+
+    def request(tag, day, cutoff=None):
+        return _request(
+            tmp_path,
+            tag,
+            {cap: {c for c in scope if c.day == day}},
+            req.sources,
+            req.providers,
+            ref,
+            read_policy="strict_local",
+            context=AdmissionContext(
+                instrument_kind="index", authority_binding="futures", cutoff=cutoff
+            ),
+        )
+
+    return root, pin, scope, request
+
+
+@pytest.mark.parametrize("combine", [False, True])
+def test_minute_projection_reuses_verified_rows_and_checks_other_batches(
+    tmp_path, monkeypatch, combine
+):
+    from joseph_dal import lake_snapshot
+
+    root, pin, scope, request = _minute_bundle(tmp_path, monkeypatch, combine=combine)
+    cap = scope[0].capability_id
+    lake_snapshot._clear_snapshot_pure_cache()
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 4)
+    original = lake_snapshot._rows
+    decoded = []
+
+    def counted(*args, **kwargs):
+        for item in original(*args, **kwargs):
+            decoded.append(item[0].day)
+            yield item
+
+    monkeypatch.setattr(lake_snapshot, "_rows", counted)
+
+    def events(tag, day):
+        return list(admit_capabilities(request(tag, day)).events(cap))
+
+    cold = events("cold", D1)
+    assert [row["symbol"] for row in cold] == ["AAA", "BBB"] * 2
+    assert len(decoded) == 12
+    cold[0]["close"] = -1
+    assert events("warm", D1)[0]["close"] == 10.0
+    with pytest.raises(AdmissionError, match="cutoff"):
+        admit_capabilities(request("early", D1, STAMP))
+    assert len(decoded) == 12
+    decoded.clear()
+    second = events("second", D2)
+    assert all(row["day"] == D2 for row in second)
+    assert decoded == [D2] * 4
+    assert events("again", D2) == second
+    assert decoded == [D2] * 4
+    assert len(lake_snapshot.read_snapshot(root, pin, scope[2:3])) == 2
+    assert decoded == [D2] * 4
+    doc = json.loads((root / f"{pin}.json").read_bytes())
+    other = doc["batches"][-1]["manifest"]["chunks"][0]["revisions"][-1]
+    next((root / other["root"]).rglob("*.parquet")).write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="changed"):
+        events("tampered", D2)
+    with pytest.raises(ValueError, match="changed"):
+        lake_snapshot.recheck_identity(root, pin)
+
+
+def test_projection_budget_and_independent_verification(tmp_path, monkeypatch):
+    from joseph_dal import lake_snapshot
+    from joseph_dal.lake_admission import LakeRows
+
+    root, pin, scope, request = _minute_bundle(tmp_path, monkeypatch)
+    lake_snapshot._clear_snapshot_pure_cache()
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 8)
+    monkeypatch.setattr(lake_snapshot, "_MAX_PROJECTION_ROWS", 3)
+    lake_snapshot._snapshot_inputs(root, pin, scope, scope_only=True)
+    assert len(lake_snapshot.read_snapshot(root, pin, scope[:2])) == 4
+    (entry,) = lake_snapshot._PURE_CACHE.values()
+    assert entry.rows is None and not entry.row_scope
+    monkeypatch.setattr(lake_snapshot, "_MAX_PROJECTION_ROWS", 4)
+    assert len(lake_snapshot.read_snapshot(root, pin, scope[:2])) == 4
+    fetch = LakeRows.__call__
+
+    def forged(self, cells):
+        result = fetch(self, cells)
+        result.rows[0]["close"] = 999.0
+        return result
+
+    monkeypatch.setattr(LakeRows, "__call__", forged)
+    with pytest.raises(AdmissionError, match="decoded revisions disagree"):
+        admit_capabilities(request("forged", D1))
+    assert lake_snapshot.read_snapshot(root, pin, scope[:2])[0]["close"] == 10.0
+
+
+def test_prepared_snapshot_plan_rechecks_bindings_and_manifest(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from joseph_dal import manifest_replay
+
+    root, pin, first, second, bars, pid = _two_cell_lake(tmp_path)
+    providers, sources, ref, _, calendar = _calendar_bundle(
+        tmp_path, root, pin, {first, second}, bars, pid, D1, STAMP
+    )
+    cap = calendar.capability_id
+    parses = []
+    original = manifest_replay._parse_scope
+
+    def count(raw, role):
+        parses.append(role)
+        return original(raw, role)
+
+    monkeypatch.setattr(manifest_replay, "_parse_scope", count)
+    req = _request(tmp_path, "cold", {cap: {calendar}}, sources, providers, ref)
+    cold = list(admit_capabilities(req).events(cap))
+    warm = replace(req, work_dir=tmp_path / "warm")
+    assert list(admit_capabilities(warm).events(cap)) == cold
+    assert sorted(parses) == ["future-bar", cap]
+    with pytest.raises(AdmissionError, match="no configured source"):
+        admit_capabilities(replace(warm, sources={cap: sources[cap]}))
+    with pytest.raises(AdmissionError, match="outside fixed scope"):
+        admit_capabilities(replace(warm, demands={cap: {CoverageCell(cap, D3, None)}}))
+    with pytest.raises(AdmissionError, match="identity mismatch"):
+        admit_capabilities(
+            replace(warm, provider_settings={pid: {"root": str(root), "pin": "0" * 64}})
+        )
+    ref.path.write_bytes(ref.path.read_bytes() + b" ")
+    with pytest.raises(AdmissionError, match="sha256 mismatch"):
+        admit_capabilities(warm)
+    assert len(parses) == 2
+
+
+def test_prepared_plan_isolates_equal_relative_manifests(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from joseph_dal import write_bundle_manifest
+
+    root, pin, cells, request = _minute_bundle(tmp_path, monkeypatch)
+    cap = cells[0].capability_id
+    roles = {cap: _snap_role(root.name, pin, cells)}
+    ref = write_bundle_manifest(tmp_path / "relative.json", roles)
+    req = replace(request("first", D1), manifest=ref)
+    assert len(list(admit_capabilities(req).events(cap))) == 4
+    other = tmp_path / "other"
+    other.mkdir()
+    alternate = write_bundle_manifest(other / "relative.json", roles)
+    assert alternate.sha256 == ref.sha256
+    with pytest.raises(AdmissionError, match="snapshot pin invalid"):
+        admit_capabilities(replace(request("other", D1), manifest=alternate))

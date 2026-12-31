@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
-from datetime import datetime
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from joseph_api import RevisionRecord
 
 from joseph_dal.batch import BatchProviderRegistration, select_preflight
+from joseph_dal.capability_ids import MINUTE_CAPABILITY_IDS
 from joseph_dal.contract_binding import contract_binding_scope
+from joseph_dal.coverage import CoverageCell
 from joseph_dal.export import _chunk_work_dir, _demand_from_json
 from joseph_dal.partitioned import read_partition_manifest
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
 from joseph_dal.schemas import default_registry
-from joseph_dal.streaming import Stream, open_stream
-from joseph_dal.verify import admit_receipt_file
+from joseph_dal.streaming import Stream, _plan_segments, open_stream
+from joseph_dal.verify import AdmittedRevision, admit_receipt_file
+
+_VECTOR_BATCH_ROWS = 8192
 
 
 def _document(manifest: Mapping[str, Any] | str | Path) -> dict[str, Any]:
@@ -133,6 +138,15 @@ def open_export(
         from joseph_dal.row_registration import _research_catalog_registration
 
         registration = _research_catalog_registration(registration, research_catalog_cutoff)
+    revisions = _prepare_export(doc, registration, work_dir)
+    return open_stream(
+        revisions, doc["capability"], cutoff=research_catalog_cutoff, isolate_binding=True
+    )
+
+
+def _prepare_export(
+    doc: dict[str, Any], registration: BatchProviderRegistration, work_dir: Path | None
+) -> list[Any]:
     provider_id = registration.provider_id
     revisions: list[Any] = []
     for chunk in doc["chunks"]:
@@ -149,9 +163,117 @@ def open_export(
                 contract_binding=None,
             )
         revisions.extend(result.revisions)
-    return open_stream(
-        revisions, doc["capability"], cutoff=research_catalog_cutoff, isolate_binding=True
-    )
+    return revisions
+
+
+def _scan_minute_export(
+    manifest: Mapping[str, Any],
+    check: Callable[[datetime, dict[str, Any]], None],
+    check_batch: Callable[[list[tuple[datetime, dict[str, Any]]]], None] | None = None,
+) -> bool:
+    """Fuse scope-only checks with the local decoder. Publish no events.
+
+    The observer belongs to this registration only. Preflight may scan a
+    different physical scope from the final selection. In that case discard
+    all observations and fall back to the ordinary stream.
+    """
+    doc = _document(manifest)
+    if (
+        doc.get("research_catalog_cutoff") is not None
+        or doc["capability"] not in MINUTE_CAPABILITY_IDS
+    ):
+        return False
+    registration = _export_registration(doc)
+    original = registration.provider
+    scans: list[
+        tuple[AdmittedRevision, frozenset[CoverageCell], datetime | None, datetime | None]
+    ] = []
+    errors: list[ValueError] = []
+    observer: Callable[[datetime, dict[str, Any]], None] | None = check
+
+    class Observed(original):  # type: ignore[valid-type,misc]
+        @staticmethod
+        def iter_events_scoped(
+            revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
+        ) -> Iterator[tuple[CoverageCell, datetime, Any]]:
+            assert observer is not None
+            first = last = None
+            buffer: list[tuple[datetime, dict[str, Any]]] = []
+            for cell, stamp, row in original.iter_events_scoped(revision, capability, cells=cells):
+                yield cell, stamp, row
+                if cell not in cells or errors:
+                    continue
+                try:
+                    if not isinstance(stamp, datetime) or stamp.utcoffset() != timedelta(0):
+                        raise ValueError("event time must be timezone-aware UTC")
+                    if last is not None and stamp < last:
+                        raise ValueError("event time decreased")
+                    first = first or stamp
+                    last = stamp
+                    if check_batch is None:
+                        check(stamp, row)
+                    else:
+                        buffer.append((stamp, row))
+                        if len(buffer) >= _VECTOR_BATCH_ROWS:
+                            pending = buffer
+                            buffer = []
+                            check_batch(pending)
+                except ValueError as exc:
+                    failure = exc
+                    if check_batch is not None and buffer:
+                        # Buffered rows precede this failure and the row path
+                        # would have validated them first.
+                        pending = buffer
+                        buffer = []
+                        try:
+                            check_batch(pending)
+                        except ValueError as earlier:
+                            failure = earlier
+                    errors.append(failure)
+            if check_batch is not None and buffer and not errors:
+                pending = buffer
+                buffer = []
+                try:
+                    check_batch(pending)
+                except ValueError as exc:
+                    errors.append(exc)
+            scans.append((revision, cells, first, last))
+
+    try:
+        revisions = _prepare_export(doc, replace(registration, provider=Observed), None)
+        if len(scans) != len(revisions) or any(
+            item.revision is not revision or item.scope != cells
+            for item, (revision, cells, _, _) in zip(revisions, scans, strict=True)
+        ):
+            return False
+        if errors:
+            raise errors[0]
+        # Match Stream._iter_one and peek without buffering or emitting rows.
+        # A merge of monotone runs is monotone. Sequential runs must also
+        # agree across boundaries. Export demand cells are disjoint.
+        segments = _plan_segments(tuple(revisions))
+        if len(segments) != 1:
+            return False
+        previous = None
+        for revision, cells, first, last in scans:
+            if (
+                not isinstance(revision, AdmittedRevision)
+                or revision.record.capability_id != doc["capability"]
+                or any(cell.capability_id != doc["capability"] for cell in cells)
+            ):
+                raise ValueError("minute revision capability mismatch")
+            revision._verify_files()
+            if first is not None and segments[0][0] == "sequential":
+                if previous is not None and first < previous:
+                    raise ValueError("event time decreased")
+                previous = last
+        return True
+    finally:
+        # The temporary provider class may outlive this call until cyclic GC.
+        # Detach both the observer and its revision buffers immediately.
+        observer = None
+        scans.clear()
+        errors.clear()
 
 
 def _revision_registration(

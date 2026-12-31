@@ -3,7 +3,7 @@ import multiprocessing
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from test_export import calendar_provider, make_row_provider, providers_map
@@ -11,9 +11,11 @@ from test_export import calendar_provider, make_row_provider, providers_map
 from joseph_dal import lake_snapshot
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.export import export_window
+from joseph_dal.lake_admission import LakeRows
 from joseph_dal.lake_snapshot import (
     Cutover,
     LakeExport,
+    _clear_identity_cache,
     _clear_snapshot_pure_cache,
     _snapshot_inputs,
     current_snapshot,
@@ -21,6 +23,7 @@ from joseph_dal.lake_snapshot import (
     read_snapshot,
     snapshot_inputs,
 )
+from joseph_dal.partitioned import decoded_rows
 
 D = date(2024, 1, 31)
 E = date(2024, 2, 1)
@@ -68,8 +71,10 @@ def publish(root, inputs, parent=None):
 @pytest.fixture(autouse=True)
 def isolated_process_cache():
     _clear_snapshot_pure_cache()
+    _clear_identity_cache()
     yield
     _clear_snapshot_pure_cache()
+    _clear_identity_cache()
 
 
 def track_select(monkeypatch):
@@ -570,6 +575,8 @@ def test_pure_cache_hit_skips_manifest_load(tmp_path, inputs, monkeypatch):
     with pytest.raises(ValueError, match="changed"):
         read_snapshot(tmp_path, pin, DEMAND)
     assert len(loads) == 1
+    with pytest.raises(ValueError, match="digest"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
 
 
 def test_pure_cache_change_during_first_load_is_not_cached(tmp_path, inputs, monkeypatch):
@@ -629,10 +636,9 @@ def test_subset_empty_and_out_of_scope(tmp_path, inputs):
 
 def test_subset_rejects_tampered_unselected_object(tmp_path, inputs):
     pin = publish(tmp_path, inputs)
-    read_snapshot(tmp_path, pin, [DEMAND[0]])
+    selected_revision = read_snapshot(tmp_path, pin, [DEMAND[0]])[0]["source_revision"]
     # The second source supplies the later, unrequested cell.
     doc = lake_snapshot._load(tmp_path, pin)
-    selected_revision = read_snapshot(tmp_path, pin, [DEMAND[0]])[0]["source_revision"]
     revisions = [
         rev
         for batch in doc["batches"]
@@ -675,13 +681,57 @@ def test_fork_does_not_inherit_verified_cache(tmp_path, inputs, monkeypatch):
 
 
 @pytest.mark.parametrize("limit", ["_PURE_CACHE_MAX_ROWS", "_PURE_CACHE_MAX_INPUT_BYTES"])
-def test_oversized_pin_is_not_cached(tmp_path, inputs, monkeypatch, limit):
+def test_oversized_pin_never_retains_all_rows(tmp_path, inputs, monkeypatch, limit):
     pin = publish(tmp_path, inputs)
     monkeypatch.setattr(lake_snapshot, limit, 1)
     calls = track_select(monkeypatch)
-    assert len(read_snapshot(tmp_path, pin, [DEMAND[0]])) == 1
-    assert len(read_snapshot(tmp_path, pin, [DEMAND[0]])) == 1
-    assert len(calls) == 2
+    first = read_snapshot(tmp_path, pin, DEMAND[:1])
+    first[0]["availability"]["close"] = "changed"
+    assert read_snapshot(tmp_path, pin, DEMAND[:1])[0]["availability"]["close"] != "changed"
+    if limit == "_PURE_CACHE_MAX_INPUT_BYTES":
+        assert not lake_snapshot._PURE_CACHE
+        assert len(calls) == 2
+        return
+    assert len(calls) == 1
+    assert read_snapshot(tmp_path, pin, DEMAND[1:])[0]["data_provider"] == "late"
+    assert read_snapshot(tmp_path, pin, DEMAND[:1])[0]["data_provider"] == "early"
+    assert len(calls) == 3
+    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
+    (entry,) = lake_snapshot._PURE_CACHE.values()
+    assert entry.row_scope == frozenset(DEMAND[:1])
+    assert entry.rows is not None and len(entry.rows) == 1
+
+
+def test_verified_layout_rechecks_file_identity(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    read_snapshot(tmp_path, pin, DEMAND)
+    loads = track_load(monkeypatch)
+    layout = lake_snapshot.snapshot_layout(tmp_path, pin, "spot-bar")
+    assert lake_snapshot.snapshot_layout(tmp_path, pin, "spot-bar") == layout
+    assert not loads
+    next((tmp_path / "objects").rglob("row-fields.json")).write_bytes(b"[]")
+    with pytest.raises(ValueError, match="changed"):
+        lake_snapshot.snapshot_layout(tmp_path, pin, "spot-bar")
+    assert not loads
+    with pytest.raises(ValueError, match="changed"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
+
+
+def test_projection_detects_change_while_decoding(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    read_snapshot(tmp_path, pin, DEMAND[:1])
+    original = lake_snapshot._rows
+
+    def change_after_read(*args, **kwargs):
+        yield from original(*args, **kwargs)
+        (tmp_path / f"{pin}.json").write_bytes(b"changed")
+
+    monkeypatch.setattr(lake_snapshot, "_rows", change_after_read)
+    with pytest.raises(ValueError, match="changed during projection"):
+        read_snapshot(tmp_path, pin, DEMAND[1:])
+    with pytest.raises(ValueError, match="digest"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
 
 
 def test_minute_subset_preserves_interleaved_symbols(tmp_path):
@@ -818,3 +868,570 @@ def test_cache_eviction_forces_fresh_verified_load(tmp_path, inputs, monkeypatch
     assert len(calls) == 2
     assert read_snapshot(tmp_path, newer, DEMAND) == newer_rows
     assert len(calls) == 3
+
+
+def test_scope_only_entry_checks_pin_scope_and_cache_limits(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    newer = publish(tmp_path, [inputs[0], batch(tmp_path / "c", "late", E, E, 20)], pin)
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_CAPACITY", 1)
+    # Records from the cold verifies would otherwise answer every evicted
+    # re-verification; this test exercises the pure-cache lifecycle alone.
+    monkeypatch.setattr(lake_snapshot.verify_cache, "load", lambda pin, root: None)
+    calls = track_select(monkeypatch)
+
+    def verify(digest, demand=DEMAND):
+        return _snapshot_inputs(tmp_path, digest, demand, scope_only=True)
+
+    assert verify(pin) == verify(pin, DEMAND[:1]) == ([], {}, frozenset())
+    (entry,) = lake_snapshot._PURE_CACHE.values()
+    assert entry.rows is None and not entry.positions
+    with pytest.raises(ValueError, match="outside scope"):
+        verify(pin, [CoverageCell("spot-bar", E, "BBB")])
+    with pytest.raises(ValueError):
+        verify("0" * 64)
+    assert len(calls) == 1
+    verify(newer)
+    verify(pin)
+    assert len(calls) == 3
+    lake_snapshot._reset_after_fork()
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_INPUT_BYTES", entry.input_bytes - 1)
+    verify(pin)
+    verify(pin)
+    assert not lake_snapshot._PURE_CACHE
+    assert len(calls) == 5
+
+
+def test_cross_day_revision_cache_keeps_window_and_cutoff_separate(tmp_path, monkeypatch):
+    from test_manifest_replay import D1, D2, D3, _minute_bundle
+
+    from joseph_dal import AdmissionError, admit_capabilities
+
+    root, pin, scope, make = _minute_bundle(tmp_path, monkeypatch, groups=((D1, D2), (D3,)))
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 8)
+    calls = track_select(monkeypatch)
+    cap = scope[0].capability_id
+
+    def read(tag, day, cutoff):
+        req = make(tag, day, datetime.combine(cutoff, datetime.max.time(), UTC))
+        return list(admit_capabilities(req).events(cap))
+
+    first = read("first", D1, D1)
+    assert [row["day"] for row in first] == [D1] * 4
+    assert [row["symbol"] for row in first] == ["AAA", "BBB"] * 2
+    with pytest.raises(AdmissionError, match="cutoff"):
+        read("early", D2, D1)
+    second = read("second", D2, D2)
+    assert [row["day"] for row in second] == [D2] * 4
+    assert len(calls) == 1
+    loads = track_load(monkeypatch)
+    assert len(read("switch", D3, D3)) == 4
+    assert read("return", D1, D1) == first
+    assert len(calls) == 3 and not loads
+    assert read("reuse", D2, D2) == second
+    assert len(calls) == 3
+    (entry,) = lake_snapshot._PURE_CACHE.values()
+    assert entry.row_scope == frozenset(scope[:4])
+    assert len(entry.rows) == 8
+    assert entry.minute_index is not None
+    (root / f"{pin}.json").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="changed"):
+        read("tamper", D2, D2)
+    with pytest.raises(ValueError, match="digest"):
+        lake_snapshot.recheck_identity(root, pin)
+
+
+@pytest.mark.parametrize("budget", ["_MAX_INDEX_BYTES", "_MAX_PROJECTION_ROWS"])
+def test_revision_window_falls_back_to_requested_cells(tmp_path, monkeypatch, budget):
+    from test_manifest_replay import D1, D2, D3, _minute_bundle
+
+    root, pin, scope, _ = _minute_bundle(tmp_path, monkeypatch, groups=((D1, D2), (D3,)))
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 8)
+    monkeypatch.setattr(lake_snapshot, budget, 4)
+    calls = track_select(monkeypatch)
+    for day, cells in [(D1, scope[:2]), (D2, scope[2:4])]:
+        rows = read_snapshot(root, pin, cells)
+        assert [row["day"] for row in rows] == [day] * 4
+        assert read_snapshot(root, pin, cells) == rows
+        (entry,) = lake_snapshot._PURE_CACHE.values()
+        assert entry.row_scope == frozenset(cells)
+        assert len(entry.rows) == 4
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("interval", [1, 5])
+@pytest.mark.parametrize("cap", ["spot-bar-minute", "future-bar-minute"])
+def test_large_minute_scope_streams_all_batches_before_projection(
+    tmp_path, monkeypatch, interval, cap
+):
+    from test_manifest_replay import _minute_bundle
+
+    root, pin, scope, _ = _minute_bundle(tmp_path, monkeypatch, interval=interval, cap=cap)
+    _clear_snapshot_pure_cache()
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 4)
+    from joseph_dal import row_store
+
+    original = row_store._decode_rows
+    index = lake_snapshot._index_snapshot
+    retained = []
+
+    def indexed(capability, rows, *args, **kwargs):
+        retained.append(rows is not None)
+        return index(capability, rows, *args, **kwargs)
+
+    monkeypatch.setattr(lake_snapshot, "_index_snapshot", indexed)
+    decoded = []
+
+    def counted(*args, **kwargs):
+        for item in original(*args, **kwargs):
+            decoded.append(item[0])
+            yield item
+
+    monkeypatch.setattr(row_store, "_decode_rows", counted)
+    assert _snapshot_inputs(root, pin, scope, scope_only=True) == ([], {}, frozenset())
+    assert retained == [False]
+    assert len(decoded) == 12 and set(decoded) == set(scope)
+    (entry,) = lake_snapshot._PURE_CACHE.values()
+    assert entry.rows is None
+    first = read_snapshot(root, pin, scope[:2])
+    assert [row["symbol"] for row in first] == ["AAA", "BBB"] * 2
+    assert read_snapshot(root, pin, scope[:2]) == first
+    assert len(decoded) == 20
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "mutation", "late_bar", "reverse"])
+def test_large_minute_scope_rejects_invalid_last_batch(tmp_path, monkeypatch, fault):
+    from test_manifest_replay import _minute_bundle
+
+    root, pin, scope, _ = _minute_bundle(tmp_path, monkeypatch)
+    _clear_snapshot_pure_cache()
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 4)
+    from joseph_dal import row_store
+
+    original = row_store._decode_rows
+
+    def corrupt(*args, **kwargs):
+        for item in original(*args, **kwargs):
+            yield item
+            if item[0] == scope[-1]:
+                if fault == "duplicate":
+                    yield item
+                elif fault == "late_bar":
+                    yield item[0], item[1], dict(item[2], bar_timestamp="2099-01-01T09:35:00+00:00")
+                elif fault == "reverse":
+                    yield item[0], item[1].replace(year=2000), item[2]
+                else:
+                    path = root / f"{pin}.json"
+                    path.write_bytes(path.read_bytes() + b" ")
+
+    monkeypatch.setattr(row_store, "_decode_rows", corrupt)
+    error = {
+        "duplicate": "duplicate coordinate",
+        "mutation": "files changed while loading",
+        "late_bar": "invalid bar_timestamp",
+        "reverse": "event time decreased",
+    }[fault]
+    with pytest.raises(ValueError, match=error):
+        _snapshot_inputs(root, pin, scope[:1], scope_only=True)
+    assert not lake_snapshot._PURE_CACHE
+
+
+def test_minute_scope_falls_back_for_overlapping_batches(tmp_path, monkeypatch):
+    from test_manifest_replay import _minute_bundle
+
+    root, pin, scope, _ = _minute_bundle(tmp_path, monkeypatch)
+    doc = lake_snapshot._load(root, pin)
+    doc["batches"].append(doc["batches"][0])
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 4)
+    with pytest.raises(ValueError, match="duplicate coordinate"):
+        lake_snapshot._select(root, doc, frozenset(scope), _scope_only=True)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_minute_scope_fused_and_fallback_match_ordered_stream(tmp_path, monkeypatch, fallback):
+    from test_manifest_replay import _minute_bundle
+
+    from joseph_dal import file_reader, row_store
+
+    root, pin, scope, _ = _minute_bundle(tmp_path, monkeypatch, combine=True)
+    expected = read_snapshot(root, pin, scope)
+    _clear_snapshot_pure_cache()
+    # The disk record from the first read would answer the scope-only pass
+    # without the fused scan this test exercises.
+    monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(tmp_path / "no-verify-cache"))
+    original = file_reader._prepare_export
+    decode = row_store._decode_rows
+    calls = []
+    rows = []
+
+    def prepare(*args, **kwargs):
+        items = original(*args, **kwargs)
+        calls.append(len(items))
+        if fallback and len(calls) == 1:
+            # A different final selection cannot reuse tentative observations.
+            return items[::-1]
+        return items
+
+    def counted(*args, **kwargs):
+        for item in decode(*args, **kwargs):
+            rows.append(item[0])
+            yield item
+
+    monkeypatch.setattr(file_reader, "_prepare_export", prepare)
+    monkeypatch.setattr(row_store, "_decode_rows", counted)
+    assert _snapshot_inputs(root, pin, scope, scope_only=True) == ([], {}, frozenset())
+    assert read_snapshot(root, pin, scope) == expected
+    assert calls == ([3, 3] if fallback else [3])
+    assert len(rows) == (36 if fallback else 12)
+
+
+@pytest.mark.parametrize("sequential", [True, False])
+def test_minute_scope_checks_order_across_revisions(tmp_path, monkeypatch, sequential):
+    from test_manifest_replay import D1, _minute_bundle
+
+    from joseph_dal import row_store, streaming
+
+    root, pin, scope, _ = _minute_bundle(tmp_path, monkeypatch, combine=True)
+    _clear_snapshot_pure_cache()
+    decode = row_store._decode_rows
+
+    def reordered(*args, **kwargs):
+        for cell, stamp, row in decode(*args, **kwargs):
+            # Each individual revision is monotone, but the second starts
+            # before the first ends.
+            yield cell, stamp.replace(year=2099) if cell.day == D1 else stamp, row
+
+    monkeypatch.setattr(row_store, "_decode_rows", reordered)
+    monkeypatch.setattr(streaming, "_windows_disjoint_in_order", lambda items: sequential)
+    if sequential:
+        with pytest.raises(ValueError, match="event time decreased"):
+            _snapshot_inputs(root, pin, scope, scope_only=True)
+        assert not lake_snapshot._PURE_CACHE
+    else:
+        expected = read_snapshot(root, pin, scope)
+        _clear_snapshot_pure_cache()
+        _snapshot_inputs(root, pin, scope, scope_only=True)
+        assert read_snapshot(root, pin, scope) == expected
+
+
+REPLAY_CAPS = (
+    ("spot-bar", None),
+    ("execution-costs", None),
+    ("trading-calendar", None),
+    ("spot-bar-minute", 5),
+    ("future-bar-minute", 5),
+    ("future-contract-catalog", None),
+)
+REPLAY_FETCH = datetime(2024, 2, 12, tzinfo=UTC)
+UNSCOPED = ("trading-calendar", "execution-costs")
+
+
+def replay_days(count=20):
+    days = []
+    day = date(2024, 1, 15)
+    while len(days) < count:
+        if day.weekday() < 5:
+            days.append(day)
+        day += timedelta(days=1)
+    return days
+
+
+def replay_clock(day):
+    return datetime.combine(day, datetime.min.time(), UTC) + timedelta(hours=9)
+
+
+def replay_cells(cap, interval, days):
+    if cap == "future-contract-catalog":
+        symbol = "CFFEX.ZZ"
+    elif cap in UNSCOPED:
+        symbol = None
+    else:
+        symbol = "AAA"
+    return [CoverageCell(cap, day, symbol, interval) for day in days]
+
+
+def replay_symbols(cap):
+    if cap in UNSCOPED:
+        return None
+    return ["CFFEX.ZZ" if cap == "future-contract-catalog" else "AAA"]
+
+
+def replay_minute_rows(capability):
+    def fetch(cells):
+        rows = []
+        for cell in sorted(cells, key=lambda c: (c.day, c.symbol or "")):
+            stamp = replay_clock(cell.day) + timedelta(minutes=35)
+            row = {
+                "day": cell.day.isoformat(),
+                "symbol": cell.symbol,
+                "interval": 5,
+                "close": 10.0,
+                "known_at": stamp.isoformat(),
+                "timestamp": stamp.isoformat(),
+                "bar_timestamp": stamp.isoformat(),
+            }
+            if capability == "future-bar-minute":
+                row.update(
+                    instrument=cell.symbol,
+                    open=10.0,
+                    high=11.0,
+                    low=9.0,
+                    volume=100.0,
+                    field_known_at=dict.fromkeys(
+                        ("open", "high", "low", "close", "volume"), stamp.isoformat()
+                    ),
+                )
+            rows.append(row)
+        return rows
+
+    return fetch
+
+
+def replay_roles(tmp_path, days):
+    from joseph_dal.export import export_window
+    from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+
+    calendar = calendar_provider()
+    roles = []
+    for cap, interval in REPLAY_CAPS:
+        root = tmp_path / f"lake-{cap}"
+        cells = replay_cells(cap, interval, days)
+        if cap == "trading-calendar":
+            span = days[-1] - days[0]
+            cells = [
+                CoverageCell(cap, days[0] + timedelta(days=offset), None, interval)
+                for offset in range(span.days + 1)
+            ]
+        if cap == "trading-calendar":
+            source = calendar.provider_id
+            providers = providers_map(calendar)
+        elif cap == "future-contract-catalog":
+            source = "role-catalog"
+            schema = default_registry().for_capability(cap)
+
+            def catalog_fetch(targets):
+                rows = []
+                for cell in sorted(targets, key=lambda c: (c.day, c.symbol or "")):
+                    at = replay_clock(cell.day)
+                    base = {
+                        "symbol": f"CFFEX.ZZ{cell.day.strftime('%y%m')}",
+                        "product": cell.symbol,
+                        "listing_date": cell.day,
+                        "maturity_date": date(2024, 6, 21),
+                        "multiplier": 300.0,
+                        "tick_size": 0.2,
+                    }
+                    rows.append(
+                        base
+                        | {
+                            "day": cell.day.isoformat(),
+                            "timestamp": at,
+                            "known_at": at,
+                            "field_known_at": dict.fromkeys(base, at),
+                        }
+                    )
+                return RowFetchResult(
+                    rows=rows,
+                    covered_empty=frozenset(),
+                    completeness={cell: replay_clock(cell.day) for cell in targets},
+                )
+
+            spec = RowProviderSpec(
+                provider_id=source,
+                capability_id=cap,
+                fields=schema.fields,
+                pit_fields=schema.pit_fields,
+                cell_key=lambda row, capability=cap: CoverageCell(
+                    capability, date.fromisoformat(str(row["day"])), row["product"]
+                ),
+                fetch=catalog_fetch,
+                source_identity=source,
+                transports=("file",),
+            )
+            registration = register_row_provider(
+                spec, registry=default_registry(), transports=("file",)
+            )
+            providers = providers_map(calendar) | {source: registration}
+        else:
+            source = f"role-{cap}"
+            fetch = replay_minute_rows(cap) if interval else None
+            bars = make_row_provider(source, cap, fetch=fetch)
+            providers = providers_map(calendar, bars)
+        doc = export_window(
+            source,
+            cap,
+            start=days[0],
+            end=days[-1],
+            symbols=replay_symbols(cap),
+            interval=interval,
+            providers=providers,
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=root / "batch",
+            instrument_kind="etf" if cap == "execution-costs" else None,
+        )
+        stamps = {
+            rev["record"]["revision_id"]: REPLAY_FETCH
+            for chunk in doc["chunks"]
+            for rev in chunk["revisions"]
+        }
+        item = LakeExport(
+            doc, stamps, "UTC", "fraction", "v1", "identity", "09:30" if interval else None
+        )
+        pin = publish_snapshot(
+            root,
+            [item],
+            cells,
+            cutover=Cutover("test", cap, interval, days[-1], source, source),
+            parent=None,
+        )
+        roles.append((root, pin, cells))
+    return roles
+
+
+def track_changed_identity(monkeypatch):
+    original = lake_snapshot._changed_identity
+    calls = []
+
+    def counted(identities):
+        calls.append(identities)
+        return original(identities)
+
+    monkeypatch.setattr(lake_snapshot, "_changed_identity", counted)
+    return calls
+
+
+def test_identity_check_on_every_warm_read(tmp_path, monkeypatch):
+    days = replay_days()
+    roles = replay_roles(tmp_path, days)
+    sweeps = track_changed_identity(monkeypatch)
+    for day in days:
+        for root, pin, cells in roles:
+            sweeps.clear()
+            read_snapshot(root, pin, [cell for cell in cells if cell.day == day])
+            if day != days[0]:
+                assert any(check[0][0] == root.resolve() for check in sweeps)
+
+
+def _pushdown_lake(tmp_path):
+    days = replay_days(48)
+    symbols = [f"A{i:02d}" for i in range(10)]
+    bars = make_row_provider("perf-src", "spot-bar")
+    cells = [CoverageCell("spot-bar", day, symbol) for day in days for symbol in symbols]
+    root = tmp_path / "lake"
+    root.mkdir()
+    doc = export_window(
+        "perf-src",
+        "spot-bar",
+        start=days[0],
+        end=days[-1],
+        symbols=symbols,
+        providers=providers_map(calendar_provider(), bars),
+        sources={"trading-calendar": ["fixture-cal"]},
+        lake_dir=root / "_staging" / "perf-src",
+    )
+    stamps = {
+        rev["record"]["revision_id"]: FETCH for chunk in doc["chunks"] for rev in chunk["revisions"]
+    }
+    item = LakeExport(doc, stamps, "UTC", "fraction", "v1", "identity")
+    pin = publish_snapshot(
+        root,
+        [item],
+        cells,
+        cutover=Cutover("test", "spot-bar", None, days[-1], "perf-src", "perf-src"),
+        parent=None,
+    )
+    return root, pin, cells, days
+
+
+def test_identity_rechecked_after_replay_end(tmp_path, inputs):
+    pin = publish(tmp_path, inputs)
+    read_snapshot(tmp_path, pin, DEMAND)
+    assert lake_snapshot.recheck_identity(tmp_path, pin) is None
+    next((tmp_path / "objects").rglob("*.parquet")).write_bytes(b"tampered after replay")
+    with pytest.raises(ValueError, match="changed"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
+    manifest = tmp_path / f"{pin}.json"
+    manifest.write_bytes(manifest.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="digest"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
+    manifest.unlink()
+    with pytest.raises(ValueError, match="changed"):
+        lake_snapshot.recheck_identity(tmp_path, pin)
+
+
+def _pushdown_cells(cells, symbols):
+    return frozenset(cell for cell in cells if cell.symbol in symbols)
+
+
+def test_select_decodes_only_requested_contracts(tmp_path, monkeypatch):
+    import pyarrow.compute as pc
+
+    root, pin, cells, days = _pushdown_lake(tmp_path)
+    requested = _pushdown_cells(cells, ("A00", "A01"))
+    predicate = pc.field("day").isin(days) & pc.field("symbol").isin(["A00", "A01"])
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    assert len(read_snapshot(root, pin, cells)) == 480
+    before = decoded_rows()
+    assert len(read_snapshot(root, pin, requested)) == 96
+    assert decoded_rows() - before == 480
+    before = decoded_rows()
+    rows, _clocks, _empty = _snapshot_inputs(root, pin, requested, predicate=predicate)
+    assert decoded_rows() - before == 96
+    assert len(rows) == 96
+
+
+def test_select_predicate_none_unchanged(tmp_path, inputs, monkeypatch):
+    pin = publish(tmp_path, inputs)
+    expected = read_snapshot(tmp_path, pin, DEMAND)
+    assert [r["close"] for r in expected] == [41, 11]
+    assert _snapshot_inputs(tmp_path, pin, DEMAND, predicate=None)[0] == expected
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    _clear_snapshot_pure_cache()
+    assert len(read_snapshot(tmp_path, pin, DEMAND)) == 2
+    replay = _snapshot_inputs(tmp_path, pin, DEMAND, predicate=None)
+    assert replay[0] == expected
+    assert _snapshot_inputs(tmp_path, pin, DEMAND) == replay
+
+
+def test_select_predicate_result_equals_post_filter(tmp_path, monkeypatch):
+    import pyarrow.compute as pc
+
+    root, pin, cells, days = _pushdown_lake(tmp_path)
+    requested = _pushdown_cells(cells, ("A00", "A01"))
+    keys = {(cell.day, cell.symbol) for cell in requested}
+    full = read_snapshot(root, pin, cells)
+    expected = [row for row in full if (row["day"], row["symbol"]) in keys]
+    assert len(expected) == 96
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    _clear_snapshot_pure_cache()
+    plain = _snapshot_inputs(root, pin, requested)
+    assert plain[0] == expected
+    predicate = pc.field("day").isin(days) & pc.field("symbol").isin(["A00", "A01"])
+    predicated = _snapshot_inputs(root, pin, requested, predicate=predicate)
+    assert predicated == plain
+    assert LakeRows(root=root, pin=pin)(requested).rows == expected
+
+
+def test_select_predicate_bad_falls_back(tmp_path, monkeypatch):
+    import pyarrow.compute as pc
+
+    root, pin, cells, _ = _pushdown_lake(tmp_path)
+    requested = _pushdown_cells(cells, ("A00", "A01"))
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    assert len(read_snapshot(root, pin, cells)) == 480
+    _clear_snapshot_pure_cache()
+    before = decoded_rows()
+    plain = _snapshot_inputs(root, pin, requested)
+    assert decoded_rows() - before == 480
+    bad = [
+        pc.field("missing_column") == "A00",
+        pc.field("close") == "not-a-number",
+        42,
+    ]
+    for predicate in bad:
+        before = decoded_rows()
+        fell_back, clocks, empty = _snapshot_inputs(root, pin, requested, predicate=predicate)
+        assert (fell_back, clocks, empty) == plain
+        assert decoded_rows() - before == 480

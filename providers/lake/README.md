@@ -196,6 +196,32 @@ joseph-dal-lake ROOT discover --market CN --capability spot-bar
 joseph-dal-lake ROOT rebuild-index
 ```
 
+### Check coverage and ingest in one step
+
+Use the [request format below](#explicit-backfill) with an existing library root.
+Configure the provider and trading calendar for export. Preview the exact target
+and the missing date and symbol batches before granting write access.
+
+```sh
+joseph-dal-lake ROOT preflight request.json
+joseph-dal-lake ROOT ingest request.json --authorize-acquisition \
+  --authorize-target ROOT/feed_a/CN/SSE/spot-bar
+```
+
+Preflight reads the local snapshot without acquiring data or writing the library.
+Both commands print JSON with `target`, `pin` and `missing`. Exit 0 means covered,
+2 with a JSON report means gaps remain, and 1 indicates a request, permission or
+data error. A covered request reuses its pin without calling the provider.
+Ingest plans again, fills only missing cells and applies the same publication
+checks as explicit backfill. An assumed close time cannot replace proven
+`known_at` for a bar. Use the two-step workflow below to approve a pinned plan.
+Neither workflow enforces acquisition budgets.
+
+When upgrading, install the host and Lake provider together. Requests without
+a fixed calendar work with host 0.4.12. Upgrade to a host whose export API supports fixed calendars
+before supplying `fixed_calendar`. Preflight rejects unsupported calendar
+bindings before contacting providers or changing the active snapshot.
+
 ### Explicit backfill
 
 Backfill plans a single leaf from a JSON request. Create the library root first.
@@ -286,6 +312,67 @@ cell has a verified empty roster and completeness clock. Discovery returns
 registered pins but does not authorize research reads: pass the cutoff again to
 `read_snapshot` or the pinned offline admission request. Index rebuild verifies
 research evidence at the recorded export clocks without granting access.
+
+### Repeated admission with fixed snapshots
+
+Use the same pinned manifest and providers with `admit_capabilities` in one
+process. Supply each window's own demand, cutoff, member proofs and work
+directory. The host reuses one immutable plan for snapshot-only bundles up
+to 16 MiB. It authenticates the bundle bytes and checks the current roots,
+sources, schemas, scope and permissions on each request. Receipt roles still
+require fresh receipt verification. A plan never grants access to any rows.
+
+The first read verifies the entire pinned snapshot. Above 1,000,000 selected
+rows the host keeps integrity evidence and at most one window of 8,192 rows
+per pin. For minute bars it can retain other cells from the same decoded
+revisions, including only cells with all overlapping sources present. A
+request returns isolated rows for its own cells in original order. Each
+admission checks timestamps and independently verifies materialized revisions.
+A larger window falls back to caching only the requested subset if it fits.
+
+On a miss, ordinary snapshots reopen complete intersecting revisions.
+A minute index uses up to 32 MiB of serialized revision descriptions per
+pin, charged alongside input files against the shared 512 MiB budget.
+If the index cannot fit, the reader finds revisions in the snapshot
+manifest again. The process cache still holds at most 32 snapshots and
+1,000,000 rows in total. Inputs above the byte limit are admitted and
+evicted oldest first by the same budget.
+For a pinned bundle, comparing a cached layout declaration and choosing
+the catalog verifier do not require separate file walks. Reads, independent
+verification and final role checks still check file identities, including
+roles outside the request. Standalone layout discovery checks them too.
+
+A completed verification also records every pinned file's size,
+timestamps, inode and resolved path in a cache record keyed by the pin,
+under the directory named by `JOSEPH_DAL_VERIFY_CACHE`, by default
+`~/.cache/joseph-dal/verify`. A later process that finds a matching
+record skips the file hash pass; any file whose recorded identity
+drifted is rehashed and the record is rewritten. Setting
+`JOSEPH_DAL_FULL_VERIFICATION=1` ignores records and always rehashes.
+This also bypasses already decoded rows in the current process. Normal warm
+reads recheck the pinned file identities on every access, including after
+a disk cache hit. A changed file invalidates the in-memory entry and the
+read fails. Records are written atomically and a failed write never fails a read.
+Forked children can use the same records. Catalog snapshots always
+take the cold path.
+
+For disjoint minute batches a cold scope check validates timestamps,
+coordinates and provenance during the field scan. Results remain private
+until the scan finishes, the selected revisions and scopes match, and
+file identities are checked again. A selection mismatch falls back to
+the ordinary stream. Overlapping sources use the full conflict check.
+Published counts only guide retention. Oversized snapshots discard row
+payloads and keep duplicate coordinates only within each batch.
+The first row request for an oversized snapshot reads intersecting revisions.
+Cold row requests and large individual batches may need substantial memory.
+
+During replay the host can reuse the full catalog decoded at recorded export
+times in its bounded process cache. Entries bind the resolved root, digest,
+capability and schema version. Each hit checks file and directory identities.
+A changed identity fails the read. Each consumer still verifies the requested
+receipts at its own cutoff, including membership and explicit empty rosters.
+Integrity checks for other bundle roles never authorize consumption. Returned
+rows and evidence are isolated from the cache.
 
 For a research catalog backfill, set the ISO timestamp in the request as
 `research_catalog_cutoff`, and pass the same pinned `AdmissionRequest` as the

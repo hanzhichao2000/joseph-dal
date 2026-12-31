@@ -145,6 +145,8 @@ NON_PROVIDER_PROBES = {
         "_row_cache",
     },
     "universe_filter.py": {"dist", "matches_selector", "metadata", "value"},
+    # vector_validate keeps the batch scope on a thread-local, not a provider.
+    "vector_validate.py": {"scope"},
 }
 
 

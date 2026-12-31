@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
@@ -24,6 +25,7 @@ from typing import Any
 
 from joseph_dal._locks import LOCK_EX, LOCK_NB, LOCK_UN, flock, sync_directory
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.exceptions import DalHostError
 from joseph_dal.lake_admission import LakePin
 from joseph_dal.lake_snapshot import (
     Cutover,
@@ -479,6 +481,13 @@ def _resolve_rebuild_backend(backend: str) -> _RebuildBackend | None:
     return None
 
 
+def _check_reader(leaf: Path, scope: frozenset[CoverageCell], cutoff: datetime | None) -> None:
+    """Check compatibility before acquisition or any change to CURRENT."""
+    from joseph_dal.lake_snapshot import _snapshot_inputs
+
+    inspect.signature(_snapshot_inputs).bind(leaf, None, scope, research_catalog_cutoff=cutoff)
+
+
 class LakeLibrary:
     """Manage one local lake root with a nonblocking root lock and rebuildable index."""
 
@@ -775,13 +784,7 @@ class LakeLibrary:
         self._check_leaf_paths(leaf_rel, must_exist=False)
         leaf_root.mkdir(exist_ok=True)
         self._check_leaf_paths(leaf_rel, must_exist=True)
-        # publish_snapshot advances CURRENT before registration verifies the new pin.
-        # Check the host call shape first, without catching errors from the reader.
-        from joseph_dal.lake_snapshot import _snapshot_inputs
-
-        inspect.signature(_snapshot_inputs).bind(
-            leaf_root, None, scope, research_catalog_cutoff=research_catalog_cutoff
-        )
+        _check_reader(leaf_root, scope, research_catalog_cutoff)
         chosen_parent = current_snapshot(leaf_root) if parent is _CURRENT else parent
         if chosen_parent is not None:
             _pin(chosen_parent)
@@ -1262,6 +1265,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_disc.add_argument("--end-day", default=None)
     p_disc.add_argument("--current-only", action="store_true")
 
+    check = sub.add_parser("preflight", help="verify local coverage without fetching or writing")
+    check.add_argument("request", type=Path, help="JSON backfill request")
+    ingest = sub.add_parser("ingest", help="plan and fill missing cells in one authorized leaf")
+    ingest.add_argument("request", type=Path, help="JSON backfill request")
+    ingest.add_argument("--authorize-acquisition", action="store_true", required=True)
+    ingest.add_argument("--authorize-target", type=Path, required=True, help="exact target leaf")
+
     p_plan = sub.add_parser("backfill-plan", help="plan explicit backfill without acquisition")
     p_plan.add_argument("request", type=Path, help="JSON request with explicit cells and source")
     p_run = sub.add_parser("backfill-execute", help="execute a pinned backfill plan")
@@ -1271,6 +1281,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--strict-local", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.command in {"preflight", "ingest"}:
+        from joseph_dal_lake.backfill import execute, plan, target_leaf
+
+        try:
+            library = LakeLibrary(args.library, create=False)
+            request = json.loads(args.request.read_text())
+            if not isinstance(request, dict):
+                print(f"{args.command}: request must be a JSON object", file=sys.stderr)
+                return 1
+            planned = plan(library, request)
+            target = target_leaf(library, request)
+            if args.command == "preflight":
+                report = {"pin": planned["parent"], "missing": planned["batches"]}
+            else:
+                report = execute(
+                    library,
+                    planned,
+                    authorize=args.authorize_acquisition,
+                    authorized_target=args.authorize_target,
+                )
+        except (OSError, KeyError, ValueError, DalHostError) as exc:
+            print(f"{args.command}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"target": str(target), **report}, sort_keys=True))
+        return 2 if report["missing"] else 0
+
     lib = LakeLibrary(
         args.library,
         create=args.command not in {"backfill-plan", "backfill-execute", "repair-market"},

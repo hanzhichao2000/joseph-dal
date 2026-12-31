@@ -168,7 +168,7 @@ def test_research_snapshot_subset_respects_recorded_and_consumer_cutoffs(tmp_pat
         )
 
 
-def test_fixed_bundle_checks_future_research_scope_at_recorded_cutoff(tmp_path):
+def test_fixed_bundle_checks_future_research_scope_at_recorded_cutoff(tmp_path, monkeypatch):
     import json
     from dataclasses import replace
 
@@ -313,6 +313,9 @@ def test_fixed_bundle_checks_future_research_scope_at_recorded_cutoff(tmp_path):
         manifest=bundle,
         read_policy="strict_local",
     )
+    from test_lake_snapshot import track_select
+
+    selects = track_select(monkeypatch)
     calendar_result = admit_capabilities(calendar_request)
     assert next(calendar_result.events(calendar_cap))["is_trading"] is True
     assert "future-contract-catalog" not in calendar_result.capabilities
@@ -321,6 +324,35 @@ def test_fixed_bundle_checks_future_research_scope_at_recorded_cutoff(tmp_path):
         admit_capabilities(
             replace(calendar_request, demands={"future-contract-catalog": {catalog_cells[0]}})
         )
+    catalog_cap = catalog_cells[0].capability_id
+    for index in (0, 0, 1):
+        cutoff = clocks[DAYS[index]]
+        catalog_request = replace(
+            calendar_request,
+            demands={catalog_cap: {catalog_cells[index]}},
+            context=AdmissionContext(cutoff=cutoff),
+            research_catalog_cutoff=cutoff,
+            work_dir=tmp_path / f"catalog-only-{index}",
+        )
+        assert [
+            row["symbol"] for row in admit_capabilities(catalog_request).events(catalog_cap)
+        ] == [SYMBOLS[index]]
+    # Calendar-only integrity verification warmed the catalog without granting access.
+    assert [root for root, _, _ in selects].count(catalog_root) == 1
+    # Terms were never demanded. Even unrequested roles must still be checked.
+    from joseph_dal import lake_snapshot
+    from joseph_dal.lake_snapshot import recheck_identity
+
+    acquisition = next((terms_root / "objects").glob("*/acquisition.txt"))
+    original = acquisition.read_bytes()
+    acquisition.write_bytes(b"invalid")
+    with pytest.raises(ValueError, match="changed"):
+        admit_capabilities(catalog_request)
+    with pytest.raises(ValueError, match="changed since verification"):
+        recheck_identity(terms_root, terms_pin)
+    acquisition.write_bytes(original)
+    lake_snapshot._clear_snapshot_pure_cache()
+    lake_snapshot._clear_identity_cache()
     ordinary_bundle = write_bundle_manifest(
         tmp_path / "ordinary.json", {calendar_cap: roles[calendar_cap]}
     )
@@ -413,6 +445,8 @@ def test_fixed_bundle_checks_future_research_scope_at_recorded_cutoff(tmp_path):
     altered = json.loads(proof_file.read_text())
     altered["entries"][1]["receipt_sha256"] = "f" * 64
     proof_file.write_text(json.dumps(altered))
+    lake_snapshot._clear_snapshot_pure_cache()
+    lake_snapshot._clear_identity_cache()
     with pytest.raises(ValueError):
         admit_capabilities(requests[0])
     with pytest.raises(ValueError):
@@ -657,3 +691,119 @@ def test_split_research_revisions_ignore_future_coverage_but_verify_integrity(tm
         with pytest.raises(ValueError):
             admit_capabilities(replace(request, revisions={cap: pinned}))
     assert len(seen) == calls_before
+
+
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_research_cache_rechecks_cutoffs_and_isolates_results(tmp_path, monkeypatch, empty_first):
+    from test_lake_snapshot import track_select
+
+    from joseph_dal.lake_admission import LakeRows
+    from joseph_dal.lake_snapshot import _verify_research_snapshot_scope
+
+    root, pin, clocks = research_snapshot(tmp_path, empty_first=empty_first)
+    calls = track_select(monkeypatch)
+    cell = CoverageCell("future-contract-catalog", DAYS[0], PRODUCT)
+    demand = frozenset({cell})
+    cutoff = clocks[DAYS[0]]
+    fetch = LakeRows(root, pin, cutoff)
+    first = fetch(demand)
+    first.catalog_evidence[cell]["receipt_sha256"] = "forged"
+    first.completeness.clear()
+    if not empty_first:
+        first.rows[0]["field_known_at"].clear()
+    full, _ = _verify_research_snapshot_scope(root, pin)
+    assert len(full) == 2
+    full.clear()
+    again = LakeRows(root, pin, cutoff + timedelta(seconds=1))(demand)
+    assert again.catalog_evidence[cell]["receipt_sha256"] == "1" * 64
+    assert again.completeness == {cell: cutoff}
+    if empty_first:
+        assert again.covered_empty == demand and not again.rows
+    else:
+        assert again.rows[0]["field_known_at"]["symbol"] == cutoff
+    for invalid in (None, cutoff.replace(tzinfo=None), cutoff - timedelta(seconds=1)):
+        with pytest.raises(ValueError):
+            LakeRows(root, pin, invalid)(demand)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("damage", ["replace", "missing", "directory", "members"])
+def test_research_cache_checks_all_objects(tmp_path, damage):
+    from shutil import copytree
+
+    from joseph_dal.lake_snapshot import read_snapshot, recheck_identity
+
+    root, pin, clocks = research_snapshot(tmp_path)
+    other = copytree(root, tmp_path / "other")
+    cell = CoverageCell("future-contract-catalog", DAYS[0], PRODUCT)
+
+    def read(path):
+        return read_snapshot(path, pin, [cell], research_catalog_cutoff=clocks[DAYS[0]])
+
+    expected = read(root)
+    obj = next((root / "objects").iterdir())
+    if damage == "directory":
+        obj.rename(root / "old")
+        copytree(root / "old", obj)
+    elif damage == "members":
+        (obj / "catalog-members.json").write_text("{}")
+    elif damage == "missing":
+        next((obj / "partitions").rglob("*.parquet")).unlink()
+    else:
+        path = obj / "receipt.json"
+        replacement = obj / "replacement"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+    assert read(other) == expected
+    with pytest.raises(ValueError, match="changed"):
+        read(root)
+    with pytest.raises(ValueError, match="changed since verification"):
+        recheck_identity(root, pin)
+
+
+def test_research_cache_detects_change_during_consumer_check(tmp_path, monkeypatch):
+    from joseph_dal import row_store
+    from joseph_dal.lake_snapshot import read_snapshot, recheck_identity
+
+    root, pin, clocks = research_snapshot(tmp_path)
+    cell = CoverageCell("future-contract-catalog", DAYS[0], PRODUCT)
+    cutoff = clocks[DAYS[0]]
+    assert read_snapshot(root, pin, [cell], research_catalog_cutoff=cutoff)
+    original = row_store.iter_research_catalog
+
+    def change_after_check(*args, **kwargs):
+        yield from original(*args, **kwargs)
+        next((root / "objects").glob("*/acquisition.txt")).write_text("changed")
+
+    monkeypatch.setattr(row_store, "iter_research_catalog", change_after_check)
+    with pytest.raises(ValueError, match="changed during authorization"):
+        read_snapshot(root, pin, [cell], research_catalog_cutoff=cutoff)
+    with pytest.raises(ValueError, match="changed since verification"):
+        recheck_identity(root, pin)
+
+
+def test_oversized_catalog_scope_does_not_grant_row_access(tmp_path, monkeypatch):
+    from test_lake_snapshot import track_select
+
+    from joseph_dal import lake_snapshot
+    from joseph_dal.lake_admission import LakeRows
+
+    root, pin, clocks = research_snapshot(tmp_path)
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
+    calls = track_select(monkeypatch)
+    cutoff = clocks[DAYS[0]]
+    cell = CoverageCell("future-contract-catalog", DAYS[0], PRODUCT)
+    demand = frozenset({cell})
+    for _ in range(2):
+        full, _ = lake_snapshot._verify_research_snapshot_scope(root, pin, populate_cache=True)
+        assert full[cell] == cutoff
+        full.clear()
+    assert len(calls) == 1
+    with pytest.raises(ValueError):
+        LakeRows(root, pin, cutoff - timedelta(seconds=1))(demand)
+    first = LakeRows(root, pin, cutoff)(demand)
+    first.catalog_evidence[cell]["receipt_sha256"] = "forged"
+    first.rows[0]["field_known_at"].clear()
+    again = LakeRows(root, pin, cutoff)(demand)
+    assert again.catalog_evidence[cell]["receipt_sha256"] == "1" * 64
+    assert again.rows[0]["field_known_at"]["symbol"] == cutoff

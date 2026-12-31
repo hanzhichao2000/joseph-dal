@@ -17,6 +17,11 @@ These labels and the live lake daily date are assumptions. The row sources
 mark `availability_basis` as `assumed`, omit `known_at` and declare no
 point-in-time fields. Their source identities isolate prior cached rows.
 
+The legacy daily replay provider preserves raw open, high and low prices when
+present together in the verified source. Prices must be finite, positive and
+consistent with the daily range. Close-only records stay close-only. The
+provider never substitutes the closing price for a missing opening price.
+
 Legacy daily terms convert the verified per-unit dividend to a float once,
 after dividing the announced per-ten-unit cash amount by ten in decimal arithmetic.
 
