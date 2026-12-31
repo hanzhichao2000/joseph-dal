@@ -17,7 +17,7 @@ from joseph_dal.batch import select_preflight
 from joseph_dal.contract_binding import ContractBinding, ManifestRef, contract_binding_scope
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError
-from joseph_dal.preflight import PreflightResult, _cells
+from joseph_dal.preflight import GapError, PreflightResult, _cells
 from joseph_dal.verify import admit_receipt_file
 
 if TYPE_CHECKING:
@@ -169,7 +169,7 @@ class BundleRole:
             raise AdmissionError(
                 f"manifest role {self.capability!r} fixed scope mismatch: "
                 f"{len(missing)} requested cells outside fixed scope (e.g. {sample})"
-            )
+            ) from GapError(missing)
         revisions = []
         for root, record_json, scope in self.entries:
             projected = scope & requested
@@ -257,7 +257,7 @@ def _check_bundle_demands(request: Any, registry: Any, roles: Mapping[str, Bundl
         if cells and not cells <= roles[demanded].covered:
             raise AdmissionError(
                 f"manifest role {demanded!r} fixed scope mismatch: demand outside fixed scope"
-            )
+            ) from GapError(cells - roles[demanded].covered)
 
 
 def load_bundle_plan(

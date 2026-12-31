@@ -382,3 +382,81 @@ def test_batch_items_result_union_shape():
     )
     union: AdmitItemResult = proof
     assert isinstance(union, CatalogRosterProof)
+
+
+def _stub_admit(monkeypatch, exc) -> None:
+    import joseph_dal.admission as admission_module
+
+    def broken(request):
+        raise exc
+
+    monkeypatch.setattr(admission_module, "admit_capabilities", broken)
+
+
+def _probe_request(tmp_path, item) -> AdmissionRequest:
+    return AdmissionRequest(
+        demands={},
+        sources={},
+        providers={},
+        work_dir=tmp_path / "probe",
+        read_policy="strict_local",
+        revisions={CAP: tmp_path / "unused-revision"},
+        items=(item,),
+    )
+
+
+def test_batch_internal_type_error_fails_fast(tmp_path, monkeypatch):
+    _stub_admit(monkeypatch, TypeError("fan-out implementation bug"))
+    item = AdmitItem(DAYS[0], PRODUCT, CUTOFFS[DAYS[0]], AdmissionContext())
+    with pytest.raises(TypeError):
+        admit_capabilities(_probe_request(tmp_path, item))
+
+
+def test_items_reject_capability_contexts(tmp_path):
+    _, _, bundle, readers, names, settings = roster_bundle(tmp_path)
+    item = AdmitItem(DAYS[0], PRODUCT, CUTOFFS[DAYS[0]], AdmissionContext())
+    with pytest.raises(ValueError):
+        AdmissionRequest(
+            demands={CAP: {CoverageCell(CAP, DAYS[0], PRODUCT)}},
+            sources={capability: [name] for capability, name in names.items()},
+            providers=readers,
+            provider_settings=settings,
+            work_dir=tmp_path / "work",
+            manifest=bundle,
+            read_policy="strict_local",
+            capability_contexts={CAP: AdmissionContext(cutoff=CUTOFFS[DAYS[0]])},
+            items=(item,),
+        )
+
+
+def test_batch_gap_classification_follows_exception_cause(tmp_path, monkeypatch):
+    from joseph_dal.admission import AdmissionError
+    from joseph_dal.preflight import GapError
+
+    cell = CoverageCell(CAP, DAYS[0], PRODUCT)
+    item = AdmitItem(DAYS[0], PRODUCT, CUTOFFS[DAYS[0]], AdmissionContext())
+    _stub_admit(monkeypatch, GapError({cell}))
+    outcome = admit_capabilities(_probe_request(tmp_path, item)).items[0]
+    assert isinstance(outcome, CatalogRosterGap)
+    assert cell in outcome.gaps
+    wrapped = AdmissionError("insufficient coverage for capability 'x': 1 missing cells")
+    wrapped.__cause__ = GapError({cell})
+    _stub_admit(monkeypatch, wrapped)
+    outcome = admit_capabilities(_probe_request(tmp_path, item)).items[0]
+    assert isinstance(outcome, CatalogRosterGap)
+    assert cell in outcome.gaps
+
+
+def test_batch_refusal_classification_without_gap_cause(tmp_path, monkeypatch):
+    from joseph_dal.admission import AdmissionError
+    from joseph_dal.exceptions import ConfigError
+
+    item = AdmitItem(DAYS[0], PRODUCT, CUTOFFS[DAYS[0]], AdmissionContext())
+    bare = AdmissionError("insufficient coverage for capability 'x': 1 missing cells")
+    _stub_admit(monkeypatch, bare)
+    outcome = admit_capabilities(_probe_request(tmp_path, item)).items[0]
+    assert isinstance(outcome, CatalogRosterRefusal)
+    assert outcome.revision_id is None
+    _stub_admit(monkeypatch, ConfigError("unrelated configuration refusal"))
+    outcome = admit_capabilities(_probe_request(tmp_path, item)).items[0]
+    assert isinstance(outcome, CatalogRosterRefusal)

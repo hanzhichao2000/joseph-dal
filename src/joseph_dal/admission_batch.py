@@ -25,13 +25,6 @@ if TYPE_CHECKING:
 
 CATALOG = FUTURE_CONTRACT_CATALOG
 
-_GAP_MARKERS = (
-    "outside fixed scope",
-    "fixed scope mismatch",
-    "outside manifest scope",
-    "insufficient coverage",
-)
-
 
 @dataclass(frozen=True)
 class AdmitItem:
@@ -111,6 +104,8 @@ def validate_request(request: AdmissionRequest) -> None:
             raise AdmissionError(
                 "admission request cannot combine items with research_catalog_cutoff"
             )
+        if request.capability_contexts:
+            raise AdmissionError("admission request cannot combine items with capability contexts")
     if request.manifest is not None:
         pins = (
             request.revisions,
@@ -165,23 +160,32 @@ def _admit_item(request: AdmissionRequest, item: AdmitItem) -> AdmitItemResult:
         return _item_proof(request, item, admitted)
     except GapError as exc:
         return CatalogRosterGap(item.day, item.product, item.cutoff, frozenset(exc.gaps), str(exc))
-    except (ValueError, TypeError) as exc:
-        message = str(exc)
-        if any(marker in message for marker in _GAP_MARKERS):
+    except ValueError as exc:
+        cell = CoverageCell(CATALOG, item.day, item.product)
+        if _carries_gap(exc):
             return CatalogRosterGap(
                 item.day,
                 item.product,
                 item.cutoff,
-                frozenset({CoverageCell(CATALOG, item.day, item.product)}),
-                message,
+                frozenset({cell}),
+                str(exc),
             )
         return CatalogRosterRefusal(
             item.day,
             item.product,
             item.cutoff,
-            message,
-            _pinned_revision_id(request, CoverageCell(CATALOG, item.day, item.product)),
+            str(exc),
+            _pinned_revision_id(request, cell),
         )
+
+
+def _carries_gap(exc: Exception) -> bool:
+    cause = exc.__cause__
+    while cause is not None:
+        if isinstance(cause, GapError):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 def _item_request(request: AdmissionRequest, item: AdmitItem) -> AdmissionRequest:
