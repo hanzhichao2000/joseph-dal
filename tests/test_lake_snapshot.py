@@ -871,6 +871,9 @@ def test_scope_only_entry_checks_pin_scope_and_cache_limits(tmp_path, inputs, mo
     newer = publish(tmp_path, [inputs[0], batch(tmp_path / "c", "late", E, E, 20)], pin)
     monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_ROWS", 1)
     monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_CAPACITY", 1)
+    # Records from the cold verifies would otherwise answer every evicted
+    # re-verification; this test exercises the pure-cache lifecycle alone.
+    monkeypatch.setattr(lake_snapshot.verify_cache, "load", lambda pin, root: None)
     calls = track_select(monkeypatch)
 
     def verify(digest, demand=DEMAND):
@@ -1048,6 +1051,9 @@ def test_minute_scope_fused_and_fallback_match_ordered_stream(tmp_path, monkeypa
     root, pin, scope, _ = _minute_bundle(tmp_path, monkeypatch, combine=True)
     expected = read_snapshot(root, pin, scope)
     _clear_snapshot_pure_cache()
+    # The disk record from the first read would answer the scope-only pass
+    # without the fused scan this test exercises.
+    monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(tmp_path / "no-verify-cache"))
     original = file_reader._prepare_export
     decode = row_store._decode_rows
     calls = []

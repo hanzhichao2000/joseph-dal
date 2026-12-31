@@ -7,7 +7,7 @@ import json
 import os
 import stat
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime
@@ -89,6 +89,52 @@ def _full_verification() -> bool:
     if value == "1":
         return True
     raise DalHostError(f"{_FULL_VERIFICATION} must be 0 or 1")
+
+
+_TRUSTED_LOCK = Lock()
+# Pinned-snapshot revision directories whose listed files were verified in full
+# and recorded on disk: (device, inode) -> relative path -> verified identity.
+# A file is trusted only while a fresh stat still shows the recorded identity.
+_TRUSTED: dict[tuple[int, int], dict[str, FileIdentity]] = {}
+
+
+def trust_verified_files(directory_fd: int, files: Mapping[str, FileIdentity]) -> None:
+    """Record full-verification evidence for one revision directory's files."""
+    info = os.fstat(directory_fd)
+    with _TRUSTED_LOCK:
+        _TRUSTED[(info.st_dev, info.st_ino)] = dict(files)
+
+
+def _clear_trusted_files() -> None:
+    with _TRUSTED_LOCK:
+        _TRUSTED.clear()
+
+
+def _trusted_signature(root_fd: int, path: str) -> tuple[int, int, int, int, int, int] | None:
+    """Return the file's current signature while recorded verification still binds it.
+
+    `None` sends the caller through full hashing, whether the file was never
+    recorded, moved, or changed in any recorded respect, or full verification
+    is forced.
+    """
+    if _full_verification():
+        return None
+    with _TRUSTED_LOCK:
+        trusted = _TRUSTED.get(_identity(root_fd))
+    expected = None if trusted is None else trusted.get(path)
+    if expected is None:
+        return None
+    try:
+        fd = _open_entry(root_fd, path)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or _file_identity(info) != expected:
+        return None
+    return _signature(info)
 
 
 def _safe_path(path: str) -> bool:
@@ -316,9 +362,14 @@ def _admit_revision(
         counter[0] += 1
     record = _checked_record(receipt, pin)
     signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
-    identities = {
-        entry.path: _read(root_fd, entry, signatures=signatures)[1] for entry in record.files
-    }
+    identities: dict[str, tuple[int, int]] = {}
+    for entry in record.files:
+        signature = _trusted_signature(root_fd, entry.path)
+        if signature is None:
+            identities[entry.path] = _read(root_fd, entry, signatures=signatures)[1]
+        else:
+            signatures[entry.path] = signature
+            identities[entry.path] = (signature[0], signature[1])
     revision = AdmittedRevision(
         root, record, identities, _identity(root_fd), signatures, _local_date()
     )

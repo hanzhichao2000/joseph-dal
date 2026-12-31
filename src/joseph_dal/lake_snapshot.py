@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from joseph_api import RevisionRecord
 
+from joseph_dal import verify_cache
 from joseph_dal._locks import LOCK_EX, flock
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError
@@ -30,7 +31,15 @@ from joseph_dal.partitioned import _isolate_payload, read_partition_manifest
 from joseph_dal.preflight import _cells
 from joseph_dal.row_store import COMPLETENESS_PATH, _pack
 from joseph_dal.schemas import capability_descriptor, default_registry
-from joseph_dal.verify import AdmittedRevision, _signature, admit_receipt_file
+from joseph_dal.verify import (
+    AdmittedRevision,
+    FileIdentity,
+    _clear_trusted_files,
+    _full_verification,
+    _signature,
+    admit_receipt_file,
+    trust_verified_files,
+)
 
 _PROVENANCE = {"data_provider", "source_revision", "fetched_at"}
 
@@ -884,6 +893,7 @@ def _reset_after_fork() -> None:
     _IDENTITY_LOCK = Lock()
     _IDENTITY_MEMO.clear()
     _IDENTITY_SWEPT.clear()
+    _clear_trusted_files()
 
 
 if sys.platform != "win32":
@@ -957,6 +967,19 @@ def _changed_identity_once(identities: tuple[tuple[Path, tuple[int, ...]], ...])
     return changed
 
 
+def _memoize_identities(
+    root: Path, pin: str, identities: tuple[tuple[Path, tuple[int, ...]], ...]
+) -> None:
+    """Record one identity sweep as this process's pin evidence.
+
+    The restored disk record's stat comparison counts as that sweep. Cold loads
+    memoize without the sweep mark so the next read re-stats every file once.
+    """
+    with _IDENTITY_LOCK:
+        _IDENTITY_MEMO[(root, pin)] = identities
+        _IDENTITY_SWEPT.add(identities)
+
+
 def recheck_identity(root: Path, digest: str) -> None:
     """Re-verify every pinned file against the identities recorded in this process."""
     root = root.resolve()
@@ -1004,8 +1027,6 @@ def _cached_snapshot(key: tuple[Path, str, str, str] | None) -> _PureSnapshot | 
 
 
 def _cache_snapshot(key: tuple[Path, str, str, str], entry: _PureSnapshot) -> None:
-    if entry.input_bytes > _PURE_CACHE_MAX_INPUT_BYTES:
-        return
     with _PURE_CACHE_LOCK:
         _PURE_CACHE[key] = entry
         _PURE_CACHE.move_to_end(key)
@@ -1016,6 +1037,158 @@ def _cache_snapshot(key: tuple[Path, str, str, str], entry: _PureSnapshot) -> No
             > _PURE_CACHE_MAX_ROWS
         ):
             _PURE_CACHE.popitem(last=False)
+
+
+def _disk_cacheable(key: tuple[Path, str, str, str]) -> bool:
+    # Catalog admission compares per-cell clocks that the disk record does not
+    # carry, so catalogs always verify through the ordinary cold path.
+    return key[2] != "future-contract-catalog"
+
+
+def _pinned_file_identities(
+    root: Path, identities: tuple[tuple[Path, tuple[int, ...]], ...]
+) -> dict[str, tuple[int, ...]]:
+    return {path.relative_to(root).as_posix(): sig for path, sig in identities if len(sig) > 3}
+
+
+def _pin_files(root: Path, fresh: Mapping[str, tuple[int, ...]]) -> None:
+    """Register verified files under the receipt directories that admit them."""
+    receipts = {
+        parent.as_posix()
+        for parent in (Path(path).parent for path in fresh)
+        if (parent / "receipt.json").as_posix() in fresh
+    }
+    by_dir: dict[str, dict[str, FileIdentity]] = {}
+    for path, sig in fresh.items():
+        current = Path(path)
+        anchor = current.parent.as_posix()
+        while anchor != "." and anchor not in receipts:
+            anchor = Path(anchor).parent.as_posix()
+        by_dir.setdefault(anchor, {})[current.relative_to(anchor).as_posix()] = (
+            sig[3],
+            sig[4],
+            sig[5],
+            sig[1],
+            sig[0],
+        )
+    for anchor, files in by_dir.items():
+        try:
+            fd = os.open(
+                root if anchor == "." else root / anchor,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except OSError:
+            continue
+        try:
+            trust_verified_files(fd, files)
+        finally:
+            os.close(fd)
+
+
+def _minute_index_payload(index: _MinuteIndex) -> bytes:
+    return _json(
+        {
+            "policy": {**asdict(index.policy), "day": index.policy.day.isoformat()},
+            "revisions": [[_cells(cells), packed.decode()] for cells, packed in index.revisions],
+        }
+    )
+
+
+def _restored_minute_index(
+    raw: bytes, doc: dict[str, Any], scope: frozenset[CoverageCell]
+) -> _MinuteIndex | None:
+    try:
+        value = json.loads(raw)
+        policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
+        if not isinstance(value, dict) or value.get("policy") != {
+            **asdict(policy),
+            "day": policy.day.isoformat(),
+        }:
+            return None
+        rows = value.get("revisions")
+        if not isinstance(rows, list) or not rows:
+            return None
+        revisions: list[tuple[frozenset[CoverageCell], bytes]] = []
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 2 or not isinstance(row[1], str):
+                return None
+            revisions.append((frozenset(_demand_from_json(row[0])), row[1].encode()))
+    except (ValueError, TypeError, KeyError):
+        return None
+    by_cell: dict[CoverageCell, tuple[int, ...]] = {}
+    size = 0
+    for position, (cells, packed) in enumerate(revisions):
+        size += len(packed)
+        for cell in cells:
+            by_cell[cell] = (*by_cell.get(cell, ()), position)
+    if frozenset(by_cell) != scope:
+        return None
+    return _MinuteIndex(policy, MappingProxyType(by_cell), tuple(revisions), size)
+
+
+def _save_verification(
+    root: Path,
+    pin: str,
+    identities: tuple[tuple[Path, tuple[int, ...]], ...],
+    index: _MinuteIndex | None,
+) -> None:
+    """Persist one completed full verification for later processes. Best effort."""
+    if _full_verification():
+        return
+    fresh = _pinned_file_identities(root, identities)
+    _pin_files(root, fresh)
+    files: dict[str, verify_cache.FileIdentity] = {
+        path: (sig[3], sig[4], sig[1], sig[5], os.path.realpath(root / path))
+        for path, sig in fresh.items()
+    }
+    try:
+        verify_cache.save(pin, root, files, None if index is None else _minute_index_payload(index))
+    except (OSError, ValueError):
+        return
+
+
+def _disk_cached_snapshot(
+    root: Path,
+    pin: str,
+    key: tuple[Path, str, str, str],
+    requested: frozenset[CoverageCell],
+) -> _PureSnapshot | None:
+    """Rebuild the process entry from a disk record whose files all still match.
+
+    A missing or damaged record, and any file whose identity drifted, returns
+    `None` after registering the files that still match: the ordinary full
+    verification then rehashes only the drifted files and refreshes the record.
+    The caller caches the returned entry exactly as a cold read would.
+    """
+    stored = verify_cache.load(pin, root)
+    if stored is None:
+        return None
+    doc = _load(root, pin)
+    scope = _demand_from_json(doc["scope"])
+    if not requested or not requested <= scope:
+        raise ValueError("unsupported snapshot or request outside scope")
+    identities = _snapshot_identities(root, pin, doc)
+    fresh = _pinned_file_identities(root, identities)
+    matched = {}
+    for path, sig in fresh.items():
+        found = stored.identities.get(path)
+        if found is not None and (sig[3], sig[4], sig[1], sig[5]) == found[:4]:
+            matched[path] = sig
+    _pin_files(root, matched)
+    if len(matched) != len(fresh) or len(fresh) != len(stored.identities):
+        return None
+    _memoize_identities(root, pin, identities)
+    entry = _index_snapshot(
+        key[2], None, {}, frozenset(), scope, identities, (), doc, _layout(root, doc)
+    )
+    index = (
+        None
+        if stored.minute_index is None
+        else _restored_minute_index(stored.minute_index, doc, scope)
+    )
+    if index is not None:
+        entry = replace(entry, minute_index=index, input_bytes=entry.input_bytes + index.size)
+    return entry
 
 
 def _index_snapshot(
@@ -1081,11 +1254,20 @@ def _snapshot_inputs(
     try:
         key = _pure_cache_key(root, pin, requested)
         cached = _cached_snapshot(key)
+        if (
+            cached is None
+            and key is not None
+            and _disk_cacheable(key)
+            and research_catalog_cutoff is None
+        ):
+            cached = _disk_cached_snapshot(root, pin, key, requested)
         if cached is not None and key is not None:
             if not requested <= cached.scope:
                 raise ValueError("unsupported snapshot or request outside scope")
             if scope_only or requested <= cached.row_scope:
                 cached.authorize(requested, research_catalog_cutoff, research_evidence)
+                if populate_cache:
+                    _cache_snapshot(key, cached)
                 return cached.project(requested, scope_only)
             if not cached.receipts:
                 cached.authorize(requested, research_catalog_cutoff, research_evidence)
@@ -1134,6 +1316,8 @@ def _snapshot_inputs(
             assert rows is not None
             # A cold full-scope verifier owns these fresh rows. Nothing is shared
             # with the replay cache, so no positions or isolated copy are needed.
+            if _disk_cacheable(key):
+                _save_verification(root, pin, identities, None)
             return rows, clocks, empty
         entry = _index_snapshot(
             key[2], rows, clocks, empty, scope, identities, tuple(receipts), doc, fields
@@ -1150,6 +1334,8 @@ def _snapshot_inputs(
                 entry = replace(
                     entry, minute_index=index, input_bytes=entry.input_bytes + index.size
                 )
+        if _disk_cacheable(key):
+            _save_verification(root, pin, identities, entry.minute_index)
         if entry.rows is None and not scope_only:
             assert rows is not None
             window = entry.window(requested)

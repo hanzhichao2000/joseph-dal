@@ -309,11 +309,23 @@ A minute index uses up to 32 MiB of serialized revision descriptions per
 pin, charged alongside input files against the shared 512 MiB budget.
 If the index cannot fit, the reader finds revisions in the snapshot
 manifest again. The process cache still holds at most 32 snapshots and
-1,000,000 rows in total. Inputs above the byte limit are not cached.
+1,000,000 rows in total. Inputs above the byte limit are admitted and
+evicted oldest first by the same budget.
 For a pinned bundle, comparing a cached layout declaration and choosing
 the catalog verifier do not require separate file walks. Reads, independent
 verification and final role checks still check file identities, including
 roles outside the request. Standalone layout discovery checks them too.
+
+A completed verification also records every pinned file's size,
+timestamps, inode and resolved path in a cache record keyed by the pin,
+under the directory named by `JOSEPH_DAL_VERIFY_CACHE`, by default
+`~/.cache/joseph-dal/verify`. A later process that finds a matching
+record skips the file hash pass; any file whose recorded identity
+drifted is rehashed and the record is rewritten. Setting
+`JOSEPH_DAL_FULL_VERIFICATION=1` ignores records and always rehashes.
+Records are written atomically and a failed write never fails a read.
+Forked children can use the same records. Catalog snapshots always
+take the cold path.
 
 For disjoint minute batches a cold scope check validates timestamps,
 coordinates and provenance during the field scan. Results remain private
