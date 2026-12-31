@@ -21,6 +21,7 @@ from typing import Any, cast
 
 from joseph_api import RevisionRecord
 
+from joseph_dal import admission_batch as b
 from joseph_dal import manifest_replay as m
 from joseph_dal._cache_store import retire_corrupt
 from joseph_dal.batch import (
@@ -230,16 +231,10 @@ class AdmissionRequest:
     lake_snapshots: Mapping[str, LakePin] = field(default_factory=dict)
     physical_member_demands: tuple[PhysicalMemberDemand, ...] = ()
     research_catalog_cutoff: datetime | None = None
+    items: tuple[b.AdmitItem, ...] | None = None
 
     def __post_init__(self) -> None:
-        if self.manifest is not None:
-            pins = (
-                self.revisions,
-                self.replay_manifests,
-                self.lake_snapshots,
-                self.expected_records,
-            )
-            object.__setattr__(self, "manifest", check_manifest_pin(self.manifest, pins))
+        b.validate_request(self)
 
 
 @dataclass(frozen=True)
@@ -775,6 +770,7 @@ class AdmissionResult:
     physical_member_proofs: Mapping[tuple[date, str, str, datetime], PhysicalMemberProof] = field(
         default_factory=dict
     )
+    items: tuple[b.AdmitItemResult, ...] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -2042,6 +2038,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     """Admit grouped capability demands through one validation sequence."""
     if not isinstance(request, AdmissionRequest):
         raise TypeError("admission requires an AdmissionRequest")
+    if request.items is not None:
+        return b.admit_batch_items(request)
     request = _prepare_research_request(request)
     declared = _declared_ids(request)
     registry = default_capability_registry(declared=declared)

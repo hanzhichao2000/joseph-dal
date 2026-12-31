@@ -61,6 +61,7 @@ src/joseph_dal/_futures_market.py
 src/joseph_dal/_locks.py
 src/joseph_dal/_selection.py
 src/joseph_dal/admission.py
+src/joseph_dal/admission_batch.py
 src/joseph_dal/batch.py
 src/joseph_dal/budget.py
 src/joseph_dal/cache_policy.py
@@ -126,6 +127,7 @@ tests/fixtures/option-revision/option_bars/year=2023/month=11/data_0.parquet
 tests/installed_universe_scenario.py
 tests/integration_execution_costs_wheel.py
 tests/test_admitted_window.py
+tests/test_admission_batch.py
 tests/test_batch_preflight.py
 tests/test_binding_carrier.py
 tests/test_budget_ledger.py
