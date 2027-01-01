@@ -44,7 +44,7 @@ from joseph_dal.row_store import (
     supplies_fields,
     write_rows,
 )
-from joseph_dal.verify import AdmittedRevision
+from joseph_dal.verify import AdmittedRevision, admit_receipt_file
 
 
 def _week() -> date:
@@ -77,7 +77,9 @@ class _Export:
             boundary,
         )
 
-    def export(self, capability: str, window: Window | None, out_dir: Path) -> RevisionRecord:
+    def export(
+        self, capability: str, window: Window | None, out_dir: Path | None
+    ) -> RevisionRecord:
         return write_rows(
             self.pairs,
             spec=self.spec,
@@ -582,6 +584,14 @@ def register_row_provider(
             return iter_research_catalog(revision, spec=spec, cells=cells, cutoff=cutoff)
 
         def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
+            revision = self._acquire_revision(gaps, target_dir=target_dir)
+            if revision is not None:
+                yield revision[0]
+
+        def _acquire_revision(
+            self, gaps: frozenset[CoverageCell], *, target_dir: Path
+        ) -> tuple[Path, RevisionRecord] | None:
+            """Keep the derived pin with the path for fixed snapshot preflight."""
             catalog_members: dict[CoverageCell, tuple[str, ...]] = {}
             catalog_evidence: dict[CoverageCell, Mapping[str, Any]] = {}
             pairs, empty, completeness = _fetch(
@@ -595,7 +605,7 @@ def register_row_provider(
                 research_evidence_out=catalog_evidence,
             )
             if not pairs and not empty:
-                return
+                return None
             boundary = week()
             canonical = json.dumps(
                 _pack(
@@ -689,24 +699,27 @@ def register_row_provider(
                 allow_nan=False,
             ).encode()
             destination = target_dir / hashlib.sha256(canonical).hexdigest()
-            publish_revision(
-                _Export(
-                    spec,
-                    schema_version,
-                    pairs,
-                    boundary,
-                    schema.conditional_fields,
-                    empty,
-                    completeness,
-                    catalog_members,
-                    catalog_evidence,
-                ),
-                spec.capability_id,
-                None,
-                destination,
-                receipt_name="receipt.json",
+            export = _Export(
+                spec,
+                schema_version,
+                pairs,
+                boundary,
+                schema.conditional_fields,
+                empty,
+                completeness,
+                catalog_members,
+                catalog_evidence,
             )
-            yield destination
+            if spec.evidence_type == "snapshot" and destination.exists():
+                # The directory name is only a lookup hint. Derive the exact pin
+                # from this fetch even if a different valid revision was substituted.
+                expected = export.export(spec.capability_id, None, None)
+                admit_receipt_file(destination, "receipt.json", expected)
+            else:
+                expected = publish_revision(
+                    export, spec.capability_id, None, destination, receipt_name="receipt.json"
+                )
+            return destination, expected
 
     module = ModuleType("row_provider_registration")
     vars(module)["DAL_PROVIDERS"] = {spec.provider_id: Provider}

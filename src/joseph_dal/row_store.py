@@ -13,6 +13,7 @@ import json
 import math
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, time
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -145,7 +146,7 @@ def write_rows(
     *,
     spec: RowProviderSpec,
     schema_version: str,
-    out_dir: Path,
+    out_dir: Path | None,
     boundary: date | None = None,
     conditional_fields: tuple[str, ...] = (),
     empty_cells: frozenset[CoverageCell] = frozenset(),
@@ -153,7 +154,7 @@ def write_rows(
     catalog_members: Mapping[CoverageCell, tuple[str, ...]] | None = None,
     catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] | None = None,
 ) -> RevisionRecord:
-    """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
+    """Encode one revision. With no output directory, compute only its expected record."""
     pairs = list(pairs)
     if catalog_members:
         from joseph_dal.row_registration import (
@@ -210,7 +211,8 @@ def write_rows(
 
     files: list[RevisionFile] = []
     manifest_partitions: list[dict[str, Any]] = []
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -297,10 +299,15 @@ def write_rows(
             else:
                 columns[name] = column(name, values)
         table = pa.table(columns)
-        target = out_dir / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(table, target, compression="zstd")
-        data = target.read_bytes()
+        if out_dir is None:
+            with BytesIO() as buffer:
+                pq.write_table(table, buffer, compression="zstd")
+                data = buffer.getvalue()
+        else:
+            target = out_dir / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(table, target, compression="zstd")
+            data = target.read_bytes()
         files.append(RevisionFile(path=path, size=len(data), digest=_digest(data)))
         month_empty = {cell for cell in empty_cells if _partition_path(_cell_day(cell)) == path}
         covered = {cell for cell, _ in entries} | month_empty
@@ -331,16 +338,19 @@ def write_rows(
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
-    (out_dir / ROW_FORMAT_PATH).write_bytes(payload)
+    if out_dir is not None:
+        (out_dir / ROW_FORMAT_PATH).write_bytes(payload)
     files.append(RevisionFile(path=ROW_FORMAT_PATH, size=len(payload), digest=_digest(payload)))
     auxiliary = [ROW_FORMAT_PATH]
     payload = json.dumps(spec.fields, separators=(",", ":")).encode()
-    (out_dir / FIELDS_PATH).write_bytes(payload)
+    if out_dir is not None:
+        (out_dir / FIELDS_PATH).write_bytes(payload)
     files.append(RevisionFile(path=FIELDS_PATH, size=len(payload), digest=_digest(payload)))
     auxiliary.append(FIELDS_PATH)
     if boundary is not None:
         payload = boundary.isoformat().encode()
-        (out_dir / BOUNDARY_PATH).write_bytes(payload)
+        if out_dir is not None:
+            (out_dir / BOUNDARY_PATH).write_bytes(payload)
         files.append(RevisionFile(path=BOUNDARY_PATH, size=len(payload), digest=_digest(payload)))
         auxiliary.append(BOUNDARY_PATH)
     if completeness:
@@ -356,7 +366,8 @@ def write_rows(
             ],
             separators=(",", ":"),
         ).encode()
-        (out_dir / COMPLETENESS_PATH).write_bytes(payload)
+        if out_dir is not None:
+            (out_dir / COMPLETENESS_PATH).write_bytes(payload)
         files.append(
             RevisionFile(path=COMPLETENESS_PATH, size=len(payload), digest=_digest(payload))
         )
@@ -391,7 +402,8 @@ def write_rows(
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
-        (out_dir / CATALOG_MEMBERS_PATH).write_bytes(payload)
+        if out_dir is not None:
+            (out_dir / CATALOG_MEMBERS_PATH).write_bytes(payload)
         files.append(
             RevisionFile(path=CATALOG_MEMBERS_PATH, size=len(payload), digest=_digest(payload))
         )
@@ -420,7 +432,8 @@ def write_rows(
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
-    (out_dir / MANIFEST_PATH).write_bytes(manifest)
+    if out_dir is not None:
+        (out_dir / MANIFEST_PATH).write_bytes(manifest)
     files.append(RevisionFile(path=MANIFEST_PATH, size=len(manifest), digest=_digest(manifest)))
     files.sort(key=lambda entry: entry.path)
     digest = RevisionRecord.compute_content_digest(
