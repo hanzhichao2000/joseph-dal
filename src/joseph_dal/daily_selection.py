@@ -117,6 +117,7 @@ class DailyFact:
     row: dict[str, Any]
     catalog_identity: str
     source_identity: str
+    event_at: datetime
 
 
 @dataclass(frozen=True)
@@ -174,6 +175,14 @@ class DailyBars:
     def _read(
         self, result: PreflightResult, needed: frozenset[CoverageCell]
     ) -> dict[CoverageCell, DailyFact]:
+        from joseph_dal.contract_binding import contract_binding_scope
+
+        with contract_binding_scope(None):
+            return self._read_isolated(result, needed)
+
+    def _read_isolated(
+        self, result: PreflightResult, needed: frozenset[CoverageCell]
+    ) -> dict[CoverageCell, DailyFact]:
         from joseph_dal.schemas import CONTRACT_DAY_V2
 
         if not isinstance(result, PreflightResult):
@@ -195,10 +204,12 @@ class DailyBars:
             scope = (scoped.scope & coverage.cells & (needed | {self._product})) - result.gaps
             reader = _CheckedReader(scoped.provider, self._product, self._roster)
             stream: Stream[Any, Any] = open_stream(
-                [ScopedRevision(scoped.revision, scope, reader)], "future-bar"
+                [ScopedRevision(scoped.revision, scope, reader)],
+                "future-bar",
+                isolate_binding=True,
             )
             try:
-                while stream.peek() is not None:
+                while (event_at := stream.peek()) is not None:
                     cell, source_cell, row = stream.next()
                     if cell not in needed or cell in result.gaps:
                         continue
@@ -210,6 +221,7 @@ class DailyBars:
                         deepcopy(row),
                         self._catalog_identity,
                         revision_identity(record),
+                        event_at,
                     )
             finally:
                 stream.close()
@@ -248,6 +260,7 @@ class DailyBars:
                 cell
                 for cell in needed
                 if cell in self._facts
+                and self._facts[cell].event_at <= cutoff
                 and all(
                     _visible(self._facts[cell].row.get("field_known_at", {}).get(field), cutoff)
                     for field in CONTRACT_DAY_V2.pit_fields
@@ -266,15 +279,24 @@ class DailyBars:
             return DailyCoverage(rows, gaps)
 
     def observations(
-        self, cells: frozenset[CoverageCell], catalog_identities: tuple[str, ...]
+        self,
+        cells: frozenset[CoverageCell],
+        catalog_identities: tuple[str, ...],
+        *,
+        cutoff: datetime | None = None,
     ) -> tuple[list[Any], tuple[str, ...]]:
         if catalog_identities != (self._catalog_identity,) or cells - self._roster:
             raise ValueError("daily catalog mismatch")
+        cutoff = cutoff or self._cutoff
+        if cutoff.utcoffset() is None or cutoff < self._cutoff:
+            raise ValueError("outside daily cutoff scope")
         with self._lock:
             rows = []
             identities = set()
             for cell in cells:
                 fact = self._facts[cell]
+                if fact.event_at > cutoff:
+                    raise ValueError("daily event after cutoff")
                 identities.add(fact.source_identity)
                 row = fact.row
                 rows.append(

@@ -65,7 +65,7 @@ class Catalog:
             item["field_known_at"] = {
                 k: datetime.fromisoformat(v) for k, v in item["field_known_at"].items()
             }
-            yield cell, datetime(2024, 1, 20, tzinfo=UTC), item
+            yield cell, item["known_at"], item
 
 
 def admitted(path, previous, rows):

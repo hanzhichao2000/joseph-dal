@@ -996,3 +996,96 @@ def test_terms_roster_refuses_empty_stream_without_empty_proof(tmp_path, monkeyp
         backfill._terms_rosters(
             request, frozenset({CoverageCell("execution-terms", populated.day, None)})
         )
+
+
+def test_snapshot_known_at_same_instant_and_tampering(tmp_path, monkeypatch):
+    from datetime import timezone
+
+    from joseph_dal.lake_admission import _key
+    from joseph_dal.row_provider import RowFetchResult
+    from joseph_dal.row_registration import register_row_provider
+
+    utc = datetime(2025, 4, 9, 10, tzinfo=UTC)
+    local = utc.astimezone(timezone(timedelta(hours=8)))
+    assert _key({"known_at": utc}) == _key({"known_at": local})
+    assert _key({"known_at": utc}) != _key({"known_at": utc + timedelta(seconds=1)})
+    assert _key({"known_at": utc}) != _key({"known_at": utc.replace(tzinfo=None)})
+    assert _key({"known_at": utc}) != _key({})
+    assert _key({"known_at": utc}) != _key({"known_at": None})
+    assert _key({"nested": {"known_at": utc}}) != _key({"nested": {"known_at": local}})
+
+    root = tmp_path / "lake"
+    pin, cell = snapshot(root, "future-bar")
+    req = request_for(tmp_path, monkeypatch, root, pin, cell)
+    name = req.sources["future-bar"][0]
+    spec = req.providers[name].provider.row_spec
+
+    def provider_with(transform):
+        def fetch(cells):
+            result = spec.fetch(cells)
+            return RowFetchResult(
+                [transform(row) for row in result.rows],
+                covered_empty=result.covered_empty,
+                completeness=result.completeness,
+            )
+
+        return register_row_provider(replace(spec, fetch=fetch), registry=default_registry())
+
+    equivalent = provider_with(
+        lambda row: {**row, "known_at": row["known_at"].astimezone(timezone(timedelta(hours=8)))}
+    )
+    assert admit_capabilities(replace(req, providers={name: equivalent})).capability(
+        "future-bar"
+    ).scope == {cell}
+    forged = provider_with(lambda row: {**row, "close": row["close"] + 1})
+    with pytest.raises(AdmissionError, match="decoded revisions disagree"):
+        admit_capabilities(
+            replace(
+                req,
+                providers={name: forged},
+                cache_dir=tmp_path / "value-cache",
+                work_dir=tmp_path / "value-work",
+            )
+        )
+
+
+def test_snapshot_rejects_non_dict_decoded_row_and_earlier_known_at(tmp_path, monkeypatch):
+    from types import MappingProxyType
+
+    from joseph_dal import lake_admission
+
+    root = tmp_path / "lake"
+    pin, cell = snapshot(root, "future-bar")
+    req = request_for(tmp_path, monkeypatch, root, pin, cell)
+    decode = lake_admission._decode_scoped
+
+    def wrapped(transform):
+        def altered(*args):
+            for decoded_cell, stamp, row in decode(*args):
+                yield decoded_cell, stamp, transform(row)
+
+        return altered
+
+    class RowView(dict):
+        def get(self, key, default=None):
+            value = super().get(key, default)
+            return value.replace(microsecond=0) if key == "known_at" else value
+
+    for label, transform, message in (
+        ("mapping", lambda row: MappingProxyType(row), "unsupported row metadata type"),
+        (
+            "earlier",
+            lambda row: {**row, "known_at": row["known_at"] - timedelta(seconds=1)},
+            "decoded revisions disagree with snapshot",
+        ),
+        (
+            "subclass",
+            lambda row: RowView({**row, "known_at": row["known_at"] + timedelta(microseconds=1)}),
+            "decoded revisions disagree with snapshot",
+        ),
+    ):
+        monkeypatch.setattr(lake_admission, "_decode_scoped", wrapped(transform))
+        with pytest.raises(AdmissionError, match=message):
+            admit_capabilities(
+                replace(req, cache_dir=tmp_path / f"{label}-cache", work_dir=tmp_path / label)
+            )

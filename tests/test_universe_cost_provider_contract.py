@@ -269,7 +269,7 @@ def test_filter_resolves_if_and_nulls_im(tmp_path):
     from test_futures_universe_admitted_catalog import daily_bars_for
 
     from joseph_dal.coverage import CatalogCompleteness, Coverage
-    from joseph_dal.preflight import PreflightResult
+    from joseph_dal.preflight import PreflightResult, _cells
     from joseph_dal.streaming import ScopedRevision
     from joseph_dal.verify import admit_revision
 
@@ -311,7 +311,16 @@ def test_filter_resolves_if_and_nulls_im(tmp_path):
                 for row in rows:
                     yield cell, CLOCK.astimezone(__import__("datetime").timezone.utc), dict(row)
 
-        return PreflightResult((ScopedRevision(rev, scope, P()),), [], {})
+        manifest = {
+            "status": "success",
+            "capability_id": "future-contract-catalog",
+            "source": rec.source,
+            "schema_version": rec.schema_version,
+            "demand": _cells(scope),
+            "gaps": [],
+            "revisions": [{"record": json.loads(rec.to_json()), "scope": _cells(scope)}],
+        }
+        return PreflightResult((ScopedRevision(rev, scope, P()),), [], manifest)
 
     if_rows = [
         {

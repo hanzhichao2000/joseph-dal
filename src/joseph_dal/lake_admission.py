@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -92,6 +92,10 @@ def _lake_predicate(cells: frozenset[CoverageCell]) -> Any:
 
 
 def _key(row: Row) -> str:
+    if type(row) is dict:
+        known_at = row.get("known_at")
+        if isinstance(known_at, datetime) and known_at.utcoffset() is not None:
+            row = {**row, "known_at": known_at.astimezone(UTC)}
     return json.dumps(_pack(row), sort_keys=True)
 
 

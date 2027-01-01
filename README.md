@@ -156,21 +156,56 @@ call for two consumers, a warm read, window expansion and a late observation.
   replay with `dal.replay_local(manifest)`, including the current week. Pinned revisions in the
   earlier `local-daily-v1` layout remain readable (read-only); new revisions are written as v2.
 
-## Rank physical futures and build price windows
+## Price physical contracts selected by Universe
 
-Use `FuturesUniverseFilter.ranked_window` on already admitted `future-bar` and
-catalog rows grouped by session. Pass an offset-aware decision cutoff for each
-session; DAL does not infer it from the rows. Use an exchange-qualified `$1` or
-`$2` selector for reported turnover, or `%1` or `%2` with
-`open_interest_min_days` for open-interest ranking. The caller must admit complete
-rosters and verify source revisions and the calendar. Missing, late and tied inputs
-fail closed. Explicitly estimated turnover is rejected; for older rows without an
-amount basis, the caller must verify that the source amount is reported.
+**Breaking change**. Independent window ranking and its legacy helpers have
+been removed. Resolve once per effective session with
+`FuturesUniverseFilter.resolve` using the previous trading session's admitted
+facts. Retain the original result and receipt for execution and research.
+For paired maturity demand, use `daily_leg_demand` with a `FarRule` and
+retain the returned main leg. Never infer the winner from pricing data.
 
-The result includes the physical bar, the window and per-session contract mappings.
-Ratio windows are for analysis; execution uses unadjusted prices. Recompute each
-decision using only sessions through that decision, since later adjustments cannot
-be used as earlier signals. This operation does no provider discovery or publication.
+The internal window consumes those selections. By default it adjusts earlier
+prices using both contracts' traded closes from the previous session. Missing
+overlap fails the ratio window. Pass `adjustment="raw"` for unadjusted prices.
+Volume and amount always remain raw. Price each window only through its own
+cutoff. Execution uses physical prices.
+
+An internal same-process integration candidate builds a window from already
+prepared daily facts. The trusted owner admits and captures each prepared context as one operation,
+before a result is selected or its facts are reused:
+
+```python
+from joseph_dal._resolved_futures_context import _admit_and_capture, _window_from_admitted_facts
+
+admission, context = _admit_and_capture(request, product, session, admission_cutoff)
+# The owner retains contexts, original results and their snapshots per day.
+window = _window_from_admitted_facts(
+    calendar, original_results, snapshots, selection_contexts, price_contexts,
+    selector=selector, instance=instance, filters=normalized_filters,
+    selection_cutoffs=selection_cutoffs, observation_cutoffs=observation_cutoffs,
+    price_cutoffs=price_cutoffs,
+)
+```
+
+For a fixed physical Lake bundle, request the product catalog and the exact
+active physical daily cells for one product and session. After admission, use
+`_selection_inputs(context)` from the same private module to supply the
+captured catalog and bars to the resolver. Retain its original result and
+the matching snapshot. Capture the price session separately at its own cutoff.
+
+When an existing admission is handed to the owner, it must call the private
+`_capture_prepared` immediately, before any intervening use. Capture retains the admitted catalog, physical allocation and an immutable
+value seal of the prepared facts. The window checks that the owner-held facts,
+allocation and catalog still match before use. It checks snapshot and selection
+identities against the exact O physical contracts active for D, then builds its
+own D price view. It rejects missing, ambiguous, changed or mixed contexts.
+Capture reads the admitted catalog locally once; window construction reuses
+prepared facts without another provider read, fetch or ranking. A capture made
+after facts were already changed cannot detect that earlier change. The owner
+must retain the genuine capture, verify calendar adjacency and use independently
+established selection and price cutoffs. Execution and old-leg eligibility need
+separate checks. This private path does not authenticate a serialized caller.
 
 ## Universe filter prototype
 
@@ -208,8 +243,7 @@ provided, otherwise the declared literal suffixes. Exactly one owner must match.
 | `$N` | Descending turnover |
 | `*N` | Descending sum of population z-scores for open interest and turnover, with zero for a constant component |
 
-Ties use earlier maturity then symbol. This differs from the strict
-`rank_turnover` function, which rejects a tie at the requested rank.
+Ties use earlier maturity then symbol.
 `$N` and `*N` use the previous session close times volume as turnover. The
 `turnover` configuration option has been removed; remove it from existing settings.
 The `UniverseItem` and `UniverseSymbolsConfig` models validate declarations;
@@ -285,6 +319,9 @@ revision ID and content digest, validates the record and every listed file, and 
 of admitted files, rechecking bytes and file identity. When an expected record is supplied,
 `admit_receipt_file` additionally requires the entire receipt record to match it. The receipt is
 metadata, not an authentication authority; obtain the pin independently.
+Lake admission also compares decoded rows against the pinned snapshot. For a
+plain dictionary row, timezone-aware top-level `known_at` timestamps compare by
+instant; a different instant or other changed row content fails the comparison.
 
 A revision may be relocated by copying its complete layout, including the receipt, then admitting the
 copy against the independent pin. The caller must have exclusive control of the source during copying
@@ -1007,6 +1044,17 @@ a declaration alone does not establish an applicability rule. `missing` is a res
 `amount_basis`; an estimate additionally requires the declared input list, estimator and version,
 and `amount_exact=False`. An amount NaN is treated as missing and needs a diagnostic.
 
+### Selection-only evidence
+
+Selection-only original evidence has an experimental preparation interface.
+Selection remains blocked until source authorization and the common admission context
+are bound and verified; the complete daily-bar path is unchanged.
+See [selection-only original evidence](docs/provider-contracts/daily-selection.md#selection-only-original-evidence)
+for the source policy, time conventions, catalog binding, and replay requirements.
+Catalog selection uses the complete verified roster independently of any outer
+contract projection. For partial admission, select a covered catalog cell from
+the admitted window before passing it to the selector.
+
 ### Batch catalog proofs
 
 In strict local replay, each product and trading day in an `AdmitItem` has
@@ -1619,3 +1667,27 @@ For bounded imports, `--offline` is read-only and skips local publication.
 See [the operator guide](docs/composed-pull.md) for ordered v2 datasets,
 read-only inspection, explicit migration, role admission and recovery.
 The synthetic examples require compatible installed adapters.
+
+### Research settlement estimates
+
+An authorized research preparation may use
+`joseph_dal.research_settlement.decide` for a daily futures settlement.
+The caller verifies the expected contract, day, original evidence digest,
+permission, clocks and matching native price basis first. The explicit policy
+accepts an eligible positive settlement before considering the same report's
+close for a documented missing or zero settlement. Keep each decision with
+its estimated flag and identity. Never modify the source snapshot. Use
+`reconcile` only for the matching next trading session from a verified calendar.
+It returns a warning on a visible discrepancy and never changes a booking.
+
+When preparing a separate local research snapshot, retain the original
+close, use the decision price for the research settlement, and carry
+`settlement_estimated`, `settlement_basis` and `settlement_evidence` on
+each estimated row. Keep its independently pinned bundle and decision
+receipts together. Only the authorized research runner may enter
+`joseph_dal.research_read_guard.research_close_context` with those
+paths and their expected SHA-256 digests. The scope covers marked
+future-bar rows read through the Lake snapshot reader, including warm
+reads. The digests identify the files and do not establish authority.
+Do not mix strict requests with this scope or distribute the derived
+snapshot to old readers, raw revision readers or independent consumers.
