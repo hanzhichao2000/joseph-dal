@@ -337,3 +337,52 @@ def test_decoded_row_timestamp_is_the_utc_iso_of_the_stream_stamp(tmp_path):
     assert decoded["AAA"][1]["known_at"] == rows["AAA"]["known_at"]
     assert decoded["AAA"][1]["field_known_at"] == rows["AAA"]["field_known_at"]
     assert decoded["AAA"][1]["known_at"].utcoffset() == timedelta(hours=8)
+
+
+class _ForeignClock(datetime):
+    nanosecond = 789
+
+
+@pytest.mark.parametrize("field", ["timestamp", "known_at", "close", "metadata", "completeness"])
+def test_row_store_refuses_unrecognized_clock_subclasses(tmp_path, field):
+    cell, row = pairs()[0]
+    clock = _ForeignClock(2010, 1, 15, microsecond=123456, tzinfo=UTC)
+    completeness = None
+    if field == "completeness":
+        completeness = {cell: clock}
+    else:
+        row[field] = clock
+    with pytest.raises(RowProviderError, match="clock"):
+        write_rows(
+            [(cell, row)],
+            spec=spec(),
+            schema_version="1",
+            out_dir=tmp_path,
+            completeness=completeness,
+        )
+
+
+def test_exact_payload_and_microsecond_partition_round_trip(tmp_path):
+    from joseph_dal.row_store import _unpack
+
+    exact = pytest.importorskip("joseph_api.clock").EpochNanosecond
+    clock = datetime(2010, 1, 15, microsecond=123456, tzinfo=UTC)
+    ns = exact.from_datetime(clock).epoch_ns
+    cell, row = pairs()[0]
+    row.update(timestamp=clock, known_at=clock, close=exact(ns + 1), metadata=[exact(ns + 2)])
+    root = tmp_path / "revision"
+    record = publish_revision(
+        Export([(cell, row)]), "spot-bar", None, root, receipt_name="receipt.json"
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    ((_, stamp, stored),) = iter_rows(revision, spec=spec())
+    assert stamp == stored["known_at"] == clock
+    assert stored["close"].epoch_ns == ns + 1
+    assert stored["metadata"][0].epoch_ns == ns + 2
+    assert _unpack(["utc-epoch-nanosecond-v1", ns + 1]) == stored["close"]
+    assert _unpack(["utc-epoch-nanosecond-decimal-v1", str(ns + 2)]) == stored["metadata"][0]
+    for name in ("timestamp", "known_at"):
+        with pytest.raises(RowProviderError, match="microsecond"):
+            write_rows(
+                [(cell, row | {name: exact(ns)})], spec=spec(), schema_version="1", out_dir=tmp_path
+            )

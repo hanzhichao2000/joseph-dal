@@ -415,6 +415,9 @@ providers = discover_batch_providers(
 
 ## In-memory admission
 
+Typed UTC epoch-nanosecond values preserve their precision in admitted row payloads.
+See [exact row timestamps](#exact-row-timestamps) for the storage boundaries.
+
 Pass the same `dal.providers` mapping as `provider_settings` to discovery and
 `select_preflight`. An explicit `cache` overrides `cache_default`, which defaults
 to true. Uncached inputs cannot use pinned revisions, expected records, verified
@@ -1691,3 +1694,18 @@ future-bar rows read through the Lake snapshot reader, including warm
 reads. The digests identify the files and do not establish authority.
 Do not mix strict requests with this scope or distribute the derived
 snapshot to old readers, raw revision readers or independent consumers.
+
+### Exact row timestamps
+
+Declared payload fields and row metadata encode exact UTC epoch nanoseconds as a decimal
+string in the `utc-epoch-nanosecond-decimal-v1` tag. This preserves all digits through
+JSON readers that use binary floating-point numbers. DAL continues to read existing
+integer-tagged nanosecond records and existing microsecond datetime records.
+The ordinary partition event clock, top-level availability clock and catalog
+completeness clock require microsecond precision on write and replay. This also applies
+to catalog evidence times, including the optional fetch time. Use built-in datetimes for
+microsecond clocks. Other datetime subclasses are rejected unless they are the API's
+exact clock type in a tagged payload field or metadata.
+Tick scheduling uses its source-specific exact clock contract.
+Readers without the decimal tag reject revisions using it. Keep the compatible
+reader and the original revision together when rolling back.

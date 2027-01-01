@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, time
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,12 @@ from joseph_dal.row_provider import (
     normalize_row,
 )
 from joseph_dal.verify import AdmittedRevision
+
+_EXACT_CLOCK: Any
+try:
+    _EXACT_CLOCK = import_module("joseph_api.clock").EpochNanosecond
+except ImportError:
+    _EXACT_CLOCK = None
 
 MANIFEST_PATH = "partitions.json"
 BOUNDARY_PATH = "boundary.txt"
@@ -66,6 +74,21 @@ def _cell_day(cell: CoverageCell) -> date:
     return cell.day
 
 
+def _coarse_timestamp(value: Any) -> Any:
+    if (isinstance(value, datetime) and type(value) is not datetime) or (
+        isinstance(value, str) and re.search(r"[.,][0-9]{7,}", value)
+    ):
+        raise RowProviderError("partitioned row clocks require microsecond precision")
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
+def _stored_timestamp(value: Any) -> datetime:
+    if not isinstance(value, str):
+        raise RowProviderError("expected an ISO row clock")
+    clock: datetime = _coarse_timestamp(value)
+    return clock
+
+
 def _timestamp(cell: CoverageCell, row: Row | None = None) -> datetime:
     value = None if row is None else row.get("timestamp")
     known = None if row is None else row.get("known_at")
@@ -77,11 +100,11 @@ def _timestamp(cell: CoverageCell, row: Row | None = None) -> datetime:
     if value is None:
         return datetime.combine(_cell_day(cell), time.min, UTC)
     try:
-        stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+        stamp = _coarse_timestamp(value)
         if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
             raise ValueError
         if minute and known is not None:
-            available = datetime.fromisoformat(known) if isinstance(known, str) else known
+            available = _coarse_timestamp(known)
             if (
                 not isinstance(available, datetime)
                 or available.utcoffset() is None
@@ -89,11 +112,12 @@ def _timestamp(cell: CoverageCell, row: Row | None = None) -> datetime:
             ):
                 raise ValueError
         if minute and row is not None and row.get("bar_timestamp") is not None:
-            bar_value = row["bar_timestamp"]
-            bar = datetime.fromisoformat(bar_value) if isinstance(bar_value, str) else bar_value
+            bar = _coarse_timestamp(row["bar_timestamp"])
             if not isinstance(bar, datetime) or bar.utcoffset() is None or stamp < bar:
                 raise ValueError
         return stamp.astimezone(UTC)
+    except RowProviderError:
+        raise
     except (ValueError, TypeError):
         raise RowProviderError(
             "row timestamp or availability must be timezone-aware and not early"
@@ -101,7 +125,11 @@ def _timestamp(cell: CoverageCell, row: Row | None = None) -> datetime:
 
 
 def _pack(value: Any) -> Any:
+    if type(value) is _EXACT_CLOCK:
+        return ["utc-epoch-nanosecond-decimal-v1", str(value.epoch_ns)]
     if isinstance(value, datetime):
+        if type(value) is not datetime:
+            raise RowProviderError("unrecognized exact row clock type")
         return ["datetime", value.isoformat()]
     if isinstance(value, date):
         return ["date", value.isoformat()]
@@ -116,16 +144,29 @@ def _pack(value: Any) -> Any:
     raise RowProviderError(f"unsupported row metadata type: {type(value).__name__}")
 
 
-def _has_mapping(value: Any) -> bool:
-    return isinstance(value, dict) or (
-        isinstance(value, (list, tuple)) and any(_has_mapping(item) for item in value)
+def _needs_tagged_column(value: Any) -> bool:
+    return (
+        (isinstance(value, datetime) and type(value) is not datetime)
+        or isinstance(value, dict)
+        or (isinstance(value, (list, tuple)) and any(_needs_tagged_column(item) for item in value))
     )
 
 
 def _unpack(value: Any) -> Any:
     tag, payload = value
+    if tag in ("utc-epoch-nanosecond-v1", "utc-epoch-nanosecond-decimal-v1"):
+        if _EXACT_CLOCK is None:
+            raise RowProviderError("exact row clocks require Joseph API nanosecond support")
+        if tag == "utc-epoch-nanosecond-decimal-v1":
+            if not isinstance(payload, str) or not re.fullmatch(r"0|-?[1-9][0-9]{0,18}", payload):
+                raise RowProviderError("invalid exact row clock encoding")
+            payload = int(payload)
+        try:
+            return _EXACT_CLOCK(payload)
+        except (TypeError, ValueError) as exc:
+            raise RowProviderError("invalid exact row clock value") from exc
     if tag == "datetime":
-        return datetime.fromisoformat(payload)
+        return _stored_timestamp(payload)
     if tag == "date":
         return date.fromisoformat(payload)
     if tag == "nan" and payload is None:
@@ -170,6 +211,8 @@ def write_rows(
             catalog_members,
         )
         _validate_catalog_evidence(catalog_members, catalog_evidence or {}, pairs)
+        for entry in (catalog_evidence or {}).values():
+            _coarse_timestamp(entry["fetched_at"])
     elif catalog_evidence:
         raise RowProviderError("catalog evidence requires research members")
     by_partition: dict[str, list[tuple[CoverageCell, Row]]] = {}
@@ -188,6 +231,7 @@ def write_rows(
             research_membership=cell in (catalog_members or {}),
         )
         _timestamp(cell, row)
+        _coarse_timestamp(row.get("known_at"))
         ordinals[cell] = ordinals.get(cell, 0) + 1
         if spec.capability_id == "security-status" and ordinals[cell] > 1:
             raise RowProviderError("duplicate security-status coverage cell")
@@ -205,8 +249,11 @@ def write_rows(
         for entries in by_partition.values()
         for _, row in entries
         for name in spec.fields
-        if _has_mapping(row.get(name))
+        if _needs_tagged_column(row.get(name))
     }
+
+    for clock in (completeness or {}).values():
+        _coarse_timestamp(clock)
 
     files: list[RevisionFile] = []
     manifest_partitions: list[dict[str, Any]] = []
@@ -468,7 +515,7 @@ def coverage_from_manifest(
             CoverageCell(spec.capability_id, date.fromisoformat(day), symbol),
             revision.record.revision_id,
             revision.record.content_digest,
-            datetime.fromisoformat(at),
+            _stored_timestamp(at),
         )
         for day, symbol, at in json.loads(revision.read_bytes(COMPLETENESS_PATH))
     )
@@ -503,7 +550,10 @@ def select_partitions(
 
 
 def _utc_timestamp(row: Row, stamp: datetime) -> None:
+    _coarse_timestamp(stamp)
+    _coarse_timestamp(row.get("known_at"))
     if row.get("timestamp") is not None:
+        _coarse_timestamp(row["timestamp"])
         row["timestamp"] = stamp.isoformat()
 
 
@@ -641,12 +691,12 @@ def _read_research_catalog_evidence(
             "source": entry["source"],
             "receipt_sha256": entry["receipt_sha256"],
             "contracts": members[cell],
-            "fetched_at": datetime.fromisoformat(entry["fetched_at"])
+            "fetched_at": _stored_timestamp(entry["fetched_at"])
             if entry["fetched_at"] is not None
             else None,
             "availability_convention": entry["availability_convention"],
         }
-        evidence_clocks[cell] = datetime.fromisoformat(entry["known_at"])
+        evidence_clocks[cell] = _stored_timestamp(entry["known_at"])
     return members, evidence, evidence_clocks
 
 
