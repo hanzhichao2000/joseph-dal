@@ -62,3 +62,35 @@ def test_tampered_file_fails(tmp_path: Path):
     (root / "part-0.parquet").write_bytes(b"HELLO")
     with pytest.raises(RevisionVerificationError):
         verify_revision(root, rec)
+
+
+def test_personal_source_reader_is_bound_to_slice_and_never_memoized(tmp_path, monkeypatch):
+    from joseph_dal import verify
+
+    record = _build(tmp_path)
+    (tmp_path / "receipt.json").write_text(record.model_dump_json())
+    memo = verify._AdmissionMemo()
+
+    def read():
+        return verify._admit_receipt_file(tmp_path, "receipt.json", record, memo)
+
+    with verify._personal_sources({tmp_path: record}):
+        reader = read()
+        assert reader.read_bytes("part-0.parquet") == b"hello"
+        with pytest.raises(RevisionVerificationError, match="not in admitted revision"):
+            reader.read_bytes("receipt.json")
+        with (
+            verify._personal_sources({}),
+            pytest.raises(RevisionVerificationError, match="outside its verified slice"),
+        ):
+            reader.read_bytes("part-0.parquet")
+        assert reader.read_bytes("sub/part-1.parquet") == b"world!"
+        (tmp_path / "part-0.parquet").write_bytes(b"HELLO")
+        monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+        with pytest.raises(RevisionVerificationError):
+            read()
+        monkeypatch.delenv("JOSEPH_DAL_FULL_VERIFICATION")
+    with pytest.raises(RevisionVerificationError, match="outside its verified slice"):
+        reader.verify_file("part-0.parquet")
+    with pytest.raises(RevisionVerificationError):
+        read()

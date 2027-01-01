@@ -344,6 +344,10 @@ the catalog verifier do not require separate file walks. Reads, independent
 verification and final role checks still check file identities, including
 roles outside the request. Standalone layout discovery checks them too.
 
+Fixed snapshot bundles can reuse full role coverage when all current pins
+still cover the declared cells. This includes checking complete catalog clock
+keys. Every request retains its own scope, cutoff and roster checks.
+
 A completed verification also records every pinned file's size,
 timestamps, inode and resolved path in a cache record keyed by the pin,
 under the directory named by `JOSEPH_DAL_VERIFY_CACHE`, by default
@@ -375,6 +379,27 @@ A changed identity fails the read. Each consumer still verifies the requested
 receipts at its own cutoff, including membership and explicit empty rosters.
 Integrity checks for other bundle roles never authorize consumption. Returned
 rows and evidence are isolated from the cache.
+
+For a single user's trusted, immutable local data, set
+`JOSEPH_DAL_PERSONAL_RESEARCH=1` with a fixed manifest and `strict_local`.
+On the first verified read the host writes an atomic JSON record under
+`JOSEPH_DAL_VERIFY_CACHE/personal-v1`. Records bind the bundle digest, resolved
+root, snapshot pin, capability and schema. They contain coverage metadata
+including research catalog clocks, so keep the directory private.
+A matching record has no expiry. Later processes can reuse it without a file
+identity walk or another source integrity pass. Missing or unreadable records
+fall back to verification. A new bundle or snapshot version needs its own proof.
+The consumer still authorizes each catalog request at its actual cutoff.
+
+In-place edits may remain undetected indefinitely. Publish changed data under
+a new pin. Do not enable this mode on a shared or mutable lake. To check all
+files, set `JOSEPH_DAL_FULL_VERIFICATION=1`, which takes precedence. To return
+to ordinary checks, unset `JOSEPH_DAL_PERSONAL_RESEARCH` and start a new run.
+
+If the shared file also enables personal research, remove that setting or
+explicitly set the environment flag to `0` for an ordinary run. DAL resolves
+all three [verification settings](../../README.md) together. Each private
+verification directory has its own personal trust records.
 
 For a research catalog backfill, set the ISO timestamp in the request as
 `research_catalog_cutoff`, and pass the same pinned `AdmissionRequest` as the

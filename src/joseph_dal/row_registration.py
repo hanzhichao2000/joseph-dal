@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
@@ -49,7 +50,8 @@ from joseph_dal.row_store import (
     write_rows,
 )
 from joseph_dal.schemas import _row_policy
-from joseph_dal.verify import AdmittedRevision
+from joseph_dal.verify import AdmittedRevision, _full_verification, admit_receipt_file
+from joseph_dal.verify_cache import personal_namespace
 
 
 def _week() -> date:
@@ -492,6 +494,21 @@ def register_row_provider(
     empty_attestation = covered_empty
     policy = _row_policy(spec.capability_id)
 
+    from joseph_dal.lake_admission import LakeRows
+
+    # The registration fixes the snapshot pin, schema, transform and research cutoff.
+    # Remember only records compared against our own export by publish_revision.
+    snapshot = (
+        spec.evidence_type == "snapshot"
+        and type(spec.fetch) is LakeRows
+        and spec.transports == declared_transports == ("file",)
+        and spec.auth_source is None
+        and covered_empty is None
+    )
+    published: dict[
+        tuple[int, tuple[Path, str] | None, Path, frozenset[CoverageCell]], RevisionRecord
+    ] = {}
+
     class Provider:
         provider_id = spec.provider_id
         source = spec.source
@@ -757,7 +774,16 @@ def register_row_provider(
                 allow_nan=False,
             ).encode()
             destination = target_dir / hashlib.sha256(canonical).hexdigest()
-            publish_revision(
+            # The destination hashes the freshly fetched rows, evidence, fields and boundary.
+            key = None
+            if snapshot and not _full_verification():
+                key = os.getpid(), personal_namespace(), destination.absolute(), frozenset(gaps)
+                expected = published.get(key)
+                if expected is not None and destination.exists():
+                    admit_receipt_file(destination, "receipt.json", expected)
+                    yield destination
+                    return
+            record = publish_revision(
                 _Export(
                     spec,
                     schema_version,
@@ -774,6 +800,10 @@ def register_row_provider(
                 destination,
                 receipt_name="receipt.json",
             )
+            if key is not None:
+                if len(published) >= 128:
+                    published.clear()
+                published[key] = record
             yield destination
 
     module = ModuleType("row_provider_registration")

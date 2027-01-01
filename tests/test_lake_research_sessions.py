@@ -807,3 +807,118 @@ def test_oversized_catalog_scope_does_not_grant_row_access(tmp_path, monkeypatch
     again = LakeRows(root, pin, cutoff)(demand)
     assert again.catalog_evidence[cell]["receipt_sha256"] == "1" * 64
     assert again.rows[0]["field_known_at"]["symbol"] == cutoff
+
+
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_personal_research_restore_projects_original_catalog(tmp_path, monkeypatch, empty_first):
+    from joseph_dal import lake_snapshot, verify_cache
+    from joseph_dal.lake_admission import LakeRows
+
+    root, pin, clocks = research_snapshot(tmp_path, empty_first=empty_first)
+    monkeypatch.setenv("JOSEPH_DAL_PERSONAL_RESEARCH", "1")
+    monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(tmp_path / "cache"))
+    day = DAYS[0]
+    demand = frozenset({CoverageCell("future-contract-catalog", day, PRODUCT)})
+    cutoff = clocks[day]
+    with verify_cache.personal_replay("a" * 64):
+        lake_snapshot._verify_research_snapshot_scope(root, pin, populate_cache=True)
+        cold = LakeRows(root, pin, cutoff)(demand)
+        lake_snapshot._clear_snapshot_pure_cache()
+        monkeypatch.setattr(lake_snapshot, "_snapshot_identities", lambda *a: pytest.fail("rescan"))
+        with pytest.raises(ValueError, match="cutoff|late"):
+            LakeRows(root, pin, cutoff - timedelta(seconds=1))(demand)
+        restored = LakeRows(root, pin, cutoff)(demand)
+        assert repr(restored.rows) == repr(cold.rows)
+        assert restored.catalog_evidence == cold.catalog_evidence
+
+
+def test_research_catalog_parse_is_local_to_verified_bytes(tmp_path, monkeypatch):
+    from joseph_dal import row_store, verify
+    from joseph_dal.lake_admission import LakeRows
+
+    root, pin, clocks = research_snapshot(tmp_path)
+    cell = CoverageCell("future-contract-catalog", DAYS[0], PRODUCT)
+    cells = frozenset({cell})
+    cutoff = clocks[DAYS[0]]
+    fetch = LakeRows(root, pin, cutoff)
+    reads, parses = [], []
+    read = verify.AdmittedRevision.read_bytes
+    parse = row_store._parse_catalog_evidence
+
+    def counted_read(reader, path):
+        data = read(reader, path)
+        if path == row_store.CATALOG_MEMBERS_PATH:
+            reads.append(data)
+        return data
+
+    def counted_parse(reader, data):
+        parses.append(data)
+        return parse(reader, data)
+
+    monkeypatch.setattr(verify.AdmittedRevision, "read_bytes", counted_read)
+    monkeypatch.setattr(row_store, "_parse_catalog_evidence", counted_parse)
+    first = fetch(cells)
+    assert len(parses) == 1 < len(reads)
+    first.catalog_evidence[cell].clear()
+    reads.clear()
+    parses.clear()
+    assert fetch(cells).catalog_evidence[cell]["receipt_sha256"] == "1" * 64
+    assert len(parses) == 1 and len(reads) == 2
+    with pytest.raises(ValueError, match="late"):
+        LakeRows(root, pin, cutoff - timedelta(seconds=1))(cells)
+    assert len(parses) == 2
+    reads.clear()
+    parses.clear()
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+    assert fetch(cells).catalog_evidence[cell]["receipt_sha256"] == "1" * 64
+    assert parses == reads and len(parses) > 1
+
+
+def test_catalog_parse_rechecks_unselected_receipt_and_changed_bytes(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from joseph_dal import lake_snapshot, row_store, verify
+    from joseph_dal.lake_admission import LakeRows
+
+    root, pin, clocks = research_snapshot(tmp_path)
+    cell = CoverageCell("future-contract-catalog", DAYS[0], PRODUCT)
+    cells = frozenset({cell})
+    cutoff = clocks[DAYS[0]]
+    fetch = LakeRows(root, pin, cutoff)
+    assert fetch(cells).rows
+    entry = lake_snapshot._cached_snapshot(
+        lake_snapshot._capability_key(root, pin, cell.capability_id)
+    )
+    (receipt,) = entry.receipts
+    unchosen = replace(receipt, chosen=frozenset())
+    both = replace(entry, receipts=(receipt, unchosen))
+    calls = []
+    authorize = lake_snapshot._ResearchReceipt.authorize
+
+    def record(self, revision, requested, when):
+        calls.append(self)
+        return authorize(self, revision, requested, when)
+
+    monkeypatch.setattr(lake_snapshot._ResearchReceipt, "authorize", record)
+    with row_store._catalog_parse_scope():
+        evidence = {}
+        both.authorize(cells, cutoff, evidence)
+        assert calls == [receipt, unchosen]
+        assert evidence[cell]["receipt_sha256"] == "1" * 64
+        with pytest.raises(ValueError, match="late"):
+            replace(entry, receipts=(unchosen,)).authorize(cells, cutoff - timedelta(seconds=1), {})
+
+    read = verify.AdmittedRevision.read_bytes
+    seen = []
+
+    def changed(reader, path):
+        data = read(reader, path)
+        if path == row_store.CATALOG_MEMBERS_PATH:
+            seen.append(path)
+            if len(seen) == 2:
+                return b"{}"
+        return data
+
+    monkeypatch.setattr(verify.AdmittedRevision, "read_bytes", changed)
+    with pytest.raises(ValueError, match="source evidence"):
+        fetch(cells)

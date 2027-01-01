@@ -100,6 +100,7 @@ src/joseph_dal/_cache_index.py
 src/joseph_dal/_cache_store.py
 src/joseph_dal/_futures_market.py
 src/joseph_dal/_locks.py
+src/joseph_dal/_member_terms.py
 src/joseph_dal/_resolved_futures_context.py
 src/joseph_dal/_selection.py
 src/joseph_dal/admission.py

@@ -7,12 +7,13 @@ import os
 import re
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+from weakref import ReferenceType, ref
 
 from joseph_api import RevisionRecord
 
@@ -270,6 +271,10 @@ class _PreparedBundle:
     digest: str
     roots: tuple[Path, ...]
     plan: BundleManifestPlan
+    # One successful immutable subset comparison per role. Never retain a snapshot.
+    compared: dict[str, ReferenceType[frozenset[CoverageCell]]] = field(
+        default_factory=dict, compare=False, repr=False
+    )
 
 
 # One immutable snapshot-only plan. Never retain providers, requests, consumer
@@ -705,6 +710,69 @@ def require_research_terms_proof(
         raise AdmissionError("research bundle execution-terms requires explicit member proof")
 
 
+def _scope_hit(lake: Any) -> None:
+    # Only equality/subset checks in finish() follow. Do not copy an entire
+    # immutable role into a mutable set for every short request.
+    for cap, pin in lake.pins.items():
+        lake.seen[cap] = pin.scope
+
+
+def _covers_fixed_scope(
+    bundle: BundleManifestPlan, cap: str, pin: Any, available: frozenset[CoverageCell]
+) -> bool:
+    prepared = _prepared_bundle
+    role = bundle.roles[cap]
+    scope: frozenset[CoverageCell] = pin.scope
+    if (
+        prepared is None
+        or prepared.plan is not bundle
+        or prepared.pid != os.getpid()
+        or type(scope) is not frozenset
+        or type(available) is not frozenset
+        or role.covered is not scope
+        or role.lake_pin.root != pin.root
+        or role.lake_pin.digest != pin.digest
+    ):
+        return scope <= available
+    previous = prepared.compared.get(cap)
+    if previous is not None and previous() is available:
+        return True
+    if not scope <= available:
+        return False
+    prepared.compared[cap] = ref(available)
+    return True
+
+
+def _reuse_role_scopes(bundle: BundleManifestPlan, lake: Any) -> bool:
+    """Reuse full coverage only while every current snapshot still proves it."""
+    from joseph_dal.admission import AdmissionError
+    from joseph_dal.lake_snapshot import _cached_snapshot, _capability_key
+
+    if not lake.pins or lake.pins.keys() != bundle.roles.keys():
+        return False
+    for cap, pin in lake.pins.items():
+        role = bundle.roles[cap]
+        if role.kind != "snapshot" or role.covered != pin.scope:
+            return False
+        if not lake.seen.get(cap, set()) <= pin.scope:
+            raise AdmissionError(f"invalid lake snapshot {cap}: demand outside fixed scope")
+        key = _capability_key(pin.root.resolve(), pin.digest, cap)
+        try:
+            entry = _cached_snapshot(key)
+        except ValueError as exc:
+            raise AdmissionError(f"invalid lake snapshot {cap}: {exc}") from exc
+        if entry is None or not _covers_fixed_scope(bundle, cap, pin, entry.scope):
+            return False
+        if cap == "future-contract-catalog":
+            # The clocks mapping is mutable. Object identity does not prove coverage.
+            if not entry.receipts or entry.clocks.keys() != pin.scope:
+                return False
+        elif entry.receipts:
+            return False
+    _scope_hit(lake)
+    return True
+
+
 def verify_snapshot_role_scopes(
     request: Any, bundle: BundleManifestPlan, lake: Any, validated_sources: Any
 ) -> None:
@@ -716,6 +784,8 @@ def verify_snapshot_role_scopes(
         _verify_research_snapshot_scope,
     )
 
+    if _reuse_role_scopes(bundle, lake):
+        return
     for cap, pin in lake.pins.items():
         if frozenset(lake.seen.get(cap, ())) == pin.scope:
             continue

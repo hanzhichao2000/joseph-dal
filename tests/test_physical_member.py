@@ -587,3 +587,206 @@ def test_non_demand_catalog_snapshot_role_gets_direct_full_scope_read(tmp_path, 
     assert pin.scope == expected
     assert instances[0].seen[catalog] == expected
     assert catalog not in result.windows
+
+
+def _proved_terms_window(*, reverse=False, patch=None, duplicate=False):
+    from types import SimpleNamespace
+
+    from joseph_dal._member_terms import _ResearchTermsWindow
+    from joseph_dal.admission import AdmittedCandidate, PreflightResult, ScopedRevision
+    from joseph_dal.schemas import EXECUTION_TERMS
+
+    cap = "execution-terms"
+    cell = CoverageCell(cap, DAY, None)
+    scope = frozenset({cell})
+    late = STAMP + timedelta(hours=6)
+    observed = STAMP + timedelta(hours=3)
+    symbol = "CFFEX.IF2401"
+    demands = tuple(PhysicalMemberDemand(DAY, "CFFEX.IF", symbol, t) for t in (STAMP, late))
+    row = dict.fromkeys(EXECUTION_TERMS.fields, 0.12)
+    row.update(day=DAY, symbol=symbol, known_at=observed, effective_from=DAY, effective_to=DAY)
+    row.update(patch or {})
+
+    def events(*args, **kwargs):
+        yield cell, observed, dict(row, symbol="CFFEX.IF2403")
+        yield cell, observed, row
+        if duplicate:
+            yield cell, observed, row
+
+    revision = SimpleNamespace(_verify_files=lambda: None)
+    reader = SimpleNamespace(iter_events_scoped=events)
+    result = PreflightResult(
+        (ScopedRevision(revision, scope, reader),), [], {"revisions": [{}]}, frozenset()
+    )
+    return _ResearchTermsWindow(
+        cap,
+        scope,
+        (AdmittedCandidate("test", result),),
+        "revision",
+        context=AdmissionContext(instrument_kind="futures", cutoff=late),
+        members=demands[::-1] if reverse else demands,
+    )
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_member_terms_retain_source_clocks_and_first_cutoff(reverse):
+    window = _proved_terms_window(reverse=reverse)
+    with pytest.warns(UserWarning, match="research_execution_terms_clock_assumed"):
+        [(stamp, row)] = window.iter_events(cutoff=STAMP)
+    assert row["symbol"] == "CFFEX.IF2401"
+    assert stamp == row["known_at"] == STAMP + timedelta(hours=3)
+    assert row["rate"] == 0.12
+    stream = window.open_stream()
+    with pytest.warns(UserWarning, match="research_execution_terms_clock_assumed"):
+        assert stream.peek() == stamp
+    assert stream.next() == row and stream.peek() is None
+    with pytest.raises(AdmissionError, match="proof"):
+        list(window.events(cutoff=STAMP - timedelta(seconds=1)))
+    with pytest.raises(AdmissionError, match="outside window"):
+        list(window.events([CoverageCell("execution-terms", DAY + timedelta(days=1), None)]))
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"missing": ["rate"]},
+        {"_dal_missing": ["margin_rate_long"]},
+        {"rate": None},
+        {"effective_to": DAY - timedelta(days=1)},
+        {"effective_from": DAY + timedelta(days=1)},
+        {"rate": -0.5},
+        {"known_at": None},
+        {"availability": {"rate": STAMP}, "field_known_at": {"rate": STAMP + timedelta(minutes=1)}},
+    ],
+)
+def test_research_terms_do_not_hide_invalid_economics(patch):
+    with pytest.raises(ValueError):
+        list(_proved_terms_window(patch=patch).events())
+
+
+def test_research_terms_reject_ambiguous_schedule():
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match="ambiguous"):
+        list(_proved_terms_window(duplicate=True).events())
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_overnight_receipts_use_adjacent_proof_with_original_clocks(tmp_path, expired):
+    import json
+
+    from test_futures_schema import catalog_row, terms_row
+
+    from joseph_dal import role_from_preflight_manifest
+    from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.verify import admit_receipt_file
+
+    product, symbol = "CFFEX.IF", "CFFEX.IF2401"
+    prior = DAY - timedelta(days=1)
+    cutoff = STAMP - timedelta(hours=3)
+    recorded = STAMP + timedelta(days=10)
+    catalog, terms = "future-contract-catalog", "execution-terms"
+    roles, registrations = {}, {}
+    registry = default_registry()
+    cat_cells = frozenset(CoverageCell(catalog, d, product) for d in (prior, DAY))
+    term_cells = frozenset({CoverageCell(terms, DAY, None)})
+    clocks = {c: STAMP - (DAY - c.day) for c in cat_cells}
+    members = dict.fromkeys(cat_cells, (symbol,))
+    evidence = {
+        c: {
+            "source": "fixture",
+            "receipt_sha256": "a" * 64,
+            "contracts": members[c],
+            "fetched_at": recorded,
+            "availability_convention": "research-session",
+        }
+        for c in cat_cells
+    }
+
+    def fetch_catalog(cells):
+        rows = [
+            catalog_row()
+            | {
+                "day": c.day,
+                "known_at": clocks[c],
+                "timestamp": clocks[c],
+                "availability_basis": "assumed",
+                "availability_convention": "research-session",
+                "historical_known_at": None,
+                "fetched_at": recorded,
+                "maturity_date": prior if expired and c.day == prior else DAY,
+            }
+            for c in sorted(cells, key=lambda cell: cell.day)
+        ]
+        return RowFetchResult(
+            rows,
+            completeness=clocks,
+            catalog_members=members,
+            research_mode=True,
+            catalog_evidence=evidence,
+        )
+
+    def fetch_terms(cells):
+        return [terms_row() | {"day": DAY, "timestamp": recorded, "known_at": recorded}]
+
+    for cap, cells, fetch in (
+        (catalog, cat_cells, fetch_catalog),
+        (terms, term_cells, fetch_terms),
+    ):
+        schema = registry.for_capability(cap)
+        reg = register_row_provider(
+            RowProviderSpec(
+                "fixture-" + cap,
+                cap,
+                schema.fields,
+                schema.pit_fields,
+                lambda row, cap=cap: CoverageCell(cap, row["day"], row.get("product")),
+                fetch,
+            ),
+            registry=registry,
+            transports=("file",),
+        )
+        registrations[reg.provider_id] = reg
+        target = tmp_path / cap
+        target.mkdir()
+        root = next(reg.provider().acquire(cells, target_dir=target))
+        rev = admit_receipt_file(root, "receipt.json")
+        roles[cap] = role_from_preflight_manifest(
+            {
+                "status": "success",
+                "revisions": [
+                    {
+                        "root": str(root),
+                        "record": json.loads(rev.record.to_json()),
+                        "scope": _cells(cells),
+                    }
+                ],
+            }
+        )
+    ref = write_bundle_manifest(tmp_path / "research.json", roles)
+    demand = PhysicalMemberDemand(DAY, product, symbol, cutoff)
+    request = AdmissionRequest(
+        demands={terms: term_cells},
+        sources={cap: ["fixture-" + cap] for cap in roles},
+        providers=registrations,
+        work_dir=tmp_path / "read",
+        manifest=ref,
+        read_policy="strict_local",
+        context=AdmissionContext(instrument_kind="futures", cutoff=cutoff, previous_session=prior),
+        research_catalog_cutoff=cutoff,
+        physical_member_demands=(demand,),
+    )
+    with pytest.raises(AdmissionError, match="late research catalog"):
+        admit_capabilities(
+            replace(request, context=replace(request.context, previous_session=None))
+        )
+    if expired:
+        with pytest.raises(AdmissionError, match="membership interval"):
+            admit_capabilities(request)
+        return
+    with pytest.warns(UserWarning, match="research_execution_terms_clock_assumed"):
+        result = admit_capabilities(request)
+    proof = result.physical_member_proofs[(DAY, product, symbol, cutoff)]
+    assert proof.known_at == STAMP - timedelta(days=1) and proof.day == DAY
+    with pytest.warns(UserWarning, match="research_execution_terms_clock_assumed"):
+        [row] = result.events(terms)
+    assert row["known_at"] == recorded and row["margin_rate_long"] == 0.12

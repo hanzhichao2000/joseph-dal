@@ -12,14 +12,14 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
-from joseph_dal.verify import _full_verification
+from joseph_dal.verify import _full_verification, verification_scope, verification_settings
 
-_CACHE_ENV = "JOSEPH_DAL_VERIFY_CACHE"
-_DEFAULT_DIR = Path("~/.cache/joseph-dal/verify")
 _VERSION = 1
 FileIdentity = tuple[int, int, int, int, str]
 
@@ -31,7 +31,7 @@ class CachedVerification:
 
 
 def cache_dir() -> Path:
-    return Path(os.environ.get(_CACHE_ENV) or _DEFAULT_DIR).expanduser()
+    return verification_settings().cache_dir
 
 
 def _record_path(pin_digest: str) -> Path:
@@ -105,7 +105,10 @@ def save(
     }
     if minute_index is not None:
         payload["minute_index"] = minute_index.decode()
-    target = _record_path(pin_digest)
+    return _write(_record_path(pin_digest), payload)
+
+
+def _write(target: Path, payload: Mapping[str, object]) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
@@ -114,3 +117,27 @@ def save(
         os.fsync(temp.fileno())
     os.replace(temp.name, target)
     return target
+
+
+_PERSONAL: ContextVar[str | None] = ContextVar("personal_bundle", default=None)
+
+
+@contextmanager
+def personal_replay(digest: str | None) -> Iterator[None]:
+    """Only a fixed, strict-local admission can opt into personal snapshot trust."""
+    with verification_scope():
+        token = _PERSONAL.set(digest if verification_settings().personal else None)
+        try:
+            yield
+        finally:
+            _PERSONAL.reset(token)
+
+
+def personal_key() -> str | None:
+    return _PERSONAL.get() if verification_settings().personal else None
+
+
+def personal_namespace() -> tuple[Path, str] | None:
+    """An in-memory proof must not outlive a switch of private cache roots."""
+    digest = personal_key()
+    return (cache_dir(), digest) if digest else None
