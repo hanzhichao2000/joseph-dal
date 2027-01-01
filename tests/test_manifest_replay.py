@@ -701,11 +701,16 @@ def test_manifest_same_namespace_newer_cache_never_replaces_pin(tmp_path):
     new_id = admit_receipt_file(new_roots[0], "receipt.json").record.revision_id
     assert old_id != new_id
 
-    from joseph_dal import role_from_preflight_manifest, write_bundle_manifest
+    from joseph_dal import (
+        role_from_preflight_manifest,
+        validate_admission_config,
+        write_bundle_manifest,
+    )
 
     ref = write_bundle_manifest(
         tmp_path / "pin-old.json", {cap: role_from_preflight_manifest(res_old.manifest)}
     )
+    validate_admission_config(sources={cap: [provider_id]}, manifest=ref, cache_dir=cache_dir)
     # Direct non-manifest replay with same cache_dir picks cache (may be newer); manifest mode must not.
     res_manifest = admit_capabilities(
         AdmissionRequest(

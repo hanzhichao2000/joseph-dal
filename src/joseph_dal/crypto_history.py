@@ -1,0 +1,433 @@
+"""Lossless archive rows and coverage checks for qualified crypto history."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from functools import cache
+from hashlib import sha256
+from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any
+
+from joseph_dal.capability_ids import (
+    CRYPTO_MINUTE_IDS,
+    CRYPTO_PERPETUAL_FUNDING,
+    CRYPTO_PERPETUAL_INDEX_MINUTE,
+    CRYPTO_PERPETUAL_MARK_MINUTE,
+    CRYPTO_PERPETUAL_TRADE_MINUTE,
+    CRYPTO_SPOT_MINUTE,
+    CRYPTO_SPOT_TRADE,
+)
+from joseph_dal.coverage import CoverageCell
+from joseph_dal.row_provider import (
+    CryptoArchiveBinding,
+    Row,
+    RowProviderError,
+    RowProviderSpec,
+    iter_cells,
+)
+
+if TYPE_CHECKING:
+    from joseph_dal.batch import BatchProviderRegistration
+
+_RECORDS = {
+    CRYPTO_SPOT_MINUTE: ("SpotClosedMinute", "SPOT", None),
+    CRYPTO_SPOT_TRADE: ("TradeDelivery", "SPOT", None),
+    CRYPTO_PERPETUAL_TRADE_MINUTE: ("PerpetualPriceCandle", "LINEAR_PERP", "trade"),
+    CRYPTO_PERPETUAL_MARK_MINUTE: ("PerpetualPriceCandle", "LINEAR_PERP", "mark"),
+    CRYPTO_PERPETUAL_INDEX_MINUTE: ("PerpetualPriceCandle", "LINEAR_PERP", "index"),
+    CRYPTO_PERPETUAL_FUNDING: ("PublishedFundingRate", "LINEAR_PERP", None),
+}
+_MICROSECONDS_PER_MINUTE = 60_000_000
+_MINUTES_PER_DAY = 1440
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_RATE_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE]([+-]?[0-9]{1,3}))?")
+_MAX_RATE_TEXT_LENGTH = 128
+
+
+def _validate_funding_rate_text(cell: CoverageCell, evidence: Mapping[str, Any], rate: str) -> None:
+    original = evidence.get("source_rate_text")
+    match = (
+        _RATE_TEXT.fullmatch(original)
+        if isinstance(original, str) and len(original) <= _MAX_RATE_TEXT_LENGTH
+        else None
+    )
+    if match is None or abs(int(match.group(1) or 0)) > _MAX_RATE_TEXT_LENGTH:
+        raise RowProviderError(f"{cell}: invalid original funding rate text")
+    assert isinstance(original, str)
+    decimal = Decimal(original)
+    exponent = decimal.as_tuple().exponent
+    if not isinstance(exponent, int) or abs(exponent) > 200 or abs(decimal.adjusted()) > 200:
+        raise RowProviderError(f"{cell}: original funding rate text exceeds its expansion limit")
+    canonical = format(decimal, "f") if match.group(1) is not None else original
+    if len(canonical) > 256 or canonical != rate:
+        raise RowProviderError(f"{cell}: original funding rate text disagrees with the record")
+
+
+@cache
+def _api_model(name: str) -> Any:
+    # Crypto records are optional until the shared release pin includes them.
+    try:
+        return getattr(import_module("joseph_api"), name)
+    except AttributeError as exc:
+        raise RowProviderError("crypto history requires Joseph API crypto market records") from exc
+
+
+def _clock_and_symbol(capability_id: str, record: Any) -> tuple[Any, str]:
+    model, product, role = _RECORDS[capability_id]
+    if type(record) is not _api_model(model):
+        raise RowProviderError(f"{capability_id} requires {model}")
+    observation = record.trade if capability_id == CRYPTO_SPOT_TRADE else record
+    if observation.instrument.product != product or (role is not None and record.role != role):
+        raise RowProviderError(f"{capability_id} record has a different product or price role")
+    if record.source.locator.kind != "archive" or record.source.publication is not None:
+        raise RowProviderError(f"{capability_id} requires original archive evidence")
+    if capability_id in CRYPTO_MINUTE_IDS:
+        if record.interval.microseconds != _MICROSECONDS_PER_MINUTE:
+            raise RowProviderError(f"{capability_id} record requires a one-minute window")
+        clock = record.window.start
+    elif capability_id == CRYPTO_SPOT_TRADE:
+        clock = observation.trade_time
+    else:
+        clock = record.event_time
+    return clock, observation.instrument.symbol
+
+
+def encode_crypto_row(
+    capability_id: str, record: Any, *, evidence: Mapping[str, Any] | None = None
+) -> Row:
+    """Encode an API archive record as one DAL row without numeric projection."""
+    clock, symbol = _clock_and_symbol(capability_id, record)
+    stamp = clock.to_datetime()
+    return {
+        "day": stamp.date(),
+        "symbol": symbol,
+        "timestamp": stamp.isoformat(),
+        **({"interval": 1} if capability_id in CRYPTO_MINUTE_IDS else {}),
+        "record": record.model_dump_json(),
+        **({"evidence": dict(evidence)} if evidence is not None else {}),
+    }
+
+
+def decode_crypto_row(capability_id: str, row: Mapping[str, Any]) -> Any:
+    """Read the original API model from a verified DAL row."""
+    raw = row.get("record")
+    if not isinstance(raw, str):
+        raise RowProviderError(f"{capability_id} requires an API record encoded as JSON")
+    model, _, _ = _RECORDS[capability_id]
+    record_type = _api_model(model)
+    try:
+        record = record_type.model_validate_json(raw)
+    except ValueError:
+        raise RowProviderError(f"{capability_id}: invalid archive record") from None
+    clock, symbol = _clock_and_symbol(capability_id, record)
+    try:
+        stamp = datetime.fromisoformat(row["timestamp"])
+    except (KeyError, TypeError, ValueError):
+        raise RowProviderError(f"{capability_id} requires an explicit UTC timestamp") from None
+    if (
+        stamp != clock.to_datetime()
+        or row.get("day") != stamp.astimezone(UTC).date()
+        or row.get("symbol") != symbol
+    ):
+        raise RowProviderError(f"{capability_id} row key disagrees with the API record")
+    crypto_row_cell_key(capability_id, row)
+    return record
+
+
+def validate_crypto_cells(capability_id: str, cells: Iterable[CoverageCell]) -> None:
+    """Require a UTC day and a symbol qualified for the capability's product."""
+    _, product, _ = _RECORDS[capability_id]
+    route = rf"[A-Z0-9_]+\.{product}:[A-Z0-9_]+"
+    if product == "LINEAR_PERP":
+        route += r":[A-Z0-9_]+"
+    for cell in cells:
+        if cell.interval != (1 if capability_id in CRYPTO_MINUTE_IDS else None):
+            raise RowProviderError(f"{capability_id} has an unsupported interval: {cell}")
+        if (
+            cell.capability_id != capability_id
+            or type(cell.day) is not date
+            or not isinstance(cell.symbol, str)
+            or re.fullmatch(route, cell.symbol) is None
+        ):
+            raise RowProviderError(
+                f"{capability_id} requires a qualified product and UTC day: {cell}"
+            )
+
+
+def crypto_row_cell_key(capability_id: str, row: Mapping[str, Any]) -> CoverageCell:
+    """Form a coverage cell from a crypto archive row's explicit keys."""
+    cell = CoverageCell(capability_id, row.get("day"), row.get("symbol"), row.get("interval"))
+    validate_crypto_cells(capability_id, (cell,))
+    return cell
+
+
+def validate_crypto_cutoff(capability_id: str, row: Row, cutoff: datetime) -> None:
+    record = decode_crypto_row(capability_id, row)
+    elapsed = cutoff - _EPOCH
+    micros = (elapsed.days * 86400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds
+    boundary = _api_model("EpochTimestamp")(value=micros, unit="us")
+    visible = (
+        record.visible_trade_at(boundary) == record.trade
+        if capability_id == CRYPTO_SPOT_TRADE
+        else record.is_visible_at(boundary)
+    )
+    if not visible:
+        raise RowProviderError(f"{capability_id}: record or field unavailable by cutoff")
+
+
+@dataclass
+class _CellInventory:
+    archive: tuple[str, str, str, str, str] | None = None
+    last_locator: int = -1
+    last_clock: int | None = None
+    clock_inventory: tuple[int, ...] = ()
+    companion: str | None = None
+    count: int = 0
+
+
+def validate_crypto_history(
+    demand: frozenset[CoverageCell],
+    pairs: Iterable[tuple[CoverageCell, Mapping[str, Any]]],
+    *,
+    archive_binding: CryptoArchiveBinding | None = None,
+) -> dict[CoverageCell, _CellInventory]:
+    """Verify complete ordered cells and a single version of each archive partition."""
+    inventories = {cell: _CellInventory() for cell in demand}
+    archive_versions: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+    trade_ids = {
+        cell.symbol: set[str]() for cell in demand if cell.capability_id == CRYPTO_SPOT_TRADE
+    }
+    expected_archives = {}
+    if archive_binding is not None:
+        for cell in demand:
+            try:
+                partition = archive_binding.partition(cell)
+            except (TypeError, ValueError):
+                raise RowProviderError(
+                    f"{cell}: cannot resolve registered archive partition"
+                ) from None
+            if not isinstance(partition, str) or not partition.strip():
+                raise RowProviderError(f"{cell}: invalid registered archive partition")
+            expected_archives[cell] = (archive_binding.source, archive_binding.dataset, partition)
+    for cell, row in pairs:
+        if cell not in inventories:
+            raise RowProviderError(f"{cell}: crypto row outside requested coverage")
+        cap = cell.capability_id
+        record = decode_crypto_row(cap, row)
+        if crypto_row_cell_key(cap, row) != cell:
+            raise RowProviderError(f"{cell}: crypto row key disagrees with its coverage cell")
+        clock, symbol = _clock_and_symbol(cap, record)
+        micros = clock.microseconds
+        source = record.source
+        locator = source.locator
+        if (
+            archive_binding is not None
+            and (source.source, source.dataset, locator.partition) != expected_archives[cell]
+        ):
+            raise RowProviderError(f"{cell}: record disagrees with the registered archive binding")
+        archive = (
+            source.source,
+            source.dataset,
+            source.source_revision,
+            locator.partition,
+            locator.file_sha256,
+        )
+        entry = inventories[cell]
+        if entry.archive is None:
+            key = (source.source, source.dataset, symbol, locator.partition)
+            version = (source.source_revision, locator.file_sha256.lower())
+            if archive_versions.setdefault(key, version) != version:
+                raise RowProviderError(f"{cell}: multiple versions of one archive partition")
+        if (
+            (entry.archive is not None and archive != entry.archive)
+            or locator.row <= entry.last_locator
+            or (entry.last_clock is not None and micros < entry.last_clock)
+        ):
+            raise RowProviderError(
+                f"{cell}: mixed archive evidence or out-of-order row {locator.row}"
+            )
+        entry.archive = archive
+        entry.last_locator = locator.row
+        entry.last_clock = micros
+        evidence = row.get("evidence")
+        if cap in (CRYPTO_SPOT_MINUTE, CRYPTO_SPOT_TRADE):
+            companion = (
+                evidence.get("companion_source_revision") if isinstance(evidence, dict) else None
+            )
+            if (
+                not isinstance(companion, str)
+                or not _SHA256.fullmatch(companion)
+                or companion == locator.file_sha256.lower()
+                or (entry.companion is not None and entry.companion != companion)
+            ):
+                raise RowProviderError(f"{cell}: missing or conflicting paired archive digest")
+            entry.companion = companion
+        if cap in CRYPTO_MINUTE_IDS:
+            if micros % (_MINUTES_PER_DAY * _MICROSECONDS_PER_MINUTE) != (
+                entry.count * _MICROSECONDS_PER_MINUTE
+            ):
+                raise RowProviderError(
+                    f"{cell}: missing or duplicate UTC minute at {clock.to_datetime()}"
+                )
+        elif cap == CRYPTO_SPOT_TRADE:
+            # The economic key spans all days in this revision for the qualified product.
+            ids = trade_ids[record.trade.instrument.symbol]
+            trade_id = record.trade.trade_id
+            if trade_id in ids:
+                raise RowProviderError(f"{cell}: duplicate raw trade ID for the qualified product")
+            ids.add(trade_id)
+        else:
+            raw = evidence.get("event_times_us") if isinstance(evidence, dict) else None
+            if (
+                not isinstance(raw, list)
+                or not raw
+                or any(type(value) is not int for value in raw)
+                or raw != sorted(set(raw))
+            ):
+                raise RowProviderError(f"{cell}: funding requires an independent event inventory")
+            assert isinstance(evidence, dict)
+            _validate_funding_rate_text(cell, evidence, record.rate)
+            inventory = tuple(raw)
+            if (
+                (entry.clock_inventory and entry.clock_inventory != inventory)
+                or entry.count >= len(inventory)
+                or inventory[entry.count] != micros
+            ):
+                raise RowProviderError(
+                    f"{cell}: funding observations disagree with the event inventory"
+                )
+            entry.clock_inventory = inventory
+        entry.count += 1
+    for cell, entry in inventories.items():
+        expected = (
+            _MINUTES_PER_DAY
+            if cell.capability_id in CRYPTO_MINUTE_IDS
+            else len(entry.clock_inventory)
+            if cell.capability_id == CRYPTO_PERPETUAL_FUNDING
+            else entry.count
+        )
+        if entry.count == 0 or entry.count != expected:
+            raise RowProviderError(f"{cell}: incomplete archive coverage ({entry.count} rows)")
+    return inventories
+
+
+def acquire_crypto_spot_pair(
+    minute_registration: BatchProviderRegistration,
+    trade_registration: BatchProviderRegistration,
+    *,
+    minute_demand: Iterable[CoverageCell],
+    trade_demand: Iterable[CoverageCell],
+    target_dir: Path,
+) -> tuple[Path, Path]:
+    """Dispatch explicitly authorized spot cells and atomically publish both revisions."""
+    from joseph_dal.publish import _publish_no_replace, publish_revision
+    from joseph_dal.row_registration import _Export, validate_intervals
+    from joseph_dal.schemas import default_registry
+    from joseph_dal.verify import admit_receipt_file
+
+    minute = _spot_pair_spec(minute_registration, CRYPTO_SPOT_MINUTE)
+    trade = _spot_pair_spec(trade_registration, CRYPTO_SPOT_TRADE)
+    fetch_pair = minute.fetch_pair
+    if (
+        minute.provider_id == trade.provider_id
+        or fetch_pair is None
+        or fetch_pair is not trade.fetch_pair
+        or minute.pair_source_identity != trade.pair_source_identity
+    ):
+        raise RowProviderError("spot pair registrations must share a versioned source and callback")
+    minute_cells, trade_cells = frozenset(minute_demand), frozenset(trade_demand)
+    trade_by_scope = {(cell.day, cell.symbol): cell for cell in trade_cells}
+    if (
+        not minute_cells
+        or {(cell.day, cell.symbol) for cell in minute_cells} != trade_by_scope.keys()
+    ):
+        raise RowProviderError("spot pairing requires both explicit demands for the same UTC cells")
+    validate_intervals(minute, minute_cells)
+    validate_intervals(trade, trade_cells)
+
+    minute_rows, trade_rows = fetch_pair(minute_cells, trade_cells)
+    minute_pairs = _archive_pairs(minute, minute_cells, minute_rows)
+    trade_pairs = _archive_pairs(trade, trade_cells, trade_rows)
+    del minute_rows, trade_rows
+    minute_evidence = validate_crypto_history(
+        minute_cells, minute_pairs, archive_binding=minute.archive_binding
+    )
+    trade_evidence = validate_crypto_history(
+        trade_cells, trade_pairs, archive_binding=trade.archive_binding
+    )
+    for cell, bars in minute_evidence.items():
+        trades = trade_evidence[trade_by_scope[cell.day, cell.symbol]]
+        assert bars.archive is not None and trades.archive is not None
+        if (
+            bars.archive[0] != trades.archive[0]
+            or bars.companion != trades.archive[4].lower()
+            or trades.companion != bars.archive[4].lower()
+        ):
+            raise RowProviderError(f"{cell}: conflicting reciprocal spot archive digests")
+
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    schema = default_registry()
+    with TemporaryDirectory(prefix=".spot-pair-", dir=target_dir) as hidden:
+        stage = Path(hidden) / "revisions"
+        stage.mkdir()
+        records = []
+        for spec, pairs in ((minute, minute_pairs), (trade, trade_pairs)):
+            cap = spec.capability_id
+            descriptor = schema.for_capability(cap)
+            writer = _Export(
+                spec,
+                descriptor.schema_version,
+                pairs,
+                date.max,
+                descriptor.conditional_fields,
+                frozenset(),
+            )
+            records.append(
+                publish_revision(writer, cap, None, stage / cap, receipt_name="receipt.json")
+            )
+
+        identity = sha256("\n".join(record.to_json() for record in records).encode()).hexdigest()
+        destination = target_dir / identity
+        try:
+            _publish_no_replace(stage, destination)
+        except FileExistsError:
+            for record in records:
+                admit_receipt_file(destination / record.capability_id, "receipt.json", record)
+    return destination / CRYPTO_SPOT_MINUTE, destination / CRYPTO_SPOT_TRADE
+
+
+def _spot_pair_spec(registration: BatchProviderRegistration, capability_id: str) -> RowProviderSpec:
+    from joseph_dal.schemas import default_registry
+
+    spec = getattr(registration.provider, "row_spec", None)
+    declaration = registration.capabilities.get(capability_id)
+    if (
+        not isinstance(spec, RowProviderSpec)
+        or spec.capability_id != capability_id
+        or spec.provider_id != registration.provider_id
+        or declaration is None
+        or declaration.source != spec.source
+        or declaration.schema_version
+        != default_registry().for_capability(capability_id).schema_version
+        or "live" not in registration.transports
+        or "file" not in registration.transports
+        or getattr(registration.provider, "published_only", False)
+        or registration._transport_budget is not None
+    ):
+        raise RowProviderError(f"{capability_id} requires an acquisition-enabled row registration")
+    return spec
+
+
+def _archive_pairs(
+    spec: RowProviderSpec, cells: frozenset[CoverageCell], rows: Iterable[Row]
+) -> list[tuple[CoverageCell, Row]]:
+    requested = {cell: cell for cell in cells}
+    return [(requested.get(cell, cell), row) for cell, row in iter_cells(spec, rows)]

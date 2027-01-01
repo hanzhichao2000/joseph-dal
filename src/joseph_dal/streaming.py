@@ -156,6 +156,7 @@ class Stream(Generic[Revision, Event]):
         if not scope:
             return
         provider = self._provider if self._provider is not None else scoped.provider
+        from joseph_dal.row_provider import _observation_after_cutoff, _schema_clocked_fields
         from joseph_dal.row_registration import (
             _research_catalog_reader,
             is_research_catalog_provider,
@@ -183,12 +184,11 @@ class Stream(Generic[Revision, Event]):
                 if local_last is not None and timestamp < local_last:
                     raise ValueError("event time decreased")
                 local_last = timestamp
-                if self._cutoff is not None and timestamp > self._cutoff:
-                    continue
-                if self._cutoff is not None and isinstance(event, Mapping):
-                    from joseph_dal.row_provider import _schema_clocked_fields
-
-                    _schema_clocked_fields(self._capability, dict(event), self._cutoff)
+                if self._cutoff is not None:
+                    if _observation_after_cutoff(self._capability, timestamp, self._cutoff):
+                        continue
+                    if isinstance(event, Mapping):
+                        _schema_clocked_fields(self._capability, dict(event), self._cutoff)
                 if (
                     self._cutoff is not None
                     and isinstance(event, Mapping)

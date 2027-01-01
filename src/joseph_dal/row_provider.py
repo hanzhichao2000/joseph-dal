@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from math import isnan
 from types import MappingProxyType
 from typing import Any, Literal
@@ -18,6 +18,9 @@ from joseph_api import AuthDeclaration
 
 from joseph_dal.capability_ids import (
     CANONICAL_CAPABILITY_IDS,
+    CRYPTO_HISTORY_IDS,
+    CRYPTO_MINUTE_IDS,
+    CRYPTO_SPOT_PAIR_IDS,
     MINUTE_CAPABILITY_IDS,
     RETIRED_CAPABILITY_IDS,
     retired_capability_error,
@@ -41,6 +44,7 @@ class IntervalRule:
     legacy_implied_intervals: Mapping[str, int] = field(default_factory=dict)
     legacy_explicit_interval_ids: tuple[str, ...] = ()
     additional_intervals: tuple[int, ...] = ()
+    exact: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -92,7 +96,7 @@ class IntervalRule:
 
     def reject_undeclared(self, capability_id: str, intervals: Iterable[object]) -> None:
         """Reject intervals outside the framework and additional set when the rule lists any."""
-        if not self.additional_intervals or self.minute_interval is None:
+        if self.minute_interval is None or not (self.exact or self.additional_intervals):
             return
         declared = {self.minute_interval, *self.additional_intervals}
         bad = sorted({value for value in intervals if value not in declared}, key=str)
@@ -130,6 +134,8 @@ class IntervalRule:
                         f"capability {capability_id!r} requires an explicit positive minute "
                         f"interval, got {interval!r}"
                     )
+                if self.exact:
+                    self.reject_undeclared(capability_id, (interval,))
                 return interval
             if interval is not None:
                 raise ValueError(
@@ -334,6 +340,8 @@ class CapabilityPolicy:
     provider_flags: ProviderPolicyFlags = field(default_factory=ProviderPolicyFlags)
     policy_rules: tuple[PolicyRule, ...] = ()
     legacy_receipt_roles: Mapping[str, str] = field(default_factory=dict)
+    exact_archive_replay: bool = False
+    check_observation_clocks: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -715,6 +723,10 @@ class RowFetchResult:
 
 
 FetchRows = Callable[[frozenset[CoverageCell]], Iterable[Row] | RowFetchResult]
+FetchRowPair = Callable[
+    [frozenset[CoverageCell], frozenset[CoverageCell]],
+    tuple[Iterable[Row], Iterable[Row]],
+]
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
 
 
@@ -770,10 +782,23 @@ def _clocked_fields(row: Row, stamp: datetime, fields: Iterable[str]) -> Row:
     return {**row, "availability": effective}
 
 
+def _observation_after_cutoff(capability_id: str, timestamp: datetime, cutoff: datetime) -> bool:
+    """Cut off crypto bars at their exclusive end and other observations at their event time."""
+    if capability_id in CRYPTO_MINUTE_IDS:
+        return cutoff - timestamp < timedelta(minutes=1)
+    return timestamp > cutoff
+
+
 def _schema_clocked_fields(
     capability: str, row: Row, cutoff: datetime, *, index_context: bool = False
 ) -> None:
     """Validate schema-required clocks against the actual consumer cutoff."""
+    if capability in CRYPTO_HISTORY_IDS:
+        from joseph_dal.crypto_history import validate_crypto_cutoff
+
+        validate_crypto_cutoff(capability, row, cutoff)
+        return
+
     from joseph_dal.schemas import default_registry
 
     try:
@@ -972,6 +997,27 @@ class SchemaAdmission:
 
 
 @dataclass(frozen=True)
+class CryptoArchiveBinding:
+    """Declare the embedded source, dataset and partition expected for each archive cell."""
+
+    source: str
+    dataset: str
+    partition: Callable[[CoverageCell], str]
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.source, str)
+            or not self.source.strip()
+            or not isinstance(self.dataset, str)
+            or not self.dataset.strip()
+            or not callable(self.partition)
+        ):
+            raise RowProviderError(
+                "archive binding requires a source, dataset and partition resolver"
+            )
+
+
+@dataclass(frozen=True)
 class RowProviderSpec:
     """What a provider declares; DAL derives admission, packaging and reading from it."""
 
@@ -991,8 +1037,24 @@ class RowProviderSpec:
     supported_intervals: tuple[int, ...] = ()
     evidence_type: str = "receipt"
     evidence_ref: Mapping[str, Any] = field(default_factory=dict)
+    pair_source_identity: str | None = None
+    fetch_pair: FetchRowPair | None = None
+    archive_binding: CryptoArchiveBinding | None = None
 
     def __post_init__(self) -> None:
+        if (self.pair_source_identity is not None or self.fetch_pair is not None) and (
+            self.capability_id not in CRYPTO_SPOT_PAIR_IDS
+            or not isinstance(self.pair_source_identity, str)
+            or not self.pair_source_identity.strip()
+            or not callable(self.fetch_pair)
+        ):
+            raise RowProviderError(
+                "paired spot acquisition requires a versioned source and callback"
+            )
+        if self.archive_binding is not None and not isinstance(
+            self.archive_binding, CryptoArchiveBinding
+        ):
+            raise RowProviderError("archive binding must be a CryptoArchiveBinding")
         if self.evidence_type not in ("receipt", "snapshot"):
             raise RowProviderError(f"unsupported provider evidence_type {self.evidence_type!r}")
         if not isinstance(self.evidence_ref, Mapping) or any(
@@ -1140,6 +1202,19 @@ class SchemaRegistry:
         if not isinstance(spec.provider_id, str) or not spec.provider_id.strip():
             raise RowProviderError("row provider requires a non-empty provider_id")
         schema = self.for_capability(spec.capability_id)
+        if spec.capability_id in CRYPTO_HISTORY_IDS:
+            if spec.archive_binding is None:
+                raise RowProviderError(f"{owner} requires a registered archive binding")
+            required_intervals = (1,) if spec.capability_id in CRYPTO_MINUTE_IDS else ()
+            if (
+                spec.supported_intervals != required_intervals
+                or spec.fields != ("record",)
+                or not spec.cache_default
+                or "file" not in spec.transports
+            ):
+                raise RowProviderError(
+                    f"{owner} requires the crypto record field, declared intervals and file replay"
+                )
         _check_names(spec.fields, owner=owner, label="fields")
         reserved = RESERVED_ROW_KEYS & set(spec.fields)
         if reserved:

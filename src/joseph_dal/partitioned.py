@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
 
+from joseph_dal.capability_ids import CRYPTO_HISTORY_IDS
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.protocols import Window
@@ -618,10 +619,14 @@ def _iter_partition_rows(
         columns,
         None if pushdown is None else pushdown.cells,
     )
-    with revision._partition_rows_lock:
-        cached = revision._partition_rows.get(key)
-        if cached is not None:
-            revision._partition_rows.move_to_end(key)
+    # Archive event sequences can contain millions of rows in one cell.
+    keep_decoded_rows = revision.record.capability_id not in CRYPTO_HISTORY_IDS
+    cached = None
+    if keep_decoded_rows:
+        with revision._partition_rows_lock:
+            cached = revision._partition_rows.get(key)
+            if cached is not None:
+                revision._partition_rows.move_to_end(key)
     if cached is not None and wanted <= cached[0]:
         revision.verify_file(part.path)
         selected = sorted(
@@ -652,12 +657,6 @@ def _iter_partition_rows(
                     schema.empty_table().select(projection).filter(predicate)
                 except (pa.ArrowException, AttributeError, KeyError, TypeError, ValueError):
                     predicate = None
-            coverage_candidates = part.cells if pushdown is None else part.cells & pushdown.cells
-            covered = frozenset(
-                cell
-                for cell in coverage_candidates
-                if set(_row_groups(file, frozenset({cell}))) <= set(groups)
-            )
             rows: dict[CoverageCell, list[tuple[int, Any, dict[str, Any]]]] = {}
             # Rows carry no interval. Preserve ambiguity even for a subset request,
             # but reject it only when that coordinate is actually decoded.
@@ -686,17 +685,27 @@ def _iter_partition_rows(
                     stamp = stamps[i]
                     row = {name: values[i] for name, values in payload}
                     _DECODED_ROWS += 1
-                    rows.setdefault(cell, []).append((ordinal, stamp, row))
-                    ordinal += 1
+                    if keep_decoded_rows:
+                        rows.setdefault(cell, []).append((ordinal, stamp, row))
+                        ordinal += 1
                     if cell in cells:
                         if not isinstance(stamp, datetime):
                             raise ValueError("decoded row has no event timestamp")
                         yield cell, stamp, _isolate_payload(row)
-            with revision._partition_rows_lock:
-                revision._partition_rows[key] = (covered, rows)
-                revision._partition_rows.move_to_end(key)
-                while len(revision._partition_rows) > 4:
-                    revision._partition_rows.popitem(last=False)
+            if keep_decoded_rows:
+                coverage_candidates = (
+                    part.cells if pushdown is None else part.cells & pushdown.cells
+                )
+                covered = frozenset(
+                    cell
+                    for cell in coverage_candidates
+                    if set(_row_groups(file, frozenset({cell}))) <= set(groups)
+                )
+                with revision._partition_rows_lock:
+                    revision._partition_rows[key] = (covered, rows)
+                    revision._partition_rows.move_to_end(key)
+                    while len(revision._partition_rows) > 4:
+                        revision._partition_rows.popitem(last=False)
     except (pa.ArrowException, ValueError, OSError, KeyError) as exc:
         raise RevisionVerificationError(f"cannot decode partition {part.path!r}: {exc}") from exc
 

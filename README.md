@@ -7,7 +7,9 @@ live sources; trusted plugins and callbacks are not sandboxed or globally preven
 
 Quickstart is available in the public documentation repository.
 
-Providers ship as separate plugins (e.g. `dal-cnequity`).
+Providers ship as separate plugins (e.g. `dal-cnequity`). See the
+[crypto history contract](docs/provider-contracts/crypto-history.md) for lossless archive rows
+and pinned offline reads.
 
 The cnequity plugin also registers file-only `derived_daily_bars` and
 `experimental_execution_costs` providers. Both require independently supplied expected revision

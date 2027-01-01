@@ -74,6 +74,8 @@ from joseph_dal.row_provider import (
     CapabilityDescriptor,
     CapabilityDescriptorRegistry,
     ProviderPolicyFlags,
+    _observation_after_cutoff,
+    _schema_clocked_fields,
 )
 from joseph_dal.row_registration import _prepare_research_request, _research_catalog_provenance
 from joseph_dal.schemas import (
@@ -491,8 +493,6 @@ class AdmittedWindow:
             if cutoff is not None and stamp > cutoff:
                 continue
             if cutoff is not None and isinstance(row, Mapping):
-                from joseph_dal.row_provider import _schema_clocked_fields
-
                 _schema_clocked_fields(
                     self.capability_id,
                     dict(row),
@@ -513,13 +513,15 @@ class AdmittedWindow:
     ) -> None:
         if cutoff is None:
             return
-        from joseph_dal.row_provider import _schema_clocked_fields
         from joseph_dal.schemas import default_registry
         from joseph_dal.streaming import _decode_scoped
 
         schema = default_registry().for_capability(self.capability_id)
         index_context = self.context is not None and self.context.instrument_kind == "index"
-        if not schema.require_field_clocks and not (schema.index_field_clocks and index_context):
+        descriptor = default_capability_registry().descriptors_by_id.get(self.capability_id)
+        check_clocks = descriptor is not None and descriptor.policy.check_observation_clocks
+        clocked = schema.require_field_clocks or (schema.index_field_clocks and index_context)
+        if not (check_clocks or clocked):
             return
         if any(candidate.daily_views is not None for candidate in self.candidates):
             return
@@ -544,6 +546,9 @@ class AdmittedWindow:
                 )
             for cell, stamp, row in events:
                 if cell not in scope:
+                    continue
+                if check_clocks and _observation_after_cutoff(self.capability_id, stamp, cutoff):
+                    late.add(cell)
                     continue
                 if not isinstance(row, Mapping):
                     raise TypeError("point-in-time row must be a mapping")
@@ -586,8 +591,6 @@ class AdmittedWindow:
             while (stamp := stream.peek()) is not None:
                 row = stream.next()
                 if cutoff is not None and isinstance(row, Mapping):
-                    from joseph_dal.row_provider import _schema_clocked_fields
-
                     _schema_clocked_fields(
                         self.capability_id,
                         dict(row),
@@ -1083,8 +1086,7 @@ def _resolve_expected_record(
 ) -> RevisionRecord:
     if len(revisions) != 1:
         raise AdmissionError(
-            f"invalid expected record for capability {capability!r}: "
-            "expected record requires exactly one pinned revision"
+            f"expected record for capability {capability!r} requires exactly one pinned revision"
         )
     if base_dir is not None and not isinstance(base_dir, Path):
         raise AdmissionError(
@@ -1118,26 +1120,19 @@ def _resolve_expected_record(
             f"invalid expected record for capability {capability!r}: "
             f"cannot resolve pinned revision {root_path} ({exc})"
         ) from None
-    lexical = record_path.absolute()
-    if resolved.is_relative_to(root) or lexical.is_relative_to(root):
-        raise AdmissionError(
-            f"invalid expected record for capability {capability!r}: "
-            "expected record must be outside its revision"
+    receipt_names = {
+        getattr(providers[provider_id].provider, "receipt_name", "receipt.json")
+        for provider_id in provider_ids
+        if provider_id in providers
+    }
+    try:
+        m.check_expected_location(
+            record_path, resolved, root, (root / name for name in receipt_names or {"receipt.json"})
         )
-    for provider_id in provider_ids:
-        registration = providers.get(provider_id)
-        if registration is None:
-            continue
-        receipt_name = getattr(registration.provider, "receipt_name", "receipt.json")
-        receipt = root / receipt_name
-        try:
-            if receipt.exists() and resolved.samefile(receipt):
-                raise AdmissionError(
-                    f"invalid expected record for capability {capability!r}: "
-                    "expected record must be independent of the receipt"
-                )
-        except OSError:
-            pass
+    except (OSError, ValueError) as exc:
+        raise AdmissionError(
+            f"invalid expected record for capability {capability!r}: {exc}"
+        ) from None
     try:
         text = resolved.read_text(encoding="utf-8")
         return RevisionRecord.model_validate_json(text)
@@ -1907,10 +1902,10 @@ def validate_admission_config(
     lake_snapshots: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate new admission configuration boundaries before data access."""
+    registry = default_capability_registry(declared=declared)
     if manifest is not None:
         pins = (revisions, replay_manifests, lake_snapshots, expected_records)
-        check_manifest_pin(manifest, pins)
-    registry = default_capability_registry(declared=declared)
+        m.validate_bundle_cache_config(check_manifest_pin(manifest, pins), registry, cache_dir)
     authority_capability = registry.validate(authority_capability)
     source_map: dict[str, Sequence[str]] = {}
     for capability, provider_ids in (sources or {}).items():
@@ -1928,6 +1923,8 @@ def validate_admission_config(
             not isinstance(provider_id, str) or not provider_id.strip() for provider_id in ids
         ) or len(set(ids)) != len(ids):
             raise AdmissionError(f"capability {canonical!r} has invalid or duplicate provider IDs")
+        if registry.for_capability(canonical).policy.exact_archive_replay and len(ids) != 1:
+            raise AdmissionError(f"{canonical}: archive replay requires one registered source")
         source_map[canonical] = ids
     revision_map: dict[str, Any] = {}
     for capability, value in (revisions or {}).items():
@@ -1939,6 +1936,10 @@ def validate_admission_config(
     manifest_map: dict[str, Any] = {}
     for capability, value in (replay_manifests or {}).items():
         canonical = registry.validate(capability)
+        if not isinstance(value, (str, Path, Mapping)):
+            raise AdmissionError(
+                f"replay manifest for capability {canonical!r} must be a path or mapping"
+            )
         manifest_map[canonical] = value
     expected_map: dict[str, Any] = {}
     for capability, value in (expected_records or {}).items():
@@ -1952,18 +1953,14 @@ def validate_admission_config(
         raise AdmissionError(
             f"capability {conflict!r} appears in both revisions and replay manifests"
         )
-    for capability in expected_map:
-        if (
-            capability not in revision_map
-            or _config_path_count(
-                revision_map[capability], capability=capability, option="revision"
-            )
-            != 1
-        ):
-            raise AdmissionError(
-                f"expected record for capability {capability!r} requires exactly one "
-                "pinned revision"
-            )
+    for capability in revision_map.keys() | manifest_map.keys() | expected_map.keys():
+        revisions = revision_map.get(capability, ())
+        m.validate_expected_pin(
+            registry.for_capability(capability),
+            _config_path_count(revisions, capability=capability, option="revision"),
+            manifest_map.get(capability),
+            has_expected=capability in expected_map,
+        )
     market_pins = (revision_map.keys() | manifest_map.keys()) - {authority_capability}
     if authority_capability in manifest_map:
         raise AdmissionError(
@@ -2071,6 +2068,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             not isinstance(provider_id, str) or not provider_id.strip() for provider_id in ids
         ) or len(set(ids)) != len(ids):
             raise AdmissionError(f"capability {canonical!r} has invalid or duplicate provider IDs")
+        if registry.for_capability(canonical).policy.exact_archive_replay and len(ids) != 1:
+            raise AdmissionError(f"{canonical}: archive replay requires one registered source")
         for provider_id in ids:
             if provider_id not in request.providers:
                 raise AdmissionError(
@@ -2127,11 +2126,6 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         raise AdmissionError(
             f"capability {conflict!r} appears in both revisions and replay manifests"
         )
-    for capability in expected_raw:
-        if capability not in revision_paths or len(revision_paths[capability]) != 1:
-            raise AdmissionError(
-                f"expected record for capability {capability!r} requires exactly one pinned revision"
-            )
     authority_capability = _authority_capability_id()
     if authority_capability in manifest_raw:
         raise AdmissionError(
@@ -2319,18 +2313,27 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             ) from None
         manifest_maps[capability] = parsed
 
-    resolved_expected: dict[str, RevisionRecord] = {}
-    for capability, value in expected_raw.items():
+    resolved_expected = bundle.expected_records() if bundle is not None else {}
+    for capability in revision_paths.keys() | manifest_maps.keys() | expected_raw.keys():
+        roots = revision_paths.get(capability, ())
+        manifest_root = m.validate_expected_pin(
+            registry.for_capability(capability),
+            len(roots),
+            manifest_maps.get(capability),
+            has_expected=capability in expected_raw,
+        )
+        if capability not in expected_raw:
+            continue
         record = _resolve_expected_record(
             capability=capability,
-            path=value,
-            revisions=revision_paths[capability],
-            provider_ids=validated_sources[capability],
+            path=expected_raw[capability],
+            revisions=(manifest_root,) if manifest_root is not None else roots,
+            provider_ids=validated_sources.get(capability, ()),
             providers=request.providers,
             base_dir=request.base_dir,
         )
         _expected_identity_for_provider(
-            capability, record, validated_sources[capability], request.providers
+            capability, record, validated_sources.get(capability, ()), request.providers
         )
         resolved_expected[capability] = record
 
@@ -2570,6 +2573,8 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             provider_ids = matching
         requested = frozenset(cells)
         expected_record = resolved_expected.get(capability)
+        if descriptor.policy.exact_archive_replay and capability in lake.pins:
+            raise AdmissionError(f"{capability}: archive replay requires a revision receipt")
         pinned = capability in revision_paths
         manifest = (
             bundle.receipt_manifest(capability, requested)
@@ -2844,13 +2849,14 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 else descriptor.schema_version
             )
         )
+        schema = descriptor.schema
+        check_clocks = descriptor.policy.check_observation_clocks
         if (
             context.cutoff is not None
-            and descriptor.schema is not None
-            and (descriptor.schema.require_field_clocks or descriptor.schema.index_field_clocks)
+            and schema is not None
+            and (check_clocks or schema.require_field_clocks or schema.index_field_clocks)
         ):
             try:
-                from joseph_dal.row_provider import _schema_clocked_fields
                 from joseph_dal.streaming import _decode_scoped
 
                 visible = set()
@@ -2876,7 +2882,9 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                     for cell, stamp, row in events:
                         if cell not in requested:
                             continue
-                        if stamp > context.cutoff and daily_plan is not None:
+                        if (check_clocks or daily_plan is not None) and _observation_after_cutoff(
+                            capability, stamp, context.cutoff
+                        ):
                             late.add(cell)
                             continue
                         if not isinstance(row, Mapping):

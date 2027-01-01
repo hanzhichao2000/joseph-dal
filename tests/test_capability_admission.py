@@ -49,6 +49,7 @@ from joseph_dal import (
 )
 from joseph_dal._cache_store import mark_managed
 from joseph_dal.batch import _BatchSource, discover_batch_providers, select_preflight
+from joseph_dal.capability_ids import CRYPTO_HISTORY_IDS
 from joseph_dal.coverage import Coverage
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.legacy_adapter import LegacyAdapter, register_legacy_adapter
@@ -331,7 +332,7 @@ def test_every_canonical_capability_has_descriptor() -> None:
     schemas = {schema.capability_id: schema for schema in default_registry().schemas()}
     descriptors = capability_descriptors()
     assert {item.capability_id for item in descriptors} == set(schemas)
-    assert len(descriptors) == 15
+    assert len(descriptors) == 21
     for descriptor in descriptors:
         assert descriptor.schema is not None
         assert descriptor.schema.capability_id == descriptor.capability_id
@@ -362,7 +363,7 @@ def test_canonical_constant_exports_match_descriptor_registry() -> None:
         FUTURES_OPEN: "futures_open",
     }
     registry_ids = {descriptor.capability_id for descriptor in capability_descriptors()}
-    assert set(constants) == registry_ids
+    assert set(constants) == registry_ids - CRYPTO_HISTORY_IDS
     assert all(name == value for name, value in constants.items())
     assert validate_capability_keys({name: None for name in constants}, declared=[]) == tuple(
         constants

@@ -37,7 +37,7 @@ from joseph_dal.contract_binding import (
 )
 from joseph_dal.counters import CounterSink, source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell, coverage_gaps
-from joseph_dal.exceptions import DalHostError, RevisionVerificationError
+from joseph_dal.exceptions import ArchiveAcquisitionError, DalHostError, RevisionVerificationError
 from joseph_dal.futures_schema import safe_validation_reason
 from joseph_dal.journal import Cell, RequestJournal
 from joseph_dal.pit_availability import PitTally
@@ -848,6 +848,30 @@ def _preflight(
         exclusive_scopes=getattr(provider, "exclusive_scopes", False),
     )
 
+    from joseph_dal.schemas import default_capability_registry
+
+    descriptor = default_capability_registry().descriptors_by_id.get(spec.capability_id)
+    exact_archive = descriptor is not None and descriptor.policy.exact_archive_replay
+    exact_archive_cache = exact_archive and expected_record is not None
+    if exact_archive:
+        if row_spec is None or row_spec.capability_id != spec.capability_id:
+            raise ValueError(f"{spec.capability_id}: archive replay requires its own row provider")
+        fixed = bool(spec.revisions) or spec.manifest is not None
+        if fixed and spec.cache_dir is not None:
+            raise ValueError("archive replay cannot combine pinned revisions and automatic cache")
+        if (fixed or spec.read_policy == "strict_local") and expected_record is None:
+            raise ValueError(f"{spec.capability_id}: missing independent expected record")
+        if len(spec.revisions) > 1:
+            raise ValueError(f"{spec.capability_id}: archive replay requires exactly one revision")
+        if expected_record is not None:
+            if (
+                expected_record.capability_id,
+                expected_record.schema_version,
+                expected_record.source,
+            ) != (spec.capability_id, spec.schema_version, spec.source):
+                raise ValueError(f"{spec.capability_id}: expected record identity mismatch")
+            spec.on_gap = "reject"
+
     from joseph_dal.row_provider import SchemaVersionRefused
 
     current_record: RevisionRecord | None = None
@@ -968,6 +992,18 @@ def _preflight(
                 return function(*args)
             finally:
                 counters[key] += count[0]
+
+    def measure_coverage(revision: AdmittedRevision) -> Coverage:
+        try:
+            return cast(Coverage, measured("hash_bytes_coverage", spec.provider.coverage, revision))
+        except (ArchiveAcquisitionError, DalHostError) as error:
+            if not isinstance(error, ArchiveAcquisitionError) and not isinstance(
+                error.__cause__, ArchiveAcquisitionError
+            ):
+                raise
+            failure = ValueError("provider failed coverage check (unverified archive error)")
+        # Unlike dispatch, coverage cannot attest an acquisition cell or partition.
+        raise failure
 
     def admit(
         root: Path, name: str, pin: RevisionRecord | None = None, *, reuse: bool = False
@@ -1212,6 +1248,8 @@ def _preflight(
             spec.manifest.get("status") != "success" or not isinstance(replay_rows, list)
         ):
             raise ValueError("invalid replay manifest")
+        if exact_archive and replay_rows is not None and len(replay_rows) != 1:
+            raise ValueError(f"{spec.capability_id}: archive replay requires exactly one revision")
         inputs: list[dict[str, Any]] = (
             replay_rows if replay_rows is not None else [{"root": str(p)} for p in spec.revisions]
         )
@@ -1275,13 +1313,14 @@ def _preflight(
         if (
             spec.cache_dir is not None
             and spec.read_policy == "local_first"
+            and (not exact_archive or exact_archive_cache)
             and replay_rows is None
             and not spec.revisions
         ):
             from datetime import date
 
             published_only = getattr(spec.provider, "published_only", False) is True
-            if not published_only:
+            if not (published_only or exact_archive_cache):
                 authority = getattr(spec.provider, "closed_week_before", None)
                 boundary = authority() if authority is not None else None
                 if type(boundary) is not date:
@@ -1326,9 +1365,7 @@ def _preflight(
                                 )
                             )
                             return None
-                        candidate_coverage = measured(
-                            "hash_bytes_coverage", spec.provider.coverage, candidate
-                        )
+                        candidate_coverage = measure_coverage(candidate)
                         if (candidate_coverage.source, candidate_coverage.schema_version) != (
                             spec.source,
                             candidate.record.schema_version,
@@ -1416,15 +1453,19 @@ def _preflight(
                     if root not in loaded and load_candidate(root) is None:
                         continue
                     candidate, cells = loaded[root]
-                    if published_only:
-                        authority = getattr(spec.provider, "closed_week_before_for_revision", None)
-                        boundary = authority(candidate) if callable(authority) else None
-                        if type(boundary) is not date:
-                            raise ValueError("reliable closed week boundary required")
-                    assert boundary is not None
-                    eligible = frozenset(
-                        c for c in cells & requested if c.day is not None and c.day < boundary
-                    )
+                    eligible = cells & requested
+                    if not exact_archive_cache:
+                        if published_only:
+                            authority = getattr(
+                                spec.provider, "closed_week_before_for_revision", None
+                            )
+                            boundary = authority(candidate) if callable(authority) else None
+                            if type(boundary) is not date:
+                                raise ValueError("reliable closed week boundary required")
+                        assert boundary is not None
+                        eligible = frozenset(
+                            c for c in eligible if c.day is not None and c.day < boundary
+                        )
                     # A single revision cannot be assembled from a retained
                     # fragment and a second acquisition. For a full request,
                     # reacquire it as a unit if only some dates are closed.
@@ -1492,7 +1533,7 @@ def _preflight(
                         root=root,
                     ),
                 )
-            value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
+            value = measure_coverage(reader)
             if (value.source, value.schema_version) != (spec.source, record.schema_version) or any(
                 cell.capability_id != spec.capability_id for cell in value.cells
             ):
@@ -1552,6 +1593,7 @@ def _preflight(
             remaining
             and (not allow_partial or dispatch_partial)
             and spec.read_policy != "strict_local"
+            and (not exact_archive or not explicit_pin)
             and spec.on_gap == "dispatch"
         )
         manifest["gap_plan"] = _gap_plan(requested, remaining, dispatch_initial)
@@ -1602,7 +1644,7 @@ def _preflight(
                                         root=root,
                                     ),
                                 )
-                            value = measured("hash_bytes_coverage", spec.provider.coverage, reader)
+                            value = measure_coverage(reader)
                             if (
                                 value.source,
                                 value.schema_version,
@@ -1646,6 +1688,8 @@ def _preflight(
 
                 if (
                     field_schema is not None
+                    # Archive coverage already validates the complete row inventory.
+                    and not exact_archive
                     and not dispatch_partial
                     and (
                         row_spec_fields is not None
@@ -1824,9 +1868,7 @@ def _preflight(
                                             root=root,
                                         ),
                                     )
-                                value = measured(
-                                    "hash_bytes_coverage", spec.provider.coverage, reader
-                                )
+                                value = measure_coverage(reader)
                                 if (
                                     value.source,
                                     value.schema_version,
@@ -2128,9 +2170,16 @@ def _preflight(
         try:
             manifest["error"] = type(exc).__name__
             if isinstance(exc, DalHostError) and exc.__cause__ is not None:
-                reason = safe_validation_reason(exc.__cause__)
+                cause = exc.__cause__
+                reason = safe_validation_reason(cause)
                 if reason is not None:
                     manifest["error_reason"] = reason
+                if type(cause) is ArchiveAcquisitionError:
+                    manifest["archive_failure"] = {
+                        "code": cause.code,
+                        "cell": _cells((cause.cell,))[0],
+                        "partition": cause.partition,
+                    }
             manifest["gaps"] = _cells(remaining)
             if isinstance(exc, GapError):
                 exc.gaps = frozenset(remaining)

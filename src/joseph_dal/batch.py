@@ -40,6 +40,7 @@ from joseph_dal.contract_binding import ContractBinding, contract_binding_scope
 from joseph_dal.counters import source_counter_scope
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import (
+    ArchiveAcquisitionError,
     DalHostError,
     LiveTransportRefused,
     ProviderDiscoveryError,
@@ -886,12 +887,14 @@ class _BatchSource:
             )
         observer = _acquisition_observer.get()
         existing = {entry.name for entry in self.target_dir.iterdir()} if observer else set()
+        failure: DalHostError | None = None
         try:
             roots = tuple(acquire(request, target_dir=self.target_dir))
         except (GapError, UnsupportedDemand):
             raise
         except Exception as exc:  # noqa: BLE001
-            failure = self._failed("acquisition", exc)
+            failure = self._failed("acquisition", exc, demand=demand)
+        if failure is not None:
             raise failure from failure.__cause__
         _check_cache_namespace(self.target_dir)
         namespace = self.target_dir.resolve()
@@ -911,13 +914,42 @@ class _BatchSource:
                     observer(reader.record, datetime.now(UTC))
         yield from sorted(self.target_dir / root.name for root in roots)
 
-    def _failed(self, operation: str, error: Exception) -> DalHostError:
-        failure = DalHostError(
-            f"provider {self.registration.provider_id!r} failed {operation} ({type(error).__name__})"
-        )
-        reason = safe_validation_reason(error)
-        if reason is not None:
+    def _failed(
+        self,
+        operation: str,
+        error: Exception,
+        *,
+        demand: frozenset[CoverageCell] = frozenset(),
+    ) -> DalHostError:
+        spec = getattr(self.registration.provider, "row_spec", None)
+        binding = spec.archive_binding if isinstance(spec, RowProviderSpec) else None
+        kind = type(error).__name__
+        safe: Exception | None = None
+        if isinstance(error, ArchiveAcquisitionError) or (
+            binding is not None and operation == "acquisition"
+        ):
+            kind = (
+                "ArchiveAcquisitionError"
+                if isinstance(error, ArchiveAcquisitionError)
+                else "provider error"
+            )
+            if (
+                operation == "acquisition"
+                and binding is not None
+                and isinstance(error, ArchiveAcquisitionError)
+            ):
+                try:
+                    cell = error.cell
+                    if type(cell) is CoverageCell and cell in demand:
+                        safe = ArchiveAcquisitionError(error.code, cell, binding.partition(cell))
+                except Exception:  # noqa: BLE001 - the diagnostic is optional and must stay bounded
+                    safe = None
+        elif (reason := safe_validation_reason(error)) is not None:
             safe = RowProviderError(reason)
+        failure = DalHostError(
+            f"provider {self.registration.provider_id!r} failed {operation} ({kind})"
+        )
+        if safe is not None:
             failure = DalHostError(f"{failure}: {safe}")
             failure.__cause__ = safe
         return failure
@@ -977,6 +1009,15 @@ def select_preflight(
     policies = {
         pid: resolve_cache_policy(providers[pid], provider_settings) for pid in provider_ids
     }
+    from joseph_dal.schemas import default_capability_registry
+
+    capability = next(iter(capabilities))
+    registry = default_capability_registry()
+    exact_archive_replay = (
+        capability in registry and registry.for_capability(capability).policy.exact_archive_replay
+    )
+    if exact_archive_replay and (len(provider_ids) != 1 or not policies[provider_ids[0]].effective):
+        raise ValueError("crypto history requires one row provider with revision storage")
     for provider_id, policy in policies.items():
         if providers[provider_id].memory_batch and policy.effective:
             raise ProviderDiscoveryError(
@@ -1006,7 +1047,6 @@ def select_preflight(
     else:
         cache_dir = resolve_cache_root(cache_dir)
 
-    capability = next(iter(capabilities))
     replacement = CANONICAL_CAPABILITY_IDS.get(capability, capability)
     if replacement != capability:
         raise ValueError(f"retired capability {capability!r}; use {replacement!r}")
@@ -1168,7 +1208,10 @@ def select_preflight(
                 else "dispatch",
                 maintain=maintain,
             )
-            source._check_offline_methods(cached=provider_cache is not None)
+            source._check_offline_methods(
+                cached=provider_cache is not None
+                and not (exact_archive_replay and expected_record is not None)
+            )
             spec = SourceSpec(source, revisions=revisions, manifest=manifest)
             try:
                 result = (

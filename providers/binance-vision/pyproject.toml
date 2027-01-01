@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "joseph-dal-binance-vision"
+version = "0.1.0"
+description = "Verified public historical archive provider for Joseph DAL"
+requires-python = ">=3.11"
+dependencies = ["joseph-dal", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.3"]
+
+[project.entry-points."joseph_dal.providers"]
+binance-vision-spot-minute = "joseph_dal_binance_vision:spot_minute"
+binance-vision-spot-trades = "joseph_dal_binance_vision:spot_trades"
+binance-vision-perpetual-trade-minute = "joseph_dal_binance_vision:perpetual_trade"
+binance-vision-perpetual-mark-minute = "joseph_dal_binance_vision:perpetual_mark"
+binance-vision-perpetual-index-minute = "joseph_dal_binance_vision:perpetual_index"
+binance-vision-perpetual-funding = "joseph_dal_binance_vision:perpetual_funding"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv.sources]
+joseph-dal = { workspace = true }

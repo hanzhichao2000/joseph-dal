@@ -13,6 +13,7 @@ import json
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack
 from datetime import UTC, date, datetime, time
 from importlib import import_module
 from pathlib import Path
@@ -20,7 +21,7 @@ from typing import Any
 
 from joseph_api import RevisionFile, RevisionRecord
 
-from joseph_dal.capability_ids import MINUTE_CAPABILITY_IDS
+from joseph_dal.capability_ids import CRYPTO_HISTORY_IDS, MINUTE_CAPABILITY_IDS
 from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
 from joseph_dal.partitioned import (
     Partition,
@@ -54,6 +55,7 @@ ROW_FORMAT_PATH = "row-format.json"
 ROW_METADATA_COLUMN = "_dal_metadata"
 ROW_MISSING_COLUMN = "_dal_missing"
 FIELDS_PATH = "row-fields.json"
+PAIR_SOURCE_PATH = "pair-source.json"
 # Written only when a catalog revision carries completeness evidence, so other revision ids hold.
 COMPLETENESS_PATH = "catalog-completeness.json"
 CATALOG_MEMBERS_PATH = "catalog-members.json"
@@ -284,69 +286,88 @@ def write_rows(
                     f"inconsistent or unsupported value types: {exc}"
                 ) from exc
 
-        columns: dict[str, Any] = {
-            "symbol": column("symbol", [cell.symbol for cell, _ in entries], pa.string()),
-            "day": column("day", [_cell_day(cell) for cell, _ in entries], pa.date32()),
-            "timestamp": column(
-                "timestamp",
-                [_timestamp(cell, row) for cell, row in entries],
-                pa.timestamp("us", tz="UTC"),
-            ),
-            "known_at": column("known_at", [row.get("known_at") for _, row in entries]),
-        }
-        columns[ROW_METADATA_COLUMN] = column(
-            ROW_METADATA_COLUMN,
-            [
-                json.dumps(
-                    _pack(
-                        {
-                            k: v
-                            for k, v in row.items()
-                            if k not in (*spec.fields, "day", "known_at", MISSING_KEY)
-                            and (k != "symbol" or v != cell.symbol)
-                        }
-                    ),
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    allow_nan=False,
-                )
-                for cell, row in entries
-            ],
-            pa.string(),
-        )
-        columns[ROW_MISSING_COLUMN] = column(
-            ROW_MISSING_COLUMN,
-            [
-                json.dumps(
-                    check_missing(
-                        spec,
-                        cell,
-                        row,
-                        conditional_fields=conditional_fields,
-                        research_membership=cell in (catalog_members or {}),
-                    ),
-                    separators=(",", ":"),
-                )
-                for cell, row in entries
-            ],
-            pa.string(),
-        )
-        for name in spec.fields:
-            values = [row.get(name) for _, row in entries]
-            if name in encoded_fields:
-                values = [
-                    json.dumps(_pack(value), sort_keys=True, separators=(",", ":"), allow_nan=False)
-                    if value is not None
-                    else None
-                    for value in values
-                ]
-                columns[name] = column(name, values, pa.string())
-            else:
-                columns[name] = column(name, values)
-        table = pa.table(columns)
         target = out_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(table, target, compression="zstd")
+        crypto = spec.capability_id in CRYPTO_HISTORY_IDS
+        batch_size = 32_768 if crypto else max(1, len(entries))
+        with ExitStack() as writers:
+            writer = None
+            for start in range(0, max(1, len(entries)), batch_size):
+                batch = entries[start : start + batch_size]
+                columns: dict[str, Any] = {
+                    "symbol": column("symbol", [cell.symbol for cell, _ in batch], pa.string()),
+                    "day": column("day", [_cell_day(cell) for cell, _ in batch], pa.date32()),
+                    "timestamp": column(
+                        "timestamp",
+                        [_timestamp(cell, row) for cell, row in batch],
+                        pa.timestamp("us", tz="UTC"),
+                    ),
+                    "known_at": column("known_at", [row.get("known_at") for _, row in batch]),
+                }
+                columns[ROW_METADATA_COLUMN] = column(
+                    ROW_METADATA_COLUMN,
+                    [
+                        json.dumps(
+                            _pack(
+                                {
+                                    k: v
+                                    for k, v in row.items()
+                                    if k not in (*spec.fields, "day", "known_at", MISSING_KEY)
+                                    and (k != "symbol" or v != cell.symbol)
+                                }
+                            ),
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        )
+                        for cell, row in batch
+                    ],
+                    pa.string(),
+                )
+                columns[ROW_MISSING_COLUMN] = column(
+                    ROW_MISSING_COLUMN,
+                    [
+                        json.dumps(
+                            check_missing(
+                                spec,
+                                cell,
+                                row,
+                                conditional_fields=conditional_fields,
+                                research_membership=cell in (catalog_members or {}),
+                            ),
+                            separators=(",", ":"),
+                        )
+                        for cell, row in batch
+                    ],
+                    pa.string(),
+                )
+                for name in spec.fields:
+                    values = [row.get(name) for _, row in batch]
+                    if name in encoded_fields:
+                        values = [
+                            json.dumps(
+                                _pack(value), sort_keys=True, separators=(",", ":"), allow_nan=False
+                            )
+                            if value is not None
+                            else None
+                            for value in values
+                        ]
+                        columns[name] = column(name, values, pa.string())
+                    else:
+                        # One month partition can exceed the 32-bit string offset with raw trades.
+                        record_type = (
+                            pa.large_string() if spec.capability_id in CRYPTO_HISTORY_IDS else None
+                        )
+                        columns[name] = column(name, values, record_type)
+                table = pa.table(columns)
+                if crypto:
+                    if writer is None:
+                        writer = writers.enter_context(
+                            pq.ParquetWriter(target, table.schema, compression="zstd")
+                        )
+                    writer.write_table(table)
+                else:
+                    pq.write_table(table, target, compression="zstd")
         data = target.read_bytes()
         files.append(RevisionFile(path=path, size=len(data), digest=_digest(data)))
         month_empty = {cell for cell in empty_cells if _partition_path(_cell_day(cell)) == path}
@@ -443,6 +464,13 @@ def write_rows(
             RevisionFile(path=CATALOG_MEMBERS_PATH, size=len(payload), digest=_digest(payload))
         )
         auxiliary.append(CATALOG_MEMBERS_PATH)
+    if spec.pair_source_identity is not None:
+        data = json.dumps(
+            {"source_identity": spec.pair_source_identity}, separators=(",", ":")
+        ).encode()
+        (out_dir / PAIR_SOURCE_PATH).write_bytes(data)
+        files.append(RevisionFile(path=PAIR_SOURCE_PATH, size=len(data), digest=_digest(data)))
+        auxiliary.append(PAIR_SOURCE_PATH)
     manifest = json.dumps(
         {
             "format_version": _FORMAT_VERSION,

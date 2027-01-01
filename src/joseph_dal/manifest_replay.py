@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from hashlib import sha256
@@ -13,14 +14,18 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from joseph_api import RevisionRecord
+
 from joseph_dal.batch import select_preflight
 from joseph_dal.contract_binding import ContractBinding, ManifestRef, contract_binding_scope
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import GapError, PreflightResult, _cells
+from joseph_dal.schemas import default_capability_registry
 from joseph_dal.verify import admit_receipt_file
 
 if TYPE_CHECKING:
+    from joseph_dal.row_provider import CapabilityDescriptor, CapabilityDescriptorRegistry
     from joseph_dal.streaming import Stream
 
 _REQUIRED_REF_KEYS = ("root", "revision_id", "content_digest", "scope")
@@ -42,15 +47,26 @@ def role_from_preflight_manifest(manifest: Mapping[str, Any] | str | Path) -> di
     refs = []
     for item in doc["revisions"]:
         record = item["record"]
-        refs.append(
-            {
-                "root": item["root"],
-                "revision_id": record["revision_id"],
-                "content_digest": record["content_digest"],
-                "scope": item["scope"],
-            }
+        descriptor = default_capability_registry().descriptors_by_id.get(
+            record.get("capability_id")
         )
+        expected = record if descriptor and descriptor.policy.exact_archive_replay else None
+        refs.append(_receipt_reference(item["root"], record, item["scope"], expected))
     return {"revisions": refs}
+
+
+def _receipt_reference(
+    root: str, record: Mapping[str, Any], scope: Any, expected: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    ref = {
+        "root": root,
+        "revision_id": record["revision_id"],
+        "content_digest": record["content_digest"],
+        "scope": scope,
+    }
+    if expected is not None:
+        ref["record"] = deepcopy(dict(expected))
+    return ref
 
 
 def write_bundle_manifest(path: str | Path, roles: Mapping[str, Any]) -> ManifestRef:
@@ -144,16 +160,12 @@ class BundleRole:
     kind: str = "receipt"
     lake_pin: Any = None
     research_catalog: bool = False
+    expected_record: RevisionRecord | None = None
 
     def receipt_entry(self) -> dict[str, Any]:
         return {
             "revisions": [
-                {
-                    "root": root,
-                    "revision_id": rec["revision_id"],
-                    "content_digest": rec["content_digest"],
-                    "scope": _cells(scope),
-                }
+                _receipt_reference(root, rec, _cells(scope), rec if self.expected_record else None)
                 for root, rec, scope in self.entries
             ]
         }
@@ -191,6 +203,13 @@ class BundleRole:
 class BundleManifestPlan:
     roles: Mapping[str, BundleRole]
 
+    def expected_records(self) -> dict[str, RevisionRecord]:
+        return {
+            capability: role.expected_record
+            for capability, role in self.roles.items()
+            if role.expected_record is not None
+        }
+
     def receipt_manifest(
         self, capability: str, requested: frozenset[CoverageCell]
     ) -> Mapping[str, Any] | None:
@@ -200,6 +219,58 @@ class BundleManifestPlan:
         if role is None:
             raise AdmissionError(f"manifest has no fixed role for capability {capability!r}")
         return role.preflight_manifest(requested) if role.kind == "receipt" else None
+
+
+def validate_expected_pin(
+    descriptor: CapabilityDescriptor,
+    revision_count: int,
+    manifest: Any,
+    *,
+    has_expected: bool,
+) -> Path | None:
+    """Validate the pin shape and return its root when supplied as a parsed manifest."""
+    from joseph_dal.admission import AdmissionError
+
+    capability = descriptor.capability_id
+    exact_archive = descriptor.policy.exact_archive_replay
+    if not has_expected:
+        if exact_archive and (revision_count or manifest is not None):
+            raise AdmissionError(f"{capability}: missing independent expected record")
+        return None
+    if revision_count == 1:
+        return None
+    if exact_archive and not revision_count:
+        # Configuration paths are parsed by runtime admission, with its base directory.
+        if isinstance(manifest, (str, Path)):
+            return None
+        if isinstance(manifest, Mapping):
+            rows = manifest.get("revisions")
+            if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], Mapping):
+                root = rows[0].get("root")
+                if isinstance(root, str) and root.strip():
+                    return Path(root)
+    raise AdmissionError(
+        f"expected record for capability {capability!r} requires exactly one pinned revision"
+    )
+
+
+def check_expected_location(
+    path: Path, resolved: Path, root: Path, receipts: Iterable[Path]
+) -> None:
+    """Reject expectations stored in the revision or aliasing its receipt."""
+    if (
+        path.absolute().is_relative_to(root)
+        or resolved.is_relative_to(root)
+        or (path.parent.resolve() / path.name).is_relative_to(root)
+    ):
+        raise ValueError("expected record must be outside its revision")
+    for receipt in receipts:
+        try:
+            aliases_receipt = resolved.samefile(receipt)
+        except FileNotFoundError:
+            continue
+        if aliases_receipt:
+            raise ValueError("expected record must be independent of the receipt")
 
 
 @dataclass(frozen=True)
@@ -260,6 +331,60 @@ def _check_bundle_demands(request: Any, registry: Any, roles: Mapping[str, Bundl
             ) from GapError(cells - roles[demanded].covered)
 
 
+def _read_bundle(ref: ManifestRef) -> tuple[Path, bytes, str]:
+    from joseph_dal.admission import AdmissionError
+
+    path = ref.path.resolve()
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise AdmissionError(f"manifest file unreadable: {exc}") from None
+    digest = sha256(raw).hexdigest()
+    if digest != ref.sha256.lower():
+        raise AdmissionError("manifest file sha256 mismatch")
+    return path, raw, digest
+
+
+def _bundle_roles(raw: bytes) -> Mapping[str, Any]:
+    from joseph_dal.admission import AdmissionError
+
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise AdmissionError(f"manifest file is not valid JSON: {exc}") from None
+    if not isinstance(doc, dict):
+        raise AdmissionError("manifest bundle must be a JSON object")
+    if type(doc.get("version")) is not int or doc.get("version") != 1:
+        raise AdmissionError("manifest bundle version must be integer 1")
+    roles = doc.get("roles")
+    if set(doc) != {"version", "roles"} or not isinstance(roles, Mapping):
+        raise AdmissionError("manifest bundle requires exactly version and a roles mapping")
+    return roles
+
+
+def _check_bundle_cache(
+    roles: Iterable[str], registry: CapabilityDescriptorRegistry, cache_dir: Path | None
+) -> None:
+    from joseph_dal.admission import AdmissionError
+
+    if cache_dir is not None:
+        for role in roles:
+            descriptor = registry.descriptors_by_id.get(role)
+            if descriptor is not None and descriptor.policy.exact_archive_replay:
+                raise AdmissionError(
+                    f"manifest archive role {role!r} cannot combine with cache_dir"
+                )
+
+
+def validate_bundle_cache_config(
+    ref: ManifestRef, registry: CapabilityDescriptorRegistry, cache_dir: Path | None
+) -> None:
+    """Check cache compatibility from authenticated bundle roles without reading revisions."""
+    if cache_dir is not None:
+        _, raw, _ = _read_bundle(ref)
+        _check_bundle_cache(_bundle_roles(raw), registry, cache_dir)
+
+
 def load_bundle_plan(
     request: Any,
     registry: Any,
@@ -276,14 +401,8 @@ def load_bundle_plan(
         )
     if request.read_policy == "live":
         raise AdmissionError("manifest replay refuses live read policy")
-    manifest_path = Path(ref.path).resolve()
-    try:
-        raw = manifest_path.read_bytes()
-    except OSError as exc:
-        raise AdmissionError(f"manifest file unreadable: {exc}") from None
-    digest = sha256(raw).hexdigest()
-    if digest != ref.sha256.lower():
-        raise AdmissionError("manifest file sha256 mismatch")
+    supplied_path = ref.path
+    manifest_path, raw, digest = _read_bundle(ref)
     prepared = _prepared_bundle
     if (
         prepared is not None
@@ -300,26 +419,19 @@ def load_bundle_plan(
         else:
             # LakeChecks still verifies each current provider, pin layout and
             # interval before consumption. No caller authorization is cached.
+            _check_bundle_cache(prepared.plan.roles, registry, request.cache_dir)
             _check_bundle_demands(request, registry, prepared.plan.roles)
             return prepared.plan
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError) as exc:
-        raise AdmissionError(f"manifest file is not valid JSON: {exc}") from None
-    if not isinstance(doc, dict):
-        raise AdmissionError("manifest bundle must be a JSON object")
-    if type(doc.get("version")) is not int or doc.get("version") != 1:
-        raise AdmissionError("manifest bundle version must be integer 1")
-    if set(doc) != {"version", "roles"} or not isinstance(doc.get("roles"), Mapping):
-        raise AdmissionError("manifest bundle requires exactly version and a roles mapping")
+    roles_doc = _bundle_roles(raw)
+    _check_bundle_cache(roles_doc, registry, request.cache_dir)
     roots: list[Path] = []
-    roles_doc = doc["roles"]
     roles: dict[str, BundleRole] = {}
     for role_key, entry in roles_doc.items():
         canonical = role_key
         registration, source, schema_version = _role_source(
             request, registry, validated_sources, role_key
         )
+        exact_archive = registry.for_capability(canonical).policy.exact_archive_replay
         if not isinstance(entry, Mapping):
             raise AdmissionError(f"manifest role {role_key!r} must be an object")
         receipt_name = getattr(registration.provider, "receipt_name", "receipt.json")
@@ -328,6 +440,8 @@ def load_bundle_plan(
             from joseph_dal.lake_admission import LakePin
             from joseph_dal.lake_snapshot import snapshot_layout
 
+            if exact_archive:
+                raise AdmissionError(f"{canonical}: manifest requires exactly one archive receipt")
             if "revisions" in entry or set(entry) != {"pin", "root", "scope"}:
                 raise AdmissionError(
                     f"manifest role {canonical!r} must use either receipt or snapshot pin reference, not both"
@@ -375,6 +489,9 @@ def load_bundle_plan(
         entries: list[tuple[str, dict[str, Any], frozenset[CoverageCell]]] = []
         covered: set[CoverageCell] = set()
         research_catalog = False
+        expected = None
+        if exact_archive and len(entry["revisions"]) != 1:
+            raise AdmissionError(f"{canonical}: manifest requires exactly one archive receipt")
         for item in entry["revisions"]:
             if not isinstance(item, Mapping) or any(k not in item for k in _REQUIRED_REF_KEYS):
                 raise AdmissionError(
@@ -395,7 +512,16 @@ def load_bundle_plan(
                 root_path = manifest_path.parent / root_path
             root_path = root_path.resolve()
             try:
-                admitted = admit_receipt_file(root_path, receipt_name)
+                if exact_archive:
+                    check_expected_location(
+                        supplied_path, manifest_path, root_path, (root_path / receipt_name,)
+                    )
+                    if not isinstance(item.get("record"), Mapping):
+                        raise ValueError("manifest requires a complete expected record")
+                    expected = RevisionRecord.model_validate(item.get("record"))
+                    if item["record"] != json.loads(expected.to_json()):
+                        raise ValueError("manifest requires a complete expected record")
+                admitted = admit_receipt_file(root_path, receipt_name, expected)
             except (DalHostError, ValueError, OSError) as exc:
                 raise AdmissionError(
                     f"manifest role {canonical!r} receipt verification failed: {exc}"
@@ -443,7 +569,7 @@ def load_bundle_plan(
                 raise AdmissionError(
                     f"manifest role {canonical!r} scope is not covered by pinned receipt"
                 )
-            entries.append((str(root_path), json.loads(record.to_json()), scope))
+            entries.append((str(root_path), json.loads((expected or record).to_json()), scope))
             covered.update(scope)
         roles[canonical] = BundleRole(
             canonical,
@@ -452,6 +578,7 @@ def load_bundle_plan(
             tuple(entries),
             frozenset(covered),
             research_catalog=research_catalog,
+            expected_record=expected,
         )
     _check_bundle_demands(request, registry, roles)
     plan = BundleManifestPlan(MappingProxyType(roles))
