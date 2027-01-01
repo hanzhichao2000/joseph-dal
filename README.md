@@ -1702,7 +1702,10 @@ string in the `utc-epoch-nanosecond-decimal-v1` tag. This preserves all digits t
 JSON readers that use binary floating-point numbers. DAL continues to read existing
 integer-tagged nanosecond records and existing microsecond datetime records.
 The ordinary partition event clock, top-level availability clock and catalog
-completeness clock require microsecond precision and reject exact nanosecond inputs.
+completeness clock require microsecond precision on write and replay. This also applies
+to catalog evidence times, including the optional fetch time. Use built-in datetimes for
+microsecond clocks. Other datetime subclasses are rejected unless they are the API's
+exact clock type in a tagged payload field or metadata.
 Tick scheduling uses its source-specific exact clock contract.
 Readers without the decimal tag reject revisions using it. Keep the compatible
 reader and the original revision together when rolling back.

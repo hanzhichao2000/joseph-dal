@@ -1113,3 +1113,43 @@ def test_legacy_research_without_source_evidence_is_not_upgraded(tmp_path):
     revision = admit_revision(tmp_path, record.to_json(), record)
     with pytest.raises(RowProviderError, match="requires source evidence"):
         _read_research_catalog_evidence(revision)
+
+
+@pytest.mark.parametrize("field", ["completeness", "known_at", "fetched_at"])
+def test_legacy_catalog_clock_precision(tmp_path, monkeypatch, field):
+    import json
+
+    from joseph_dal.partitioned import read_partition_manifest
+    from joseph_dal.row_store import (
+        CATALOG_MEMBERS_PATH,
+        COMPLETENESS_PATH,
+        _read_research_catalog_evidence,
+        coverage_from_manifest,
+    )
+
+    provider, _, revision = _research_revision(tmp_path)
+    manifest = read_partition_manifest(revision)
+    path = COMPLETENESS_PATH if field == "completeness" else CATALOG_MEMBERS_PATH
+    payload = json.loads(revision.read_bytes(path))
+    read = type(revision).read_bytes
+    monkeypatch.setattr(
+        type(revision),
+        "read_bytes",
+        lambda self, name: json.dumps(payload).encode() if name == path else read(self, name),
+    )
+
+    def decode(text):
+        if field == "completeness":
+            payload[0][2] = text
+            coverage = coverage_from_manifest(
+                manifest, spec=provider.row_spec, schema_version="2", revision=revision
+            )
+            assert coverage.complete
+            return coverage.catalog_completeness[0].known_at
+        payload["entries"][0][field] = text
+        _, evidence, clocks = _read_research_catalog_evidence(revision)
+        return clocks[CELL] if field == "known_at" else evidence[CELL]["fetched_at"]
+
+    assert decode("2024-01-03T07:00:00.123456Z") == STAMP.replace(microsecond=123456)
+    with pytest.raises(RowProviderError, match="microsecond"):
+        decode("2024-01-03T07:00:00.123456789Z")
