@@ -1307,30 +1307,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"target": str(target), **report}, sort_keys=True))
         return 2 if report["missing"] else 0
 
-    lib = LakeLibrary(
-        args.library,
-        create=args.command not in {"backfill-plan", "backfill-execute", "repair-market"},
-    )
+    if args.command in {"backfill-plan", "backfill-execute"}:
+        from joseph_dal_lake.backfill import execute, plan
+
+        try:
+            lib = LakeLibrary(args.library, create=False)
+            path = args.request if args.command == "backfill-plan" else args.plan
+            document = json.loads(path.read_text())
+            if not isinstance(document, dict):
+                raise TypeError("input must be a JSON object")
+            if args.command == "backfill-execute" and not isinstance(document.get("request"), dict):
+                raise TypeError("plan request must be a JSON object")
+            if args.command == "backfill-plan":
+                result = plan(lib, document)
+            else:
+                result = execute(
+                    lib,
+                    document,
+                    authorize=args.authorize_acquisition,
+                    authorized_target=args.authorize_target,
+                    strict_local=args.strict_local,
+                )
+        except (OSError, KeyError, TypeError, ValueError, DalHostError) as exc:
+            if argv is not None:
+                raise
+            print(f"{args.command}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
+
+    lib = LakeLibrary(args.library, create=args.command != "repair-market")
     if args.command == "repair-market":
         from joseph_dal_lake.market_repair import repair
 
         correction = repair(lib, args.leaf, args.expected_pin, apply=args.apply)
         print(json.dumps(correction, sort_keys=True))
-        return 0
-    if args.command in {"backfill-plan", "backfill-execute"}:
-        from joseph_dal_lake.backfill import execute, plan
-
-        if args.command == "backfill-plan":
-            result = plan(lib, json.loads(args.request.read_text()))
-        else:
-            result = execute(
-                lib,
-                json.loads(args.plan.read_text()),
-                authorize=args.authorize_acquisition,
-                authorized_target=args.authorize_target,
-                strict_local=args.strict_local,
-            )
-        print(json.dumps(result, sort_keys=True))
         return 0
     if args.command == "rebuild-index":
         result: Any = {"indexed": lib.rebuild_index(workers=args.workers, backend=args.backend)}

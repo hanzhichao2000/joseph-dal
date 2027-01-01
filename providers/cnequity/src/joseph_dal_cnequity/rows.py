@@ -103,7 +103,7 @@ def corporate_action(revision: AdmittedRevision) -> RowProviderSpec:
     )
 
     def fetch(cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
-        _normalize_source(revision)
+        _, _, terms = _normalize_source(revision)
         inventory = _json(revision, "action-inventory.json")
         rows: list[dict[str, Any]] = []
         identities: set[str] = set()
@@ -147,7 +147,9 @@ def corporate_action(revision: AdmittedRevision) -> RowProviderSpec:
                         "record_date": record,
                         "ex_date": ex,
                         "payment_date": payment,
-                        "cash_dividend": item["cash"] if kind == "dividend" else None,
+                        "cash_dividend": terms[(ex, symbol)]["dividend"]
+                        if kind == "dividend"
+                        else None,
                         "conversion_ratio": item["split"] if kind == "conversion" else None,
                     }
                     row["missing"] = [field for field in fields if row[field] is None]

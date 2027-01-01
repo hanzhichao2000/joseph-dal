@@ -256,6 +256,8 @@ joseph-dal-lake ROOT backfill-execute plan.json --authorize-acquisition \
   --authorize-target ROOT/feed_a/CN/SSE/spot-bar
 ```
 
+Missing files, malformed JSON and invalid top-level input objects produce a command-prefixed diagnostic on stderr and exit code 1. Success writes JSON to stdout.
+
 Planning reads and verifies the current parent and returns a stable plan with its
 pin and missing cells. Each batch groups identical symbol rosters on consecutive
 calendar days within one month; different rosters and date gaps split batches.
