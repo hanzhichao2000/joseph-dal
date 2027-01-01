@@ -242,6 +242,7 @@ tests/test_index_daily_merge.py
 tests/test_ingest_cli.py
 tests/test_lake_admission.py
 tests/test_lake_backfill_authorization.py
+tests/test_lake_cli_diagnostics.py
 tests/test_lake_daily_research.py
 tests/test_lake_local.py
 tests/test_lake_market_guard.py

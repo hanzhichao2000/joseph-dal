@@ -347,3 +347,47 @@ def test_daily_raw_prices_are_preserved_only_when_valid(evidence, tmp_path, high
         "volume": 100,
     }
     assert "open" not in bars["SSE.000001", date(2030, 1, 8)]
+
+
+@pytest.mark.parametrize("cash", [0.035, "0.035"])
+def test_action_cash_is_numeric_at_publication(evidence, tmp_path, cash):
+    from datetime import datetime, timedelta
+
+    from joseph_api import RevisionRecord
+    from joseph_dal_cnequity.rows import corporate_action
+
+    from joseph_dal.coverage import CoverageCell
+    from joseph_dal.preflight import SourceSpec, preflight
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+    from joseph_dal.streaming import open_stream
+
+    _, notices, _, inventory = evidence
+    page = notices / "000001.html"
+    page.write_text(page.read_text().replace("派现金1元", "派现金0.35元"))
+    data = json.loads(inventory.read_text())
+    moment = datetime.fromisoformat("2030-01-06T14:30:00+08:00")
+    data["symbols"]["SSE.000001"]["events"][0].update(
+        cash=cash, event_id="notice-001", publication_timestamp=moment.isoformat()
+    )
+    inventory.write_text(json.dumps(data))
+    source = tmp_path / "verified"
+    _validated_source(evidence, source)
+    record = RevisionRecord.model_validate_json((source / "source.json").read_text())
+    spec = corporate_action(admit_receipt_file(source, "source.json", record))
+    cell = CoverageCell("corporate-action", moment.date(), "SSE.000001")
+    provider = register_row_provider(spec, registry=default_registry()).provider
+    roots = tuple(provider().acquire(frozenset({cell}), target_dir=tmp_path))
+    result = preflight({cell}, SourceSpec(provider, revisions=roots), persist_manifest=False)
+    assert all(
+        "cash_dividend" not in gap["missing_fields"] for gap in result.manifest["field_gaps"]
+    )
+    early = open_stream(
+        result.revisions, "corporate-action", provider, cutoff=moment - timedelta(microseconds=1)
+    )
+    assert early.peek() is None
+    visible = open_stream(result.revisions, "corporate-action", provider, cutoff=moment)
+    row = visible.next()
+    assert row["event_id"] == "notice-001"
+    assert type(row["cash_dividend"]) is float
+    assert row["cash_dividend"] == 0.035

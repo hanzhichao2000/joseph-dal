@@ -38,7 +38,11 @@ produce new revisions and cannot recreate historical pins.
 For corporate actions, each event or conversion in the independently verified
 action inventory must supply a unique `event_id` and an explicit timezone-aware
 `publication_timestamp` backed by source evidence. A missing timestamp or ID
-refuses the fetch; an empty coverage claim is not inferred.
+refuses the fetch; an empty coverage claim is not inferred. Dividend cash is
+exposed as the verified per-unit numeric value, including when the source
+inventory records it as a decimal string. Currency is not inferred from this
+source. Existing persisted rows retain their original values; this change does
+not rewrite them or change source identity.
 They do not invent adjusted prices or corporate-action publication times. The
 existing replay provider and `verified_daily_terms` remain in use until event
 facts and their consumers can migrate without loss. Old bundle pins retain
