@@ -22,8 +22,8 @@ UV_PROJECT_ENVIRONMENT="$check_dir/dev" uv sync --locked --all-packages --extra 
 
 Crypto history tests require Joseph API crypto records. When checking legacy compatibility
 with an API release that lacks those records, explicitly set `JOSEPH_TEST_LEGACY_API=1`
-for that run. Use a verified compatible API wheel in a separate environment for the full
-suite until the coordinated release is available.
+for that run. Run the full suite with the locked API dependency and leave the legacy
+flag unset.
 
 Run `pre-commit run --all-files` and `pre-commit run --hook-stage pre-push --all-files`
 as in CI. The public file check reads the Git index using Python 3 and Git. Update

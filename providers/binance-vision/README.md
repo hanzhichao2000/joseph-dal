@@ -13,7 +13,7 @@ Six independent `joseph_dal.providers` entries bind one provider to one capabili
 | `binance-vision-perpetual-index-minute` | `crypto-perpetual-index-bar-minute` | Perpetual index price, 1m |
 | `binance-vision-perpetual-funding` | `crypto-perpetual-funding-rate` | Perpetual published funding events |
 
-The plugin requests the DAL `parquet` extra so publishing revisions works without installing another provider. Install the plugin together with a compatible Joseph DAL and Joseph API release that provides the crypto market records. The existing API release dependency does not by itself establish that those records are available: until an aligned release is confirmed, discovery works but acquisition needs a separately supplied compatible API in an isolated environment. A bare `BTCUSDT` is ambiguous; use `BINANCE.SPOT:BTCUSDT` or `BINANCE.LINEAR_PERP:BTCUSDT:USDT` (and the corresponding ETH route). Minute cells require interval `1`; event cells have no interval.
+The plugin requests the DAL `parquet` extra so publishing revisions works without installing another provider. The host and plugin both declare Joseph API v0.2.4, which supplies the crypto market records. Install matching host and plugin builds together. A bare `BTCUSDT` is ambiguous; use `BINANCE.SPOT:BTCUSDT` or `BINANCE.LINEAR_PERP:BTCUSDT:USDT` (and the corresponding ETH route). Minute cells require interval `1`; event cells have no interval.
 
 Discovery creates no network client. Acquisition checks the official SHA-256 sidecar and exact ZIP member before decoding. Spot timestamps, trade IDs and counts must contain only ASCII digits. The final unused kline column must be a valid nonnegative decimal.
 

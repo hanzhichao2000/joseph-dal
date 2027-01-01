@@ -59,9 +59,8 @@ partition and cause. Repair or reacquire and revalidate the affected partition; 
 and choose a known revision for offline rollback. Never substitute another price role or current
 network data.
 
-The provider needs a compatible Joseph API version containing the crypto record models. The
-currently declared API release must supply those models before governed integration; a local
-verification wheel is not a release pin. Review Binance Vision terms before downloading or
+The provider uses the crypto records supplied by the host's pinned Joseph API v0.2.4.
+Review Binance Vision terms before downloading or
 redistributing data. The provider uses public read-only endpoints and does not use account keys.
 
 The perpetual integration tests require the crypto record models. For an explicitly selected legacy API,

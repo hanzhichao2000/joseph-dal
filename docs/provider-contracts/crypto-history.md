@@ -165,7 +165,7 @@ for pinned reads, exact cache lookup, and manifest replay. A missing interval or
 an interval other than `1` is rejected. Raw trades and funding use day-symbol cells
 without a minute interval.
 
-The crypto path requires a Joseph API build that provides the shared crypto market
-records. Legacy paths continue to work with the existing release pin. Exercise crypto
-history in an isolated environment with a separately verified compatible API wheel
-until the coordinated API release pin is available.
+Joseph API v0.2.4 supplies the shared crypto records. Use the same API tag for the
+host and installed providers. In a source checkout, `uv sync --locked --all-packages --extra dev`
+installs the tested combination. Consumers migrating from v0.2.3 must use
+`CryptoInstrument` and a product-qualified route for crypto instruments.
