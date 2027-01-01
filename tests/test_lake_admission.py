@@ -996,3 +996,150 @@ def test_terms_roster_refuses_empty_stream_without_empty_proof(tmp_path, monkeyp
         backfill._terms_rosters(
             request, frozenset({CoverageCell("execution-terms", populated.day, None)})
         )
+
+
+def test_snapshot_reuses_files_but_rechecks_cutoff_and_source(tmp_path, monkeypatch):
+    from test_manifest_replay import _bundle, _lake_env, _request, _snap_role
+
+    from joseph_dal import row_registration
+
+    cap = "future-bar"
+    root, pin, cell, providers, pid, _, stamp = _lake_env(tmp_path)
+    ref = _bundle(tmp_path, {cap: _snap_role(root, pin, {cell})})
+    req = _request(
+        tmp_path,
+        "cold",
+        {cap: {cell}},
+        {cap: [pid]},
+        providers,
+        ref,
+        cache_dir=tmp_path / "cache",
+        context=AdmissionContext(cutoff=stamp + timedelta(hours=1)),
+    )
+    first = admit_capabilities(req)
+    rows = list(first.events(cap))
+    assert rows
+    cache = req.cache_dir / "snapshot-revisions" / cap
+    (receipt,) = cache.glob("*/receipt.json")
+    original = receipt.read_bytes()
+    receipt.parent.rename(tmp_path / "evicted")
+    rebuilt = admit_capabilities(replace(req, work_dir=tmp_path / "rebuild"))
+    assert list(rebuilt.events(cap)) == rows
+    assert receipt.read_bytes() == original
+
+    def fail_publish(*args, **kwargs):
+        pytest.fail("repeated snapshot fetch staged another revision")
+
+    monkeypatch.setattr(row_registration, "publish_revision", fail_publish)
+    warm = replace(req, work_dir=tmp_path / "warm")
+    assert list(admit_capabilities(warm).events(cap)) == rows
+    early = replace(req.context, cutoff=datetime(2000, 1, 1, tzinfo=UTC))
+    with pytest.raises(AdmissionError):
+        admit_capabilities(replace(warm, work_dir=tmp_path / "early", context=early))
+    (root / f"{pin}.json").write_text("{}")
+    with pytest.raises(AdmissionError):
+        admit_capabilities(replace(warm, work_dir=tmp_path / "bad-source"))
+
+
+@pytest.mark.parametrize("damage", ["missing", "tampered", "partial", "substitution"])
+def test_snapshot_reuse_rejects_damaged_or_substituted_revision(tmp_path, monkeypatch, damage):
+    from test_manifest_replay import _two_cell_lake
+
+    from joseph_dal.exceptions import RevisionVerificationError
+    from joseph_dal.manifest_replay import snapshot_revisions
+
+    cap = "future-bar"
+    _, _, first, second, providers, pid = _two_cell_lake(tmp_path)
+
+    def acquire(cell):
+        dest, _ = snapshot_revisions(cap, frozenset({cell}), pid, providers, tmp_path / "store")
+        return dest
+
+    dest = acquire(first)
+    (part,) = dest.glob("partitions/*.parquet")
+    if damage == "missing":
+        part.rename(tmp_path / "missing")
+    elif damage == "tampered":
+        part.write_bytes(b"x" * part.stat().st_size)
+    elif damage == "partial":
+        (dest / "receipt.json").write_text("{")
+    else:
+        other = acquire(second)
+        dest.rename(tmp_path / "original")
+        other.rename(dest)
+    with pytest.raises(RevisionVerificationError):
+        acquire(first)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_fixed_snapshot_rejects_revision_swap_during_admission(tmp_path, monkeypatch, warm):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from test_manifest_replay import _bundle, _lake_env, _request, _snap_role
+
+    from joseph_dal import manifest_replay
+    from joseph_dal.verify import admit_receipt_file
+
+    cap = "future-bar"
+    root, pin, cell, providers, pid, _, stamp = _lake_env(tmp_path)
+    req = _request(
+        tmp_path,
+        "swap",
+        {cap: {cell}},
+        {cap: [pid]},
+        providers,
+        _bundle(tmp_path, {cap: _snap_role(root, pin, {cell})}),
+        cache_dir=tmp_path / "cache",
+        context=AdmissionContext(cutoff=stamp + timedelta(hours=1)),
+    )
+    if warm:
+        admit_capabilities(replace(req, work_dir=tmp_path / "seed"))
+
+    def swap_receipt(dest):
+        # A different version can have identical source, schema, files and digest.
+        name = "receipt.json"
+        original = admit_receipt_file(dest, name).record
+        other = original.model_copy(update={"revision_id": "f" * 64})
+        assert original != other
+        staged = dest / "other.json"
+        staged.write_text(other.to_json())
+        staged.replace(dest / name)
+        assert admit_receipt_file(dest, name).record == other
+
+    select = manifest_replay.select_preflight
+
+    def swap_before_select(*args, **kwargs):
+        (dest,) = kwargs["revisions"]
+        with ThreadPoolExecutor(max_workers=1) as writer:
+            writer.submit(swap_receipt, dest).result()
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(manifest_replay, "select_preflight", swap_before_select)
+    with pytest.raises(AdmissionError, match="revision pin mismatch: revision_id"):
+        admit_capabilities(req)
+
+
+def test_fixed_snapshot_preserves_caller_pin(tmp_path):
+    from test_manifest_replay import _lake_env
+
+    from joseph_dal.manifest_replay import fixed_preflight
+
+    _, _, cell, providers, pid, _, _ = _lake_env(tmp_path)
+
+    def select(tag, expected=None):
+        _, result = fixed_preflight(
+            {cell},
+            [pid],
+            providers,
+            work_dir=tmp_path / tag,
+            cache_dir=tmp_path / "cache",
+            expected_record=expected,
+        )
+        (item,) = result.revisions
+        return item.revision.record
+
+    original = select("cold")
+    assert select("warm", original) == original
+    other = original.model_copy(update={"revision_id": "e" * 64})
+    with pytest.raises(AdmissionError, match="differs from expected record"):
+        select("mismatch", other)

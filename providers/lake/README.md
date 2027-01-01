@@ -322,6 +322,26 @@ to 16 MiB. It authenticates the bundle bytes and checks the current roots,
 sources, schemas, scope and permissions on each request. Receipt roles still
 require fresh receipt verification. A plan never grants access to any rows.
 
+For fixed snapshot roles, use the same private `cache_dir` across runs to
+reuse derived rows under `snapshot-revisions/<capability>/`. Without it the
+host uses the work directory. Each fetch still checks the source pin and
+recomputes the expected receipt from the current rows, fields, schema,
+weekly boundary and evidence. On a directory hit the host encodes one
+Parquet partition at a time in memory and verifies the existing receipt
+and files against that expectation. It skips staging writes. Both new
+and reused revisions carry the exact expected record into final admission.
+A replacement with a different revision ID fails even for identical rows.
+Scope, permission and visibility checks still apply on every admission.
+
+The Lake owner retains source snapshots and their pinned objects. The
+cache owner can discard verification records and derived directories once
+no readers or retained manifests depend on them. Preserve any revision
+and receipt referenced directly by a replay. An absent derived directory
+can be published again from the pinned source. An incomplete or mismatched
+directory fails verification. Use a fresh cache for recovery and compare
+the resulting receipt before relying on a previously recorded revision.
+The experiment owner retains run manifests and account outputs separately.
+
 The first read verifies the entire pinned snapshot. Above 1,000,000 selected
 rows the host keeps integrity evidence and at most one window of 8,192 rows
 per pin. For minute bars it can retain other cells from the same decoded

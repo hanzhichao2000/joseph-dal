@@ -13,6 +13,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from joseph_api import RevisionRecord
+
 from joseph_dal.batch import select_preflight
 from joseph_dal.contract_binding import ContractBinding, ManifestRef, contract_binding_scope
 from joseph_dal.coverage import CoverageCell
@@ -82,13 +84,22 @@ def fixed_preflight(*args: Any, **kwargs: Any) -> Any:
             spec = getattr(providers[provider_ids[0]].provider, "row_spec", None)
             if spec is not None and spec.evidence_type == "snapshot":
                 base_dir = Path(kwargs.get("cache_dir") or kwargs["work_dir"])
-                kwargs["revisions"] = snapshot_revisions(
+                root, record = snapshot_revisions(
                     cap,
                     requested,
                     provider_ids[0],
                     providers,
                     base_dir / "snapshot-revisions" / cap,
                 )
+                # A concurrent writer can replace even a verified receipt before
+                # selection. Carry the fetch pin through the final receipt open.
+                expected = kwargs.get("expected_record")
+                if expected is not None and expected != record:
+                    from joseph_dal.admission import AdmissionError
+
+                    raise AdmissionError(f"snapshot role {cap!r} differs from expected record")
+                kwargs["revisions"] = (root,)
+                kwargs["expected_record"] = record
                 kwargs["cache_dir"] = None
                 kwargs["manifest"] = None
                 kwargs["read_policy"] = "strict_local"
@@ -556,16 +567,18 @@ def snapshot_revisions(
     provider_id: str,
     providers: Mapping[str, Any],
     target_dir: Path,
-) -> tuple[Path, ...]:
-    """Materialize pinned LakeRows fetches into fresh revision directories without cache lookup."""
+) -> tuple[Path, RevisionRecord]:
+    """Acquire the single derived snapshot revision and its exact publication pin."""
     from joseph_dal.admission import AdmissionError
 
     provider: Any = providers[provider_id].activate("local_first")
     target_dir.mkdir(parents=True, exist_ok=True)
-    roots = tuple(provider.acquire(cells, target_dir=target_dir))
-    if not roots:
+    revision: tuple[Path, RevisionRecord] | None = provider._acquire_revision(
+        cells, target_dir=target_dir
+    )
+    if revision is None:
         raise AdmissionError(f"manifest snapshot role {capability!r} produced no revisions")
-    return roots
+    return revision
 
 
 def require_research_terms_proof(
