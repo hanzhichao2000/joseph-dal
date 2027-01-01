@@ -12,6 +12,12 @@ exchange-qualified symbol as its instrument identity and adds no asset-type dime
 | Capability | Version | Fields and point-in-time rules |
 | --- | --- | --- |
 | `corporate-action` | `1` | `event_id` (with row), `event_type` (known_at), `publication_date` (known_at), `record_date` (known_at), `ex_date` (known_at), `payment_date` (known_at), `cash_dividend` (known_at), `currency` (known_at), `conversion_ratio` (known_at) |
+| `crypto-perpetual-funding-rate` | `1` | `record` (independent source, row and field clocks) |
+| `crypto-perpetual-index-bar-minute` | `1` | `record` (independent source, row and field clocks) |
+| `crypto-perpetual-mark-bar-minute` | `1` | `record` (independent source, row and field clocks) |
+| `crypto-perpetual-trade-bar-minute` | `1` | `record` (independent source, row and field clocks) |
+| `crypto-spot-bar-minute` | `1` | `record` (independent source, row and field clocks) |
+| `crypto-spot-raw-trade` | `1` | `record` (independent source, row and field clocks) |
 | `customized-data` | `local-daily-v2` | `payload` (with row) |
 | `execution-costs` | `1` | `rate` (known_at), `fixed_per_lot` (known_at), `multiplier` (known_at), `close_rate` (known_at), `close_today_rate` (known_at), `close_fixed_per_lot` (known_at), `close_today_fixed_per_lot` (known_at) |
 | `execution-terms` | `1` | `effective_from` (known_at), `effective_to` (known_at), `rate` (known_at), `fixed_per_lot` (known_at), `close_rate` (known_at), `close_today_rate` (known_at), `close_fixed_per_lot` (known_at), `close_today_fixed_per_lot` (known_at), `margin_rate_long` (known_at), `margin_rate_short` (known_at), `hedge_margin_rate_long` (known_at), `hedge_margin_rate_short` (known_at), `intraday_open_rate` (known_at), `intraday_open_fixed_per_lot` (known_at) |

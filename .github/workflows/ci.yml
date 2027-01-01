@@ -42,12 +42,12 @@ jobs:
       - run: .venv/bin/ruff check src tests providers
       - run: .venv/bin/ruff format --check src tests providers
       - run: .venv/bin/mypy
-      - run: .venv/bin/pytest -q tests providers/tiingo/tests
+      - run: .venv/bin/pytest -q tests providers/tiingo/tests providers/binance-vision/tests
       - name: Verify clean wheel installation
         run: |
           check_dir=$(mktemp -d)
           trap 'rm -rf "$check_dir"' EXIT
-          for pkg in . ./providers/cnequity ./providers/tiingo ./providers/lake ./providers/akshare; do
+          for pkg in . ./providers/cnequity ./providers/tiingo ./providers/lake ./providers/akshare ./providers/binance-vision; do
             uv build --wheel --out-dir "$check_dir/wheels" "$pkg"
           done
           python3 -m venv "$check_dir/clean"
@@ -55,6 +55,6 @@ jobs:
           "$check_dir/clean/bin/python" -c "from importlib.metadata import distributions; assert not any(d.metadata['Name'] == 'joseph-dal-universe-futures' for d in distributions())"
           cp tests/installed_universe_scenario.py "$check_dir/scenario.py"
           (cd "$check_dir" && ./clean/bin/python scenario.py)
-          "$check_dir/clean/bin/python" -m pip install "$check_dir"/wheels/joseph_dal_cnequity-*.whl "$check_dir"/wheels/joseph_dal_tiingo-*.whl "$check_dir"/wheels/joseph_dal_lake-*.whl "$check_dir"/wheels/joseph_dal_akshare-*.whl
+          "$check_dir/clean/bin/python" -m pip install "$check_dir"/wheels/joseph_dal_cnequity-*.whl "$check_dir"/wheels/joseph_dal_tiingo-*.whl "$check_dir"/wheels/joseph_dal_lake-*.whl "$check_dir"/wheels/joseph_dal_akshare-*.whl "$check_dir"/wheels/joseph_dal_binance_vision-*.whl
           "$check_dir/clean/bin/joseph-dal-lake" . preflight --help
-          "$check_dir/clean/bin/python" -c "from importlib.metadata import entry_points; from joseph_dal import PROVIDER_ENTRY_POINT_GROUP; plugins = entry_points(group=PROVIDER_ENTRY_POINT_GROUP); assert all(any(p.name == n and callable(p.load()) for p in plugins) for n in ('cnequity', 'tiingo'))"
+          "$check_dir/clean/bin/python" -c "from importlib.metadata import entry_points; from joseph_dal import PROVIDER_ENTRY_POINT_GROUP; plugins = entry_points(group=PROVIDER_ENTRY_POINT_GROUP); assert all(any(p.name == n and callable(p.load()) for p in plugins) for n in ('cnequity', 'tiingo')); assert len([p for p in plugins if p.name.startswith('binance-vision-')]) == 6"

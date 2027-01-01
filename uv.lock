@@ -20,6 +20,7 @@ resolution-markers = [
 members = [
     "joseph-dal",
     "joseph-dal-akshare",
+    "joseph-dal-binance-vision",
     "joseph-dal-cnequity",
     "joseph-dal-lake",
     "joseph-dal-tiingo",
@@ -173,8 +174,8 @@ wheels = [
 
 [[package]]
 name = "joseph-api"
-version = "0.2.3"
-source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.3#0457536f61e053b31a6679aa17abcfa25ea3fdb6" }
+version = "0.2.4"
+source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.4#e03a14c3315f255c19b80af50bbc98142dc1660b" }
 dependencies = [
     { name = "pydantic" },
 ]
@@ -201,7 +202,7 @@ parquet = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.3" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.4" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },
     { name = "pyarrow", marker = "extra == 'dev'", specifier = ">=17" },
@@ -223,6 +224,21 @@ dependencies = [
 requires-dist = [{ name = "joseph-dal", editable = "." }]
 
 [[package]]
+name = "joseph-dal-binance-vision"
+version = "0.1.0"
+source = { editable = "providers/binance-vision" }
+dependencies = [
+    { name = "joseph-api" },
+    { name = "joseph-dal", extra = ["parquet"] },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.4" },
+    { name = "joseph-dal", extras = ["parquet"], editable = "." },
+]
+
+[[package]]
 name = "joseph-dal-cnequity"
 version = "0.1.17"
 source = { editable = "providers/cnequity" }
@@ -234,7 +250,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.3" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.4" },
     { name = "joseph-dal", editable = "." },
     { name = "pyarrow", specifier = ">=17" },
 ]

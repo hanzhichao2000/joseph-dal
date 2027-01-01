@@ -10,6 +10,7 @@ docs/architecture/resolved-futures-windows.md
 docs/composed-pull.md
 docs/provider-contracts/capability-metadata.md
 docs/provider-contracts/capability-schemas.md
+docs/provider-contracts/crypto-history.md
 docs/provider-contracts/daily-selection.md
 docs/provider-contracts/futures-member-positions.md
 docs/provider-contracts/index-constituents.md
@@ -35,6 +36,18 @@ openspec/config.yaml
 providers/akshare/pyproject.toml
 providers/akshare/src/joseph_dal_akshare/__init__.py
 providers/akshare/src/joseph_dal_akshare/observations.py
+providers/binance-vision/PERPETUAL.md
+providers/binance-vision/README.md
+providers/binance-vision/pyproject.toml
+providers/binance-vision/src/joseph_dal_binance_vision/__init__.py
+providers/binance-vision/src/joseph_dal_binance_vision/archive.py
+providers/binance-vision/src/joseph_dal_binance_vision/ccxt_check.py
+providers/binance-vision/src/joseph_dal_binance_vision/compare.py
+providers/binance-vision/src/joseph_dal_binance_vision/perpetual.py
+providers/binance-vision/src/joseph_dal_binance_vision/spot.py
+providers/binance-vision/tests/test_discovery.py
+providers/binance-vision/tests/test_perpetual.py
+providers/binance-vision/tests/test_spot.py
 providers/cnequity/README.md
 providers/cnequity/pyproject.toml
 providers/cnequity/src/joseph_dal_cnequity/__init__.py
@@ -99,6 +112,7 @@ src/joseph_dal/cli.py
 src/joseph_dal/contract_binding.py
 src/joseph_dal/counters.py
 src/joseph_dal/coverage.py
+src/joseph_dal/crypto_history.py
 src/joseph_dal/daily.py
 src/joseph_dal/daily_inputs.py
 src/joseph_dal/daily_selection.py
@@ -207,6 +221,9 @@ tests/test_configured_offline_session.py
 tests/test_consumer_smoke.py
 tests/test_corporate_action.py
 tests/test_counters_sink.py
+tests/test_crypto_archive_contract.py
+tests/test_crypto_history.py
+tests/test_crypto_replay_pins.py
 tests/test_daily_inputs.py
 tests/test_daily_plugins.py
 tests/test_daily_query.py

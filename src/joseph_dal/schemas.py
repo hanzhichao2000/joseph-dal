@@ -7,7 +7,13 @@ from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
-from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, FUTURES_OPEN
+from joseph_dal.capability_ids import (
+    CANONICAL_CAPABILITY_IDS,
+    CRYPTO_HISTORY_IDS,
+    CRYPTO_MINUTE_IDS,
+    CRYPTO_SPOT_PAIR_IDS,
+    FUTURES_OPEN,
+)
 
 if TYPE_CHECKING:
     from joseph_dal.batch import BatchProviderRegistration
@@ -483,9 +489,24 @@ _CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
     "customized-data": CapabilityPolicy(legacy_receipt_roles={"local-daily": "legacy_local"}),
     "corporate-action": CapabilityPolicy(),
     "security-status": CapabilityPolicy(),
+    **{
+        cap: CapabilityPolicy(
+            minute=cap in CRYPTO_MINUTE_IDS,
+            exact_archive_replay=True,
+            paired_archive=cap in CRYPTO_SPOT_PAIR_IDS,
+            check_observation_clocks=True,
+        )
+        for cap in CRYPTO_HISTORY_IDS
+    },
 }
 
 _CAPABILITY_INTERVALS: Mapping[str, IntervalRule] = {
+    **{
+        cap: IntervalRule(
+            minute=True, requires_explicit_positive=True, minute_interval=1, exact=True
+        )
+        for cap in CRYPTO_MINUTE_IDS
+    },
     "future-bar-minute": IntervalRule(
         minute=True,
         requires_explicit_positive=True,
@@ -503,6 +524,10 @@ _CAPABILITY_INTERVALS: Mapping[str, IntervalRule] = {
 }
 
 _CAPABILITY_SHAPES: Mapping[str, DemandShape] = {
+    **{
+        cap: _DAY_SYMBOL_INTERVAL if cap in CRYPTO_MINUTE_IDS else _DAY_SYMBOL_EVENT
+        for cap in CRYPTO_HISTORY_IDS
+    },
     "spot-bar": _DAY_SYMBOL,
     "future-bar": _DAY_SYMBOL,
     "future-bar-minute": _DAY_SYMBOL_INTERVAL,
@@ -629,6 +654,16 @@ def default_registry() -> SchemaRegistry:
                 },
             ),
         )
+    for capability in sorted(CRYPTO_HISTORY_IDS):
+        registry.register(
+            CapabilitySchema(capability, "1", fields=("record",)),
+            review=CapabilityReview(
+                capability_id=capability,
+                projected_from=(),
+                kind="fact",
+                field_pit={"record": "requires independent source, row and field clocks"},
+            ),
+        )
     return registry
 
 
@@ -645,6 +680,15 @@ def default_capability_registry(
     if declared is None:
         return registry
     return registry.with_declarations(declared)
+
+
+_DEFAULT_ROW_POLICY = CapabilityPolicy()
+
+
+def _row_policy(capability_id: str) -> CapabilityPolicy:
+    """Schema-only extensions retain ordinary row handling unless a descriptor opts in."""
+    descriptor = default_capability_registry().descriptors_by_id.get(capability_id)
+    return descriptor.policy if descriptor is not None else _DEFAULT_ROW_POLICY
 
 
 def capability_descriptor(
@@ -714,7 +758,14 @@ def render_directory() -> str:
     lines = ["| Capability | Version | Fields and point-in-time rules |", "| --- | --- | --- |"]
     for schema in default_registry().schemas():
         fields = ", ".join(
-            f"`{name}`" + (" (known_at)" if name in schema.pit_fields else " (with row)")
+            f"`{name}`"
+            + (
+                " (independent source, row and field clocks)"
+                if schema.capability_id in CRYPTO_HISTORY_IDS
+                else " (known_at)"
+                if name in schema.pit_fields
+                else " (with row)"
+            )
             for name in schema.fields
         )
         lines.append(f"| `{schema.capability_id}` | `{schema.schema_version}` | {fields} |")

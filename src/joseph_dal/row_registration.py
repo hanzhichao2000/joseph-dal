@@ -19,7 +19,11 @@ from typing import Any, cast
 from joseph_api import RevisionRecord
 
 from joseph_dal.batch import BatchProviderRegistration, _BatchSource, discover_batch_providers
-from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS, MINUTE_CAPABILITY_IDS
+from joseph_dal.capability_ids import (
+    CANONICAL_CAPABILITY_IDS,
+    CRYPTO_HISTORY_IDS,
+    MINUTE_CAPABILITY_IDS,
+)
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.protocols import CapabilityDeclaration, Transport, Window
 from joseph_dal.publish import publish_revision
@@ -44,6 +48,7 @@ from joseph_dal.row_store import (
     supplies_fields,
     write_rows,
 )
+from joseph_dal.schemas import _row_policy
 from joseph_dal.verify import AdmittedRevision
 
 
@@ -93,6 +98,10 @@ class _Export:
 
 
 def validate_intervals(spec: RowProviderSpec, demand: frozenset[CoverageCell]) -> None:
+    if spec.capability_id in CRYPTO_HISTORY_IDS:
+        from joseph_dal.crypto_history import validate_crypto_cells
+
+        validate_crypto_cells(spec.capability_id, demand)
     if spec.capability_id in MINUTE_CAPABILITY_IDS:
         intervals = {cell.interval for cell in demand}
         from joseph_dal.schemas import capability_descriptor
@@ -117,6 +126,11 @@ def _fetch(
     research_evidence_out: dict[CoverageCell, Mapping[str, Any]] | None = None,
 ) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell], dict[CoverageCell, datetime]]:
     validate_intervals(spec, demand)
+    policy = _row_policy(spec.capability_id)
+    if policy.paired_archive:
+        raise RowProviderError(
+            f"{spec.capability_id} acquisition requires explicit paired dispatch"
+        )
     result = spec.fetch(demand)
     completeness: dict[CoverageCell, datetime] = {}
     catalog_members: Mapping[CoverageCell, tuple[str, ...]] = {}
@@ -130,6 +144,20 @@ def _fetch(
             raise RowProviderError("catalog members require explicit research mode")
     else:
         rows, empty = result, frozenset()
+    if policy.exact_archive_replay:
+        if empty or attestation is not None or completeness or catalog_members or catalog_evidence:
+            raise RowProviderError(f"{spec.capability_id} requires explicit archive records")
+        # Reuse demand cells throughout packaging. A raw trade day can carry millions of rows.
+        requested_cells = {cell: cell for cell in demand}
+        pairs = [(requested_cells.get(cell, cell), row) for cell, row in iter_cells(spec, rows)]
+        if spec.capability_id in CRYPTO_HISTORY_IDS:
+            from joseph_dal.crypto_history import validate_crypto_history
+
+            validate_crypto_history(demand, pairs, archive_binding=spec.archive_binding)
+        elif {cell for cell, _ in pairs} != demand:
+            raise RowProviderError("archive rows must cover exactly the requested cells")
+        return pairs, frozenset(), {}
+
     pairs = list(iter_cells(spec, rows))
     from joseph_dal.schemas import (
         CONTRACT_DAY,
@@ -462,12 +490,14 @@ def register_row_provider(
     declared_transports = spec.transports if transports is None else transports
     replay_only = published_only
     empty_attestation = covered_empty
+    policy = _row_policy(spec.capability_id)
 
     class Provider:
         provider_id = spec.provider_id
         source = spec.source
         transports = declared_transports
         published_only = replay_only
+        single_revision = policy.exact_archive_replay
         receipt_name = "receipt.json"
         cache_default = spec.cache_default
         row_spec = spec
@@ -528,14 +558,41 @@ def register_row_provider(
         @staticmethod
         def coverage(revision: AdmittedRevision) -> Coverage:
             from joseph_dal.partitioned import read_partition_manifest
-            from joseph_dal.row_store import CATALOG_MEMBERS_PATH
+            from joseph_dal.row_store import CATALOG_MEMBERS_PATH, PAIR_SOURCE_PATH
 
             if any(f.path == CATALOG_MEMBERS_PATH for f in revision.record.files):
                 raise RowProviderError("research catalog requires explicit research replay")
             if revision.record.schema_version != schema_version:
                 return cast(Coverage, previous_offline().coverage(revision))
+            manifest = read_partition_manifest(revision)
+            if policy.paired_archive:
+                if not any(item.path == PAIR_SOURCE_PATH for item in revision.record.files):
+                    raise RowProviderError("archive revision has no paired dispatch evidence")
+                pair_source = json.loads(revision.read_bytes(PAIR_SOURCE_PATH))
+                value = (
+                    pair_source.get("source_identity") if isinstance(pair_source, dict) else None
+                )
+                if (
+                    not isinstance(value, str)
+                    or not value.strip()
+                    or (
+                        spec.pair_source_identity is not None and spec.pair_source_identity != value
+                    )
+                ):
+                    raise RowProviderError("archive revision pair source identity mismatch")
+            if policy.exact_archive_replay and manifest.empty_cells:
+                raise RowProviderError("archive revisions cannot declare empty cells")
+            if spec.capability_id in CRYPTO_HISTORY_IDS:
+                from joseph_dal.crypto_history import validate_crypto_history
+
+                validate_crypto_history(
+                    manifest.coverage.cells,
+                    ((cell, row) for cell, _, row in iter_rows(revision, spec=spec)),
+                    archive_binding=spec.archive_binding,
+                    revision=revision,
+                )
             return coverage_from_manifest(
-                read_partition_manifest(revision),
+                manifest,
                 spec=spec,
                 schema_version=schema_version,
                 revision=revision,
@@ -596,7 +653,21 @@ def register_row_provider(
             )
             if not pairs and not empty:
                 return
-            boundary = week()
+            boundary = date.max if self.single_revision else week()
+            row_identity: Any = None
+            if self.single_revision:
+                digest = hashlib.sha256()
+                for _, row in pairs:
+                    digest.update(
+                        json.dumps(_pack(row), sort_keys=True, separators=(",", ":")).encode()
+                    )
+                    digest.update(b"\n")
+                row_identity = digest.hexdigest()
+            else:
+                row_identity = [
+                    [cell.day.isoformat() if cell.day else None, cell.symbol, row]
+                    for cell, row in pairs
+                ]
             canonical = json.dumps(
                 _pack(
                     {
@@ -678,10 +749,7 @@ def register_row_provider(
                             if catalog_evidence
                             else {}
                         ),
-                        "rows": [
-                            [cell.day.isoformat() if cell.day else None, cell.symbol, row]
-                            for cell, row in pairs
-                        ],
+                        "rows": row_identity,
                     }
                 ),
                 sort_keys=True,

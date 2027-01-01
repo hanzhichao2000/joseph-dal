@@ -19,6 +19,23 @@ FUTURE_MEMBER_POSITIONS = "future-member-positions"
 CUSTOMIZED_DATA = "customized-data"
 FUTURES_OPEN = "futures_open"
 
+CRYPTO_SPOT_MINUTE = "crypto-spot-bar-minute"
+CRYPTO_SPOT_TRADE = "crypto-spot-raw-trade"
+CRYPTO_PERPETUAL_TRADE_MINUTE = "crypto-perpetual-trade-bar-minute"
+CRYPTO_PERPETUAL_MARK_MINUTE = "crypto-perpetual-mark-bar-minute"
+CRYPTO_PERPETUAL_INDEX_MINUTE = "crypto-perpetual-index-bar-minute"
+CRYPTO_PERPETUAL_FUNDING = "crypto-perpetual-funding-rate"
+CRYPTO_MINUTE_IDS = frozenset(
+    {
+        CRYPTO_SPOT_MINUTE,
+        CRYPTO_PERPETUAL_TRADE_MINUTE,
+        CRYPTO_PERPETUAL_MARK_MINUTE,
+        CRYPTO_PERPETUAL_INDEX_MINUTE,
+    }
+)
+CRYPTO_SPOT_PAIR_IDS = frozenset({CRYPTO_SPOT_MINUTE, CRYPTO_SPOT_TRADE})
+CRYPTO_HISTORY_IDS = CRYPTO_MINUTE_IDS | CRYPTO_SPOT_PAIR_IDS | {CRYPTO_PERPETUAL_FUNDING}
+
 RETIRED_CAPABILITY_IDS = frozenset(
     {"futures_bars", "research-decision-clock", "research-futures-day"}
 )
@@ -44,7 +61,7 @@ CANONICAL_CAPABILITY_IDS = MappingProxyType(
 )
 
 # Capabilities whose coverage cells carry an explicit positive interval in minutes.
-MINUTE_CAPABILITY_IDS = frozenset({FUTURE_BAR_MINUTE, SPOT_BAR_MINUTE})
+MINUTE_CAPABILITY_IDS = CRYPTO_MINUTE_IDS | {FUTURE_BAR_MINUTE, SPOT_BAR_MINUTE}
 
 # Previously issued minute revisions carry their own interval in each coverage cell.
 LEGACY_EXPLICIT_MINUTE_IDS = frozenset({"index-bar-minute"})

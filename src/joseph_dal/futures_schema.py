@@ -12,6 +12,7 @@ from joseph_api.symbol_utils import extract_variety_and_date
 
 from joseph_dal._selection import is_selector, parse_selector
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.exceptions import ArchiveAcquisitionError
 from joseph_dal.row_provider import RowProviderError, _clocked_fields
 from joseph_dal.schemas import (
     CONTRACT_CATALOG_V2,
@@ -158,10 +159,17 @@ def _numeric_validation_fields(*, terms: bool) -> tuple[str, ...]:
 
 
 def safe_validation_reason(error: BaseException) -> str | None:
-    """Return only bounded futures numeric validation diagnostics."""
+    """Return only bounded archive and futures validation diagnostics."""
+    if type(error) is ArchiveAcquisitionError:
+        return str(error)
     if type(error) is not RowProviderError:
         return None
     message = str(error)
+    if message in (
+        "invalid catalog completeness evidence",
+        "catalog completeness evidence missing for covered empty cells",
+    ):
+        return message
     match = re.fullmatch(
         r"(execution-terms|future-contract-catalog) "
         r"([A-Z0-9]{1,12}\.[A-Z0-9]{1,16}) "

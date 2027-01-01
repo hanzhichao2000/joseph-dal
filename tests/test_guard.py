@@ -2,15 +2,25 @@ import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "src" / "joseph_dal"
 # split so the public repo never holds the contiguous vendor name
-TERMS = ("cnequity", "akshare", "vnpy", "t" + "sl")
+TERMS = ("cnequity", "akshare", "vnpy", "binance", "t" + "sl")
+
+
+def provider_literal_hits(root):
+    hits = []
+    for path in sorted(root.rglob("*.py")):
+        text = path.read_text(encoding="utf-8").lower()
+        hits += [f"{path.relative_to(root)}: {t}" for t in TERMS if t in text]
+    return hits
 
 
 def test_host_contains_no_provider_literal():
-    hits = []
-    for path in sorted(ROOT.glob("*.py")):
-        text = path.read_text(encoding="utf-8").lower()
-        hits += [f"{path.name}: {t}" for t in TERMS if t in text]
+    hits = provider_literal_hits(ROOT)
     assert not hits, hits
+
+
+def test_host_guard_names_module_containing_archive_provider_literal(tmp_path):
+    (tmp_path / "fixture.py").write_text("SOURCE = 'Binance Vision'")
+    assert provider_literal_hits(tmp_path) == ["fixture.py: binance"]
 
 
 def storage_path_hits(text):
