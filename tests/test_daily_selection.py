@@ -1,7 +1,7 @@
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
 
 import pytest
 from joseph_api import RevisionFile, RevisionRecord
@@ -96,7 +96,18 @@ def result(path, name, events, version="2", source="test"):
                     ),
                 )
 
-    return PreflightResult((ScopedRevision(rev, scope, Provider()),), [], {})
+    from joseph_dal.preflight import _cells
+
+    manifest = {
+        "status": "success",
+        "capability_id": cap,
+        "source": source,
+        "schema_version": version,
+        "demand": _cells(scope),
+        "gaps": [],
+        "revisions": [{"record": json.loads(record.to_json()), "scope": _cells(scope)}],
+    }
+    return PreflightResult((ScopedRevision(rev, scope, Provider()),), [], manifest)
 
 
 @pytest.fixture
@@ -182,6 +193,46 @@ def test_retry(tmp_path, catalog):
         return result(tmp_path, "two", [(B, bar(B))])
 
     assert not bars.prepare(demand, retry).gaps
+
+
+@pytest.mark.parametrize("first_later", [True, False])
+@pytest.mark.parametrize("late_field", ["volume", "settle"])
+def test_selection_keeps_original_cutoff_when_views_are_reprojected(
+    tmp_path, catalog, first_later, late_field
+):
+    bars = DailyBars(catalog, CELL, CUTOFF, "test")
+    late = CUTOFF + timedelta(seconds=1)
+    demand = DataDemand(frozenset({PRODUCT}))
+    calls = []
+
+    def admit(cells):
+        calls.append(cells)
+        return result(
+            tmp_path,
+            "bars",
+            [(c, dict(bar(c), field_known_at={late_field: late})) for c in cells],
+        )
+
+    original = CUTOFF.astimezone(timezone(timedelta(hours=8)))
+    cutoffs = (late, original) if first_later else (original, late)
+    views = [bars.prepare(demand, admit, cutoff=cutoff) for cutoff in cutoffs]
+    early, later = (views[1], views[0]) if first_later else (views[0], views[1])
+    assert early.gaps == {PRODUCT: {A, B}}
+    assert not later.gaps
+    assert calls == [{A, B}]
+    inputs = {"catalog": catalog, "daily_bars": bars, "cutoff": CUTOFF}
+    plugin = FuturesUniverseFilter()
+    for selector in ("*1", "$1"):
+        selected = plugin.resolve(DAY, PREV, inputs, PRODUCT.symbol + selector, "i", {})
+        assert isinstance(selected, DataError if late_field == "volume" else Resolved)
+        if late_field == "settle":
+            assert selected.contract == B.symbol
+    selected = plugin.resolve(DAY, PREV, inputs, PRODUCT.symbol + "%1", "i", {})
+    assert isinstance(selected, Resolved) and selected.contract == A.symbol
+    threshold = plugin.resolve(DAY, PREV, inputs, PRODUCT.symbol + "%1", "i", {"min_volume": 1})
+    assert isinstance(threshold, DataError if late_field == "volume" else Resolved)
+    if late_field == "settle":
+        assert threshold.contract == A.symbol
 
 
 @pytest.mark.parametrize(
@@ -313,3 +364,162 @@ def test_strategy_daily_demand(tmp_path, catalog):
         plugin.daily_leg_demand([replace(near, selector="CFFEX.IF$1")])
     with pytest.raises(ValueError):
         FarRule(20, 1, 0)
+
+
+def test_catalog_ignores_ambient_binding_and_restores_it(tmp_path):
+    from dataclasses import replace
+
+    from joseph_dal.contract_binding import (
+        ContractBinding,
+        contract_binding_scope,
+        current_contract_binding,
+    )
+    from joseph_dal.daily_selection import daily_catalog
+
+    cat = result(tmp_path, "catalog", [(CELL, catalog_row(A)), (CELL, catalog_row(B))])
+    scoped = cat.revisions[0]
+
+    class BindingSensitiveProvider:
+        def coverage(self, revision):
+            assert current_contract_binding() is None
+            return scoped.provider.coverage(revision)
+
+        def iter_events(self, revision, capability):
+            assert current_contract_binding() is None
+            yield from scoped.provider.iter_events(revision, capability)
+            assert current_contract_binding() is None
+
+    cat = replace(cat, revisions=(replace(scoped, provider=BindingSensitiveProvider()),))
+    plugin = FuturesUniverseFilter()
+    demand = plugin.observation_demand(DAY, PREV, cat, CUTOFF, PRODUCT.symbol + "$1", config={})
+    bars = DailyBars(cat, CELL, CUTOFF, "test")
+    assert not bars.prepare(
+        demand, lambda cells: result(tmp_path, "bars", [(c, bar(c)) for c in cells])
+    ).gaps
+
+    def read():
+        rows, _ = daily_catalog(cat, CELL, CUTOFF)
+        chosen = plugin.resolve(
+            DAY,
+            PREV,
+            {"catalog": cat, "cutoff": CUTOFF, "daily_bars": bars},
+            PRODUCT.symbol + "$1",
+            "i",
+            {},
+        )
+        assert isinstance(chosen, Resolved)
+        return {row["symbol"] for row in rows}, chosen
+
+    expected_rows, expected = read()
+    assert expected_rows == {A.symbol, B.symbol} and expected.contract == B.symbol
+    for symbols in ((), (A.symbol,)):
+        binding = ContractBinding({(CELL.symbol, CELL.day): symbols})
+        with contract_binding_scope(binding):
+            actual_rows, actual = read()
+            assert current_contract_binding() is binding
+            assert actual_rows == expected_rows and actual == expected
+        assert current_contract_binding() is None
+    assert read() == (expected_rows, expected)
+
+
+def test_catalog_late_last_event_rejected_under_binding(tmp_path):
+    from dataclasses import replace
+
+    from joseph_dal.contract_binding import ContractBinding, contract_binding_scope
+    from joseph_dal.daily_selection import daily_catalog
+
+    cat = result(tmp_path, "catalog", [(CELL, catalog_row(A)), (CELL, catalog_row(B))])
+    scoped = cat.revisions[0]
+
+    class LateLast:
+        def coverage(self, revision):
+            return scoped.provider.coverage(revision)
+
+        def iter_events(self, revision, capability):
+            for cell, timestamp, row in scoped.provider.iter_events(revision, capability):
+                yield cell, timestamp + timedelta(microseconds=int(row["symbol"] == B.symbol)), row
+
+    cat = replace(cat, revisions=(replace(scoped, provider=LateLast()),))
+    for symbols in (None, (), (A.symbol,), None):
+        binding = None if symbols is None else ContractBinding({(CELL.symbol, CELL.day): symbols})
+        with (
+            contract_binding_scope(binding),
+            pytest.raises(ValueError, match="catalog event after cutoff"),
+        ):
+            daily_catalog(cat, CELL, CUTOFF)
+
+
+@pytest.mark.parametrize("later_first", [False, True])
+def test_daily_events_are_rechecked_at_each_cutoff(tmp_path, later_first):
+    from dataclasses import replace
+
+    cat = result(tmp_path, "catalog", [(CELL, catalog_row(A)), (CELL, catalog_row(B))])
+    base = result(tmp_path, "bars", [(c, bar(c)) for c in (A, B)])
+    scoped = base.revisions[0]
+
+    class LateBar:
+        def coverage(self, revision):
+            return scoped.provider.coverage(revision)
+
+        def iter_events(self, revision, capability):
+            for cell, timestamp, row in scoped.provider.iter_events(revision, capability):
+                yield cell, timestamp + timedelta(microseconds=int(cell == B)), row
+
+    late = replace(base, revisions=(replace(scoped, provider=LateBar()),))
+    bars = DailyBars(cat, CELL, CUTOFF, "test")
+    demand = DataDemand(frozenset({A, B}))
+    later = CUTOFF + timedelta(microseconds=1)
+    if later_first:
+        assert not bars.prepare(demand, lambda cells: late, cutoff=later).gaps
+    early = bars.prepare(demand, lambda cells: late, cutoff=CUTOFF)
+    assert early.gaps == {B: {B}}
+    assert set(early.rows) == {A}
+    assert not bars.prepare(demand, lambda cells: late, cutoff=later).gaps
+    from joseph_dal.daily_selection import daily_catalog
+
+    _, identities = daily_catalog(cat, CELL, CUTOFF)
+    with pytest.raises(ValueError, match="daily event after cutoff"):
+        bars.observations(frozenset({A, B}), identities, cutoff=CUTOFF)
+    chosen = FuturesUniverseFilter().resolve(
+        DAY,
+        PREV,
+        {"catalog": cat, "cutoff": CUTOFF, "daily_bars": bars},
+        PRODUCT.symbol + "$1",
+        "i",
+        {},
+    )
+    assert isinstance(chosen, DataError)
+
+
+def test_daily_decoder_isolated_from_outer_binding(tmp_path):
+    from dataclasses import replace
+
+    from joseph_dal.contract_binding import (
+        ContractBinding,
+        contract_binding_scope,
+        current_contract_binding,
+    )
+
+    cat = result(tmp_path, "catalog", [(CELL, catalog_row(A)), (CELL, catalog_row(B))])
+    base = result(tmp_path, "bars", [(c, bar(c)) for c in (A, B)])
+    scoped = base.revisions[0]
+
+    class BindingSensitiveBars:
+        def coverage(self, revision):
+            assert current_contract_binding() is None
+            return scoped.provider.coverage(revision)
+
+        def iter_events(self, revision, capability):
+            assert current_contract_binding() is None
+            yield from scoped.provider.iter_events(revision, capability)
+            assert current_contract_binding() is None
+
+    admitted = replace(base, revisions=(replace(scoped, provider=BindingSensitiveBars()),))
+    bars = DailyBars(cat, CELL, CUTOFF, "test")
+    binding = ContractBinding({(PRODUCT.symbol, PREV): (A.symbol,)})
+    with contract_binding_scope(binding):
+        coverage = bars.prepare(DataDemand(frozenset({PRODUCT})), lambda cells: admitted)
+        assert not coverage.gaps
+        assert {fact.cell for fact in coverage.rows[PRODUCT]} == {A, B}
+        assert current_contract_binding() is binding
+    assert current_contract_binding() is None

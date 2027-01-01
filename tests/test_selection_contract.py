@@ -1,9 +1,8 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 
 import pytest
 
 from joseph_dal import parse_selector
-from joseph_dal.ranked_futures import Contract, ContractBar, MarketDay, _rank
 
 
 @pytest.mark.parametrize(
@@ -23,35 +22,6 @@ def test_selector_grammar(selector, expected):
 def test_invalid_selector(selector):
     with pytest.raises(ValueError):
         parse_selector(selector)
-
-
-def test_open_interest_excludes_boundary_and_breaks_tie_by_maturity():
-    day = date(2024, 1, 5)
-    cutoff = datetime(2024, 1, 5, 18, tzinfo=UTC)
-    contracts = tuple(
-        Contract(s, day, day + timedelta(days=n)) for s, n in (("A", 10), ("Z", 11), ("B", 12))
-    )
-    bars = tuple(
-        ContractBar(
-            c.symbol,
-            day,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            cutoff,
-            "a" * 64,
-            open_interest=10,
-        )
-        for c in contracts
-    )
-    market = MarketDay("P", day, cutoff, contracts, cutoff, "b" * 64, bars)
-    decision = _rank(market, 1, 10)
-    assert decision.symbol == "Z"
-    assert decision.rule == "open_interest_min_days_10_symbol_v1"
-    assert decision.ir is not None
 
 
 @pytest.mark.parametrize("turnover", ["reported", "close_volume"])
@@ -79,35 +49,6 @@ def test_legacy_universe_resolver_is_not_importable():
     import joseph_dal
 
     assert find_spec(f"{joseph_dal.__name__}.universe") is None
-
-
-def test_rank_missing_precedes_invalid_turnover():
-    from joseph_dal.ranked_futures import RankedFuturesError, rank_turnover
-
-    day = date(2024, 1, 5)
-    cutoff = datetime(2024, 1, 5, 18, tzinfo=UTC)
-    contract = Contract("A", day, day + timedelta(days=10))
-    bar = ContractBar("A", day, 1, 1, 1, 1e308, 1e308, 1, cutoff, "a" * 64)
-    market = MarketDay("P", day, cutoff, (contract,), cutoff, "b" * 64, (bar,))
-    with pytest.raises(RankedFuturesError, match="missing_rank"):
-        rank_turnover(market, 2)
-    with pytest.raises(RankedFuturesError, match="invalid_field"):
-        rank_turnover(market, 1)
-
-
-def test_rank_turnover_uses_close_times_volume():
-    from joseph_dal.ranked_futures import rank_turnover
-
-    day = date(2024, 1, 5)
-    cutoff = datetime(2024, 1, 5, 18, tzinfo=UTC)
-    contracts = tuple(Contract(s, day, day + timedelta(days=10)) for s in ("A", "B"))
-    bars = (
-        ContractBar("A", day, 1, 1, 1, 1, 1, 100, cutoff, "a" * 64),
-        ContractBar("B", day, 2, 2, 2, 2, 1, 1, cutoff, "b" * 64),
-    )
-    decision = rank_turnover(MarketDay("P", day, cutoff, contracts, cutoff, "c" * 64, bars), 1)
-    assert decision.symbol == "B"
-    assert decision.rule == "turnover_close_volume_v1"
 
 
 @pytest.mark.parametrize(
@@ -227,22 +168,12 @@ def test_declaration_validation_messages_match_consumer(data, message):
     assert str(exc.value.errors()[0]["ctx"]["error"]) == message
 
 
-def test_ranked_open_interest_matches_core_at_expiry_boundary_and_ties():
+def test_open_interest_core_excludes_boundary_and_breaks_ties():
     from joseph_dal._selection import select
 
     day = date(2024, 1, 5)
-    cutoff = datetime(2024, 1, 5, 18, tzinfo=UTC)
-    contracts = tuple(
-        Contract(s, day, day + timedelta(days=n)) for s, n in (("X", 10), ("B", 11), ("A", 11))
-    )
-    bars = tuple(
-        ContractBar(c.symbol, day, 1, 1, 1, 1, 1, 1, cutoff, "a" * 64, open_interest=10)
-        for c in contracts
-    )
-    market = MarketDay("P", day, cutoff, contracts, cutoff, "b" * 64, bars)
     rows = [
-        {"symbol": c.symbol, "maturity_date": c.expiry, "open_interest": b.open_interest}
-        for c, b in zip(contracts, bars, strict=True)
+        {"symbol": symbol, "maturity_date": day + timedelta(days=days), "open_interest": 10}
+        for symbol, days in (("X", 10), ("B", 11), ("A", 11))
     ]
-    winner = select(rows, day, "%", 1, {"min_days_before_expiry": 10})
-    assert _rank(market, 1, 10).symbol == winner["symbol"] == "A"
+    assert select(rows, day, "%", 1, {"min_days_before_expiry": 10})["symbol"] == "A"

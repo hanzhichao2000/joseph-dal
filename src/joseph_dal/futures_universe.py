@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import date, datetime
@@ -28,7 +28,6 @@ from joseph_dal.daily_selection import (
     daily_catalog,
     is_research_catalog,
 )
-from joseph_dal.ranked_futures import PointInTimeWindow, point_in_time_window
 from joseph_dal.universe_filter import (
     DataDemand,
     DataError,
@@ -302,37 +301,6 @@ class FuturesUniverseFilter:
             legs.append(DailyLegs(main, rule, far, gap))
         return DailyLegPlan(frozenset(cells), tuple(legs))
 
-    def ranked_window(
-        self,
-        sessions: Sequence[date],
-        selector: str,
-        *,
-        contract_day_rows: Sequence[Mapping[str, Any]],
-        contract_catalog_rows: Mapping[date, Sequence[Mapping[str, Any]]],
-        cutoffs: Mapping[date, datetime],
-        rule: Literal["ratio", "raw"],
-        open_interest_min_days: int | None = None,
-    ) -> PointInTimeWindow:
-        """Build a ranked window from rows already admitted by the caller."""
-        from joseph_dal._futures_market import _build_market_inputs
-
-        product, marker, rank = parse_selector(selector)
-        selection = f"{marker}{rank}"
-        expected = "%" if open_interest_min_days is not None else "$"
-        if selection[0] != expected or selection[1:] not in ("1", "2"):
-            raise ValueError("selector is incompatible with ranked window")
-        markets, mappings = _build_market_inputs(
-            sessions, [product], contract_day_rows, contract_catalog_rows, cutoffs
-        )
-        return point_in_time_window(
-            sessions,
-            markets[product],
-            int(selection[1:]),
-            rule=rule,
-            contract_products=mappings,
-            open_interest_min_days=open_interest_min_days,
-        )
-
     @staticmethod
     def matches_selector(selector: str) -> bool:
         return is_selector(selector)
@@ -469,6 +437,13 @@ class FuturesUniverseFilter:
             return error("turnover configuration has been removed; use close times volume")
         if not _valid_config(config):
             return error("invalid filter configuration")
+        from joseph_dal.selection_evidence import SelectionEvidence
+
+        restricted = admitted_inputs.get("daily_bars")
+        if isinstance(restricted, SelectionEvidence) and "min_sessions_before_expiry" in config:
+            return error("restricted evidence lacks expiry calendar coverage")
+        if isinstance(restricted, SelectionEvidence):
+            return error("selection evidence requires a verified admission context")
         cutoff = admitted_inputs.get("cutoff")
         if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None or previous_day >= day:
             return error("incomplete admitted evidence")
@@ -534,7 +509,7 @@ class FuturesUniverseFilter:
                     bars = admitted_inputs.get("daily_bars")
                     if not isinstance(bars, DailyBars):
                         return error("missing admitted daily bars")
-                    obs_rows, obs_identities = bars.observations(cells, identities)
+                    obs_rows, obs_identities = bars.observations(cells, identities, cutoff=cutoff)
                 else:
                     obs_rows, obs_identities = admitted_observations(
                         admitted_inputs.get("observations"), cells

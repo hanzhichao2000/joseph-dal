@@ -1,4 +1,4 @@
-"""Construct ranked-futures inputs from caller-supplied admitted rows."""
+"""Construct physical price inputs from caller-supplied admitted rows."""
 
 import json
 from collections.abc import Mapping, Sequence
@@ -52,6 +52,8 @@ def _build_market_inputs(
     contract_day_rows: Sequence[Mapping[str, Any]],
     contract_catalog_rows: Mapping[date, Sequence[Mapping[str, Any]]],
     cutoffs: Mapping[date, datetime],
+    *,
+    research_members: Mapping[str, date] | None = None,
 ) -> tuple[dict[str, dict[date, MarketDay]], dict[date, ContractMapping]]:
     """Build session markets and contract mappings without selecting contracts."""
     markets: dict[str, dict[date, MarketDay]] = {product: {} for product in products}
@@ -68,6 +70,14 @@ def _build_market_inputs(
                 continue
             if any(
                 row.get(field) is None
+                and not (
+                    field == "listing_date"
+                    and research_members is not None
+                    and len(sessions) == 1
+                    and "listing_date" in row.get("missing", ())
+                    and row.get("symbol") in research_members
+                    and research_members[row["symbol"]] == row.get("maturity_date")
+                )
                 for field in (
                     "symbol",
                     "product",

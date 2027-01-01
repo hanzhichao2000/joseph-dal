@@ -142,8 +142,11 @@ existing cache or replay manifests and still requires the original pinned files.
 Keep work and cache directories outside the lake.
 
 DAL revalidates snapshot receipts, decoded rows, clocks and scope even on cache
-hits. The returned capability provenance carries `lake_snapshot`. Calendar
-`known_at` is provenance only. Mixed authority proofs, caller-supplied bindings,
+hits. The returned capability provenance carries `lake_snapshot`.
+For ordinary dictionary rows, the snapshot comparison treats timezone-aware
+top-level `known_at` values representing the same instant as equal. Other row
+contents remain part of the comparison, and changed instants are rejected.
+Calendar `known_at` is provenance only. Mixed authority proofs, caller-supplied bindings,
 partial windows, fallback sources and ordinary file registrations cannot use
 this path. Without lake inputs, ordinary authority and expected-record checks
 remain in force.

@@ -105,13 +105,38 @@ def revision_identity(record: Any) -> str:
 
 
 def admitted_catalog(result: Any, cell: Any, cutoff: datetime) -> tuple[list[Any], tuple[str, ...]]:
+    from joseph_dal.contract_binding import contract_binding_scope
+
+    # Catalog completeness describes the entire product roster. An ambient
+    # contract projection must not alter either provider decoding or the stream.
+    with contract_binding_scope(None):
+        return _admitted_catalog(result, cell, cutoff)
+
+
+def _admitted_catalog(
+    result: Any, cell: Any, cutoff: datetime
+) -> tuple[list[Any], tuple[str, ...]]:
     from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
-    from joseph_dal.preflight import PreflightResult
+    from joseph_dal.preflight import PreflightResult, _cells
     from joseph_dal.streaming import ScopedRevision, Stream, open_stream
     from joseph_dal.verify import AdmittedRevision
 
     if not isinstance(result, PreflightResult) or not isinstance(cell, CoverageCell):
         raise TypeError("missing admitted catalog")
+    if cell in result.gaps:
+        raise ValueError("catalog has an admitted gap")
+    target = _cells([cell])[0]
+    if (
+        not result.manifest
+        or not isinstance(result.manifest.get("demand"), list)
+        or target not in result.manifest["demand"]
+        or not isinstance(result.manifest.get("gaps"), list)
+        or target in result.manifest["gaps"]
+        or not isinstance(result.manifest.get("revisions"), list)
+        or result.manifest.get("status") != "success"
+        or result.manifest.get("capability_id") != cell.capability_id
+    ):
+        raise ValueError("invalid catalog preflight manifest")
     identities = []
     selected: list[Any] = []
     for scoped in result.revisions:
@@ -127,6 +152,21 @@ def admitted_catalog(result: Any, cell: Any, cutoff: datetime) -> tuple[list[Any
             or cell not in scoped.scope
         ):
             continue
+        if (
+            result.manifest.get("source") != record.source
+            or result.manifest.get("schema_version") != record.schema_version
+        ):
+            raise ValueError("catalog manifest source or schema mismatch")
+        matches = [
+            entry
+            for entry in result.manifest["revisions"]
+            if isinstance(entry, dict)
+            and entry.get("record") == record.model_dump(mode="json")
+            and isinstance(entry.get("scope"), list)
+            and target in entry["scope"]
+        ]
+        if len(matches) != 1:
+            raise ValueError("catalog manifest does not bind target revision")
         coverage = cast(Any, scoped.provider).coverage(revision)
         if (
             not isinstance(coverage, Coverage)
@@ -158,10 +198,14 @@ def admitted_catalog(result: Any, cell: Any, cutoff: datetime) -> tuple[list[Any
         selected.append(ScopedRevision(revision, frozenset({cell}), scoped.provider))
     if not selected:
         raise ValueError("missing admitted catalog")
-    stream: Stream[Any, Any] = open_stream(selected, "future-contract-catalog")
+    stream: Stream[Any, Any] = open_stream(
+        selected, "future-contract-catalog", isolate_binding=True
+    )
     try:
         rows = []
-        while stream.peek() is not None:
+        while (timestamp := stream.peek()) is not None:
+            if timestamp > cutoff:
+                raise ValueError("catalog event after cutoff")
             rows.append(stream.next())
     finally:
         stream.close()

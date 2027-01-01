@@ -23,12 +23,20 @@ the selected provider as `daily_bars` and the same admitted session catalog as
 `catalog`. For replay retain the original physical candidate manifest
 (`window.candidates[0].result.manifest`) and the catalog manifest or pin.
 The logical product scope alone cannot serve as a physical replay manifest.
+The roster reader isolates its catalog and bar decoding from any outer contract
+projection. An outer subset or empty binding therefore cannot hide a catalog
+member or change the winner. Catalog events after the decision cutoff reject
+the read rather than being filtered out.
 
 On an incomplete acquisition, `GapError.gaps` names affected original cells
 and `payload["physical_gaps"]` lists missing constituents. A subsequent
 allowed acquisition can reuse cached contracts. For a local file provider,
 `allow_partial=True` inspects existing coverage without dispatch. Its
 `daily_gaps` provenance lists missing contracts by view.
+When an authorized partial admission covers a requested catalog cell, obtain its
+target-only successful view with `window.select({catalog_cell})` before using it
+for selection. The combined partial result, an empty manifest, a target gap or a
+manifest that does not bind the target revision is not a selection input.
 
 ## Direct use with an admission callback
 
@@ -67,6 +75,10 @@ The filter checks the selected fields at the selection cutoff even if another
 consumer passed a later cutoff to `prepare`. Open interest drives `%1`, close
 times volume drives `$1`, and `*1` uses both. Minimum volume or open interest
 also requires that field. Without either threshold, `@1` needs only the catalog.
+The callback must return admitted revisions; `DailyBars` additionally retains
+each decoded event timestamp. A fact whose event is after the relevant cutoff
+remains a gap for that view even if its field clocks appear timely. Selection
+checks the event again when a later preparation has populated the cache.
 Contracts newly listed on the decision day need a separate same-day catalog
 for fetching that day's prices and cannot enter the previous-session ranking.
 
@@ -94,3 +106,49 @@ and reason. A missing far leg retains the valid main and cannot serve a spread.
 consumers. Two strategies sharing one main and one far request two cells in
 total regardless of roster size. This does not shrink the prior-session evidence
 needed to establish the main, nor replace explicit carried/exit demands.
+
+## Selection-only original evidence
+
+The selection-only original format is an experimental preparation interface.
+It verifies pinned bytes and produces rule-limited facts, but cannot establish
+source authorization from a caller-provided policy or pin. The Universe filter
+therefore rejects `SelectionEvidence` until a verified admission context can bind
+the authorized original, policy, catalog, calendar and intended use together.
+Ordinary complete V2 admission and selection remain available. A late row must
+not be converted into an early original by removing fields or changing clocks.
+
+The consumer must independently obtain the source owner's authorization and a trusted
+pin for the actual original bytes. A pin proves byte identity, not origin, units,
+permissions or completeness by itself. `SelectionEvidencePolicy` explicitly names the
+approved source, source version, exchange timezone, calendar source and units for all three supported
+fields; its version `1` supports only selection and the `research-18` and `actual`
+clock conventions. Installation does not authorize any source. `research-18` applies
+only when the source owner has established that the original is an ordinary daily
+observation under that convention. It does not establish historical actual arrival.
+`actual` requires the independent `actual_known_at` clock.
+
+The separately pinned revision has capability `future-bar`, schema
+`selection-original-1`, and exactly one file named `original.json`. This is a distinct
+original-evidence format, not a V2 daily revision. The original JSON must contain
+`schema`, `source`, `source_version`, `product`, ISO `day`, `timezone`, `ordinary`,
+`event_at`, `viewpoint`, `observed_at`, `actual_known_at`, `units`, `definitions` and
+`rows`. All times are ISO timestamps with timezones. Definitions must be
+`{"close":"session-close","volume":"session-volume","open_interest":"session-open-interest"}`.
+Each row contains only `symbol` and `fields`; each selected field contains `value`,
+`availability` and `known_at`. The two field clocks must describe the same instant.
+The original must contain exactly the complete active catalog demanded by the rule;
+missing, duplicated or different candidates fail. Field clocks and the source event
+must satisfy the original cutoff. `observed_at` is retained in the original and is
+not backdated to imply actual historical arrival.
+
+The separately admitted calendar must cover every civil day from the supplied previous
+session through the decision day, prove both endpoints are trading days and every
+intervening day is closed, and be visible at the cutoff. The preparation object re-verifies the pinned bytes, calendar and catalog when read.
+A decision-visible fact digest excludes unused fields and their clocks; the original
+revision identity stays in the separate preparation audit context. Changing the
+context, catalog, required fields or original file requires new preparation.
+A known actual arrival after cutoff, a future viewpoint in actual mode, or a required
+field clock after observation is currently rejected pending a defined clock policy. This initial path
+does not create a lake revision, supply a generic bar, perform fallback, or establish
+that a contract may be traded or settled. Keep the original pin and the independently
+admitted catalog and calendar pins together for replay.

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -10,7 +11,7 @@ from joseph_dal import CoverageCell
 from joseph_dal.coverage import CatalogCompleteness, Coverage
 from joseph_dal.daily_selection import DailyBars
 from joseph_dal.futures_universe import FuturesUniverseFilter, admitted_observations
-from joseph_dal.preflight import PreflightResult
+from joseph_dal.preflight import PreflightResult, _cells
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_registration import register_row_provider
 from joseph_dal.schemas import CONTRACT_CATALOG_V2, CONTRACT_DAY_V2, CONTRACT_OBSERVATION
@@ -64,7 +65,16 @@ def _inmem_result(cap, schema_version, events):
             for cell, row in events:
                 yield cell, STAMP, dict(row, known_at=row.get("known_at", STAMP))
 
-    return PreflightResult((ScopedRevision(rev, scope, Provider()),), [], {})
+    manifest = {
+        "status": "success",
+        "capability_id": cap,
+        "source": source,
+        "schema_version": schema_version,
+        "demand": _cells(scope),
+        "gaps": [],
+        "revisions": [{"record": json.loads(record.to_json()), "scope": _cells(scope)}],
+    }
+    return PreflightResult((ScopedRevision(rev, scope, Provider()),), [], manifest)
 
 
 def _catalog():

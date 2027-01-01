@@ -1256,6 +1256,38 @@ def _snapshot_inputs(
     research_catalog_cutoff: datetime | None = None,
     predicate: pa.compute.Expression | None = None,
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
+    requested = frozenset(demand)
+    daily = any(cell.capability_id == "future-bar" for cell in requested)
+    result = _snapshot_inputs_unchecked(
+        root,
+        pin,
+        requested,
+        scope_only=scope_only,
+        populate_cache=populate_cache,
+        research_evidence=research_evidence,
+        research_catalog_cutoff=research_catalog_cutoff,
+        predicate=predicate,
+    )
+    if scope_only or not daily:
+        return result
+    from joseph_dal.research_read_guard import guard_rows
+
+    rows, clocks, empty = result
+    guard_rows(root, pin, rows)
+    return rows, clocks, empty
+
+
+def _snapshot_inputs_unchecked(
+    root: Path,
+    pin: str,
+    demand: Iterable[CoverageCell],
+    *,
+    scope_only: bool = False,
+    populate_cache: bool = True,
+    research_evidence: dict[CoverageCell, dict[str, Any]] | None = None,
+    research_catalog_cutoff: datetime | None = None,
+    predicate: pa.compute.Expression | None = None,
+) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     root = root.resolve()
     requested = frozenset(demand)
     try:
