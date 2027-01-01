@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from math import isnan
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from joseph_api import AuthDeclaration
 
@@ -25,6 +25,9 @@ from joseph_dal.capability_ids import (
 )
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.protocols import Transport
+
+if TYPE_CHECKING:
+    from joseph_dal.crypto_history import FundingZeroEventDay
 
 Row = dict[str, Any]
 CellKey = Callable[[Row], CoverageCell]
@@ -718,6 +721,7 @@ class RowFetchResult:
     catalog_members: Mapping[CoverageCell, tuple[str, ...]] = field(default_factory=dict)
     research_mode: bool = False
     catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] = field(default_factory=dict)
+    funding_zero_days: Mapping[CoverageCell, FundingZeroEventDay] = field(default_factory=dict)
 
 
 FetchRows = Callable[[frozenset[CoverageCell]], Iterable[Row] | RowFetchResult]
@@ -1006,6 +1010,7 @@ class CryptoArchiveBinding:
     source: str
     dataset: str
     partition: Callable[[CoverageCell], str]
+    funding_inventory_sources: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -1014,6 +1019,11 @@ class CryptoArchiveBinding:
             or not isinstance(self.dataset, str)
             or not self.dataset.strip()
             or not callable(self.partition)
+            or not isinstance(self.funding_inventory_sources, tuple)
+            or any(
+                not isinstance(value, str) or not value.strip() or value == self.source
+                for value in self.funding_inventory_sources
+            )
         ):
             raise RowProviderError(
                 "archive binding requires a source, dataset and partition resolver"

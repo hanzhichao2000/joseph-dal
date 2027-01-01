@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from datetime import UTC, date, datetime
 from decimal import Decimal, Inexact, localcontext
 from functools import cache
@@ -25,6 +26,7 @@ from joseph_dal.capability_ids import (
     CRYPTO_SPOT_TRADE,
 )
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.partitioned import _unique_object
 from joseph_dal.row_provider import (
     CryptoArchiveBinding,
     Row,
@@ -53,6 +55,105 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _RATE_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE]([+-]?[0-9]{1,3}))?")
 _MAX_RATE_TEXT_LENGTH = 128
+FUNDING_ZERO_DAYS_PATH = "funding-zero-days.json"
+
+
+@dataclass(frozen=True)
+class FundingZeroEventDay:
+    """Bind an independently verified full-day inventory receipt to one source partition."""
+
+    archive_source: str
+    archive_dataset: str
+    archive_partition: str
+    archive_sha256: str
+    inventory_receipt: str
+    inventory_sha256: str
+
+    def validate(self, cell: CoverageCell, binding: CryptoArchiveBinding | None) -> None:
+        if cell.capability_id != CRYPTO_PERPETUAL_FUNDING or binding is None:
+            raise RowProviderError(f"{cell}: zero-event evidence requires a funding archive")
+        validate_crypto_cells(CRYPTO_PERPETUAL_FUNDING, frozenset({cell}))
+        assert cell.day is not None
+        if (
+            (self.archive_source, self.archive_dataset, self.archive_partition)
+            != (binding.source, binding.dataset, binding.partition(cell))
+            or not isinstance(self.archive_sha256, str)
+            or not _SHA256.fullmatch(self.archive_sha256)
+        ):
+            raise RowProviderError(
+                f"{cell}: zero-event evidence disagrees with the archive binding"
+            )
+        try:
+            if not isinstance(self.inventory_receipt, str) or len(self.inventory_receipt) > 8192:
+                raise ValueError
+            digest = sha256(self.inventory_receipt.encode()).hexdigest()
+            if digest != self.inventory_sha256 or digest == self.archive_sha256:
+                raise ValueError
+            receipt = json.loads(self.inventory_receipt, object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError):
+            raise RowProviderError(
+                f"{cell}: invalid independent funding inventory receipt"
+            ) from None
+        day_us = _MINUTES_PER_DAY * _MICROSECONDS_PER_MINUTE
+        start_us = (cell.day - _EPOCH.date()).days * day_us
+        if (
+            not isinstance(receipt, dict)
+            or receipt.keys()
+            != {"source", "product", "start_us", "end_us", "event_times_us", "coverage_sha256"}
+            or receipt["source"] not in binding.funding_inventory_sources
+            or receipt["product"] != cell.symbol
+            or type(receipt["start_us"]) is not int
+            or type(receipt["end_us"]) is not int
+            or receipt["start_us"] != start_us
+            or receipt["end_us"] != start_us + day_us
+            or receipt["event_times_us"] != []
+            or not isinstance(receipt["coverage_sha256"], str)
+            or not _SHA256.fullmatch(receipt["coverage_sha256"])
+            or receipt["coverage_sha256"] in (self.archive_sha256, digest)
+        ):
+            raise RowProviderError(f"{cell}: independent inventory must prove the full UTC day")
+
+
+def _encode_funding_zero_days(proofs: Mapping[CoverageCell, FundingZeroEventDay]) -> bytes:
+    return json.dumps(
+        [
+            {"day": str(cell.day), "symbol": cell.symbol, "proof": asdict(proof)}
+            for cell, proof in sorted(
+                proofs.items(), key=lambda item: (str(item[0].day), item[0].symbol or "")
+            )
+        ],
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+
+
+def _read_funding_zero_days(
+    revision: AdmittedRevision, empty: frozenset[CoverageCell]
+) -> dict[CoverageCell, FundingZeroEventDay]:
+    present = any(item.path == FUNDING_ZERO_DAYS_PATH for item in revision.record.files)
+    if not present and not empty:
+        return {}
+    if not present or not empty or revision.record.capability_id != CRYPTO_PERPETUAL_FUNDING:
+        raise RowProviderError("archive empty coverage requires matching funding zero-day evidence")
+    proofs: dict[CoverageCell, FundingZeroEventDay] = {}
+    try:
+        raw = json.loads(
+            revision.read_bytes(FUNDING_ZERO_DAYS_PATH), object_pairs_hook=_unique_object
+        )
+        if not isinstance(raw, list) or len(raw) != len(empty):
+            raise ValueError
+        for entry in raw:
+            if not isinstance(entry, dict) or entry.keys() != {"day", "symbol", "proof"}:
+                raise ValueError
+            cell = CoverageCell(
+                CRYPTO_PERPETUAL_FUNDING, date.fromisoformat(entry["day"]), entry["symbol"]
+            )
+            if cell not in empty or cell in proofs or entry["day"] != str(cell.day):
+                raise ValueError
+            proofs[cell] = FundingZeroEventDay(**entry["proof"])
+    except (TypeError, ValueError, RecursionError):
+        raise RowProviderError("invalid funding zero-day evidence in revision") from None
+    return proofs
 
 
 def _validate_funding_rate_text(cell: CoverageCell, evidence: Mapping[str, Any], rate: str) -> None:
@@ -274,12 +375,22 @@ def validate_crypto_history(
     archive_binding: CryptoArchiveBinding | None = None,
     revision: AdmittedRevision | None = None,
     summaries: Mapping[_SpotScope, SpotDaySummary] | None = None,
+    funding_zero_days: Mapping[CoverageCell, FundingZeroEventDay] | None = None,
 ) -> dict[CoverageCell, _CellInventory]:
     """Verify complete ordered cells and a single version of each archive partition."""
     inventories = {cell: _CellInventory() for cell in demand}
+    zero_days = funding_zero_days or {}
     # A verified legacy revision can lack interval evidence on every funding row.
-    require_hours: bool | None = True if revision is None else None
-    archive_versions: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+    require_hours: bool | None = True if revision is None or zero_days else None
+    archive_versions: dict[tuple[str, str, str | None, str], tuple[str, str]] = {}
+    for cell, proof in zero_days.items():
+        if cell not in demand or not isinstance(proof, FundingZeroEventDay):
+            raise RowProviderError(f"{cell}: unexpected funding zero-day evidence")
+        proof.validate(cell, archive_binding)
+        key = (proof.archive_source, proof.archive_dataset, cell.symbol, proof.archive_partition)
+        version = (proof.archive_sha256, proof.archive_sha256)
+        if archive_versions.setdefault(key, version) != version:
+            raise RowProviderError(f"{cell}: multiple versions of one archive partition")
     trade_ids = {
         cell.symbol: set[str]() for cell in demand if cell.capability_id == CRYPTO_SPOT_TRADE
     }
@@ -298,6 +409,8 @@ def validate_crypto_history(
     for cell, row in pairs:
         if cell not in inventories:
             raise RowProviderError(f"{cell}: crypto row outside requested coverage")
+        if cell in zero_days:
+            raise RowProviderError(f"{cell}: funding zero-event day carries rows")
         cap = cell.capability_id
         record = decode_crypto_row(cap, row)
         if crypto_row_cell_key(cap, row) != cell:
@@ -418,6 +531,8 @@ def validate_crypto_history(
             entry.clock_inventory = inventory
         entry.count += 1
     for cell, entry in inventories.items():
+        if cell in zero_days:
+            continue
         expected = (
             _MINUTES_PER_DAY
             if cell.capability_id in CRYPTO_MINUTE_IDS

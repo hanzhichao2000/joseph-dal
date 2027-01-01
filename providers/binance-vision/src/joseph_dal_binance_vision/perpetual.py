@@ -23,14 +23,15 @@ if TYPE_CHECKING:
     )
 
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.crypto_history import crypto_row_cell_key, encode_crypto_row
+from joseph_dal.crypto_history import FundingZeroEventDay, crypto_row_cell_key, encode_crypto_row
 from joseph_dal.exceptions import ArchiveAcquisitionError, ArchiveFailureCode
-from joseph_dal.row_provider import CryptoArchiveBinding, RowProviderSpec
+from joseph_dal.row_provider import CryptoArchiveBinding, RowFetchResult, RowProviderSpec
 
 from .archive import ArchiveReadError, Partition, VerifiedArchive, download, load_archive
 
 Fetch = Callable[[str], bytes]
-Inventory = Mapping[tuple[str, date], Mapping[int, int]]
+Inventory = Mapping[tuple[str, date], Mapping[int, int] | FundingZeroEventDay]
+_FUNDING_HISTORY_SOURCE = "https://fapi.binance.com/fapi/v1/fundingRate"
 _ROLES = {
     "trade": (
         "binance-vision-perpetual-trade-minute",
@@ -338,9 +339,17 @@ def _factory(
         assert cell.symbol is not None and cell.day is not None
         return _partition(_instrument(cell.symbol).exchange_symbol, cell.day, role).relative_path
 
-    def acquire(cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
+    binding = CryptoArchiveBinding(
+        "binance-vision",
+        dataset,
+        archive_partition,
+        funding_inventory_sources=(_FUNDING_HISTORY_SOURCE,) if role == "funding" else (),
+    )
+
+    def acquire(cells: frozenset[CoverageCell]) -> list[dict[str, Any]] | RowFetchResult:
         # Freeze independent event times and interval hours before any transport.
         schedules: dict[CoverageCell, tuple[tuple[int, int], ...]] = {}
+        zero_days: dict[CoverageCell, FundingZeroEventDay] = {}
         for cell in cells:
             if cell.capability_id != capability:
                 raise ValueError(f"{provider}: wrong capability in {cell!r}")
@@ -361,6 +370,16 @@ def _factory(
                         "missing_funding_inventory", cell, partition.relative_path
                     )
                 inventory = event_inventory[key]
+                if isinstance(inventory, FundingZeroEventDay):
+                    try:
+                        inventory.validate(cell, binding)
+                    except (TypeError, ValueError):
+                        raise ArchiveAcquisitionError(
+                            "invalid_funding_inventory", cell, partition.relative_path
+                        ) from None
+                    schedules[cell] = ()
+                    zero_days[cell] = inventory
+                    continue
                 schedule = tuple(inventory.items()) if isinstance(inventory, Mapping) else ()
                 start_us = _day_ms(cell.day) * 1000
                 if (
@@ -397,6 +416,11 @@ def _factory(
                     )
                 else:
                     expected = schedules[cell]
+                    zero_day = zero_days.get(cell)
+                    if zero_day is not None and zero_day.archive_sha256 != archive.sha256:
+                        raise ArchiveAcquisitionError(
+                            "funding_inventory_mismatch", cell, partition.relative_path
+                        )
                     if partition not in funding_rows:
                         funding_rows[partition] = _funding_with_text(archive, cell.symbol, cell.day)
                     records = [
@@ -442,6 +466,10 @@ def _factory(
                 raise ArchiveAcquisitionError(
                     "invalid_archive_rows", cell, partition.relative_path
                 ) from None
+        if zero_days:
+            return RowFetchResult(
+                output, covered_empty=frozenset(zero_days), funding_zero_days=zero_days
+            )
         return output
 
     return RowProviderSpec(
@@ -453,7 +481,7 @@ def _factory(
         fetch=acquire,
         supported_intervals=() if role == "funding" else (1,),
         source_identity=f"{provider}:vision-ms-v2",
-        archive_binding=CryptoArchiveBinding("binance-vision", dataset, archive_partition),
+        archive_binding=binding,
     )
 
 
