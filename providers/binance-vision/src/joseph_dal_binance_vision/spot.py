@@ -9,16 +9,15 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from decimal import Decimal, Inexact, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from urllib.request import urlopen
 
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.crypto_history import crypto_row_cell_key
+from joseph_dal.crypto_history import SpotDaySummary, crypto_row_cell_key, spot_decimal_context
 from joseph_dal.row_provider import CryptoArchiveBinding, RowProviderSpec
 
-from .archive import Partition, VerifiedArchive, load_archive
+from .archive import Partition, VerifiedArchive, download, load_archive
 
 if TYPE_CHECKING:
     from joseph_api import CryptoInstrument
@@ -27,11 +26,7 @@ if TYPE_CHECKING:
 
 SPOT_MINUTE = "crypto-spot-bar-minute"
 SPOT_TRADES = "crypto-spot-raw-trade"
-
-
-def _download(url: str) -> bytes:
-    with urlopen(url, timeout=60) as response:
-        return response.read()
+_download = partial(download, timeout=60)
 
 
 def _instrument(symbol: str) -> CryptoInstrument:
@@ -118,10 +113,16 @@ def _source(archive: VerifiedArchive, row: int, dataset: str) -> SourceEvidence:
     )
 
 
+def _unsigned(text: str) -> int:
+    if not text.isascii() or not text.isdigit():
+        raise ValueError("invalid integer field")
+    return int(text)
+
+
 def _stamp(value: str, unit: str) -> EpochTimestamp:
     from joseph_api.crypto_evidence import EpochTimestamp
 
-    return EpochTimestamp(value=int(value), unit=unit)
+    return EpochTimestamp(value=_unsigned(value), unit=unit)
 
 
 def _decimal(text: str) -> Decimal:
@@ -178,7 +179,7 @@ def verify_day(
     start_us = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp()) * 1_000_000
     bars: list[SpotClosedMinute] = []
     deliveries: list[TradeDelivery] = []
-    sums: list[list[Any] | None] = [None] * 1440
+    sums = SpotDaySummary()
     trade_count = 0
     seen_ids: set[int] = set()
     minimum_id: int | None = None
@@ -189,6 +190,7 @@ def verify_day(
             try:
                 if len(row) != 12:
                     raise ValueError(f"klines row {line}: expected 12 fields")
+                _decimal(row[11])  # Validate the unused source column too.
                 opened, closed = _stamp(row[0], unit), _stamp(row[6], unit)
                 if (
                     opened.microseconds != start_us + len(bars) * 60_000_000
@@ -208,7 +210,7 @@ def verify_day(
                         close=row[4],
                         base_volume=row[5],
                         quote_volume=row[7],
-                        trade_count=int(row[8]),
+                        trade_count=_unsigned(row[8]),
                         taker_buy_base_volume=row[9],
                         taker_buy_quote_volume=row[10],
                         closed=True,
@@ -222,12 +224,7 @@ def verify_day(
         if len(bars) != 1440:
             raise ValueError(f"klines: expected 1440 minutes, got {len(bars)}")
         diagnostics = _TradeDiagnostics(trades.partition.relative_path)
-        with localcontext() as ctx:
-            # A value has at most 64 characters, hence at most 64 integer and 62
-            # fractional digits. A bounded member has at most 10**9 records, so
-            # summing needs at most 64 + 62 + 10 significant digits.
-            ctx.prec = 160
-            ctx.traps[Inexact] = True
+        with spot_decimal_context():
             try:
                 for line, row in _rows(trades):
                     diagnostics.scanned = line
@@ -237,9 +234,7 @@ def verify_day(
                         diagnostics.add("malformed fields", location)
                         valid = False
                     try:
-                        trade_id = int(row[0])
-                        if trade_id < 0:
-                            raise ValueError("negative trade ID")
+                        trade_id = _unsigned(row[0])
                     except (ValueError, IndexError):
                         diagnostics.invalid_ids += 1
                         diagnostics.add("invalid trade ID", location)
@@ -292,31 +287,7 @@ def verify_day(
                         continue
                     price, base, quote = decimals
                     buy = row[5].lower() == "false"
-                    summary = sums[index]
-                    if summary is None:
-                        summary = [
-                            price,
-                            price,
-                            price,
-                            price,
-                            Decimal(0),
-                            Decimal(0),
-                            0,
-                            Decimal(0),
-                            Decimal(0),
-                        ]
-                        sums[index] = summary
-                    summary[1], summary[2], summary[3] = (
-                        max(summary[1], price),
-                        min(summary[2], price),
-                        price,
-                    )
-                    summary[4] += base
-                    summary[5] += quote
-                    summary[6] += 1
-                    if buy:
-                        summary[7] += base
-                        summary[8] += quote
+                    sums.add(index, price, base, quote, buy)
                     trade_count += 1
             except ArchiveScanError as exc:
                 raise ValueError(f"{diagnostics.describe(complete=False)}; {exc}") from exc
@@ -333,7 +304,7 @@ def verify_day(
                 expected += 1
             # Locate the first present ID after the first gap in the original order.
             for nearby_line, nearby_row in _rows(trades):
-                if int(nearby_row[0]) == next_id:
+                if _unsigned(nearby_row[0]) == next_id:
                     break
             diagnostics.add(
                 f"missing trade ID {expected}",
@@ -342,26 +313,8 @@ def verify_day(
             )
         if diagnostics.counts:
             raise ValueError(diagnostics.describe(complete=True))
-        fields = (
-            "open",
-            "high",
-            "low",
-            "close",
-            "base_volume",
-            "quote_volume",
-            "trade_count",
-            "taker_buy_base_volume",
-            "taker_buy_quote_volume",
-        )
-        for minute, (bar, actual) in enumerate(zip(bars, sums, strict=True)):
-            if actual is None:
-                raise ValueError(f"minute {minute}: no trades")
-            for field, value in zip(fields, actual, strict=True):
-                expected = getattr(bar, field)
-                if (expected if field == "trade_count" else Decimal(expected)) != value:
-                    raise ValueError(
-                        f"minute {minute}: {field} mismatch: bar={expected}, trades={value}"
-                    )
+        for minute, bar in enumerate(bars):
+            sums.check(minute, bar)
         if collect_trades or trade_sink is not None:
             for line, row in _rows(trades):
                 delivery = TradeDelivery(

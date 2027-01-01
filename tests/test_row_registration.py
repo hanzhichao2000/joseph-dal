@@ -858,3 +858,59 @@ def test_assumed_daily_time_is_replay_only(tmp_path):
     assert open_stream(result.revisions, "spot-bar").next()["close"] == 10
     with pytest.raises(ValueError, match="assumed replay"):
         open_stream(result.revisions, "spot-bar", cutoff=datetime(2024, 1, 3, tzinfo=UTC)).next()
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_archive_dispatch_and_storage_follow_descriptor(monkeypatch, tmp_path, paired):
+    from dataclasses import replace
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from joseph_dal import schemas
+    from joseph_dal.capability_ids import CRYPTO_PERPETUAL_FUNDING, CRYPTO_SPOT_TRADE
+    from joseph_dal.row_provider import CapabilityReview, CryptoArchiveBinding
+    from joseph_dal.verify import admit_receipt_file
+
+    cap = "fixture-archive-events"
+    original = schemas.capability_descriptor(
+        CRYPTO_SPOT_TRADE if paired else CRYPTO_PERPETUAL_FUNDING
+    )
+    schema = replace(original.schema, capability_id=cap)
+    renamed = replace(original, capability_id=cap, schema=schema)
+    descriptors = schemas.default_capability_registry(declared={cap: renamed})
+    monkeypatch.setattr(schemas, "_capability_registry", lambda: descriptors)
+    registry = SchemaRegistry()
+    registry.register(schema, review=CapabilityReview(cap, (), "fact", {"record": "archive"}))
+    cell = CoverageCell(cap, CELL_A.day, CELL_A.symbol)
+    row = {"day": cell.day, "symbol": cell.symbol, "record": "example"}
+
+    def fetch(cells):
+        assert not paired, "paired acquisition called the single-source transport"
+        return [row]
+
+    spec = RowProviderSpec(
+        "fixture",
+        cap,
+        schema.fields,
+        (),
+        lambda item: cell,
+        fetch,
+        archive_binding=CryptoArchiveBinding("fixture", cap, lambda item: "fixture.zip"),
+    )
+    if paired:
+        spec = replace(spec, pair_source_identity="fixture@1", fetch_pair=lambda *args: ([], []))
+    provider = register_row_provider(spec, registry=registry).provider()
+    assert provider.single_revision
+    if paired:
+        with pytest.raises(RowProviderError, match="explicit paired dispatch"):
+            list(provider.acquire(frozenset({cell}), target_dir=tmp_path))
+        return
+    (root,) = provider.acquire(frozenset({cell}), target_dir=tmp_path)
+    revision = admit_receipt_file(root, "receipt.json")
+    assert revision.read_bytes("boundary.txt") == date.max.isoformat().encode()
+    (path,) = (root / "partitions").glob("*.parquet")
+    assert pq.read_schema(path).field("record").type == pa.large_string()
+    ((seen, _, payload),) = provider.iter_events(revision, cap)
+    assert seen == cell and payload["record"] == "example"
+    assert not revision._partition_rows

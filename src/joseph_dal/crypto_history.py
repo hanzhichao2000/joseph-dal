@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, fields
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from functools import cache
 from hashlib import sha256
 from importlib import import_module
@@ -33,7 +34,10 @@ from joseph_dal.row_provider import (
 )
 
 if TYPE_CHECKING:
+    from joseph_dal.admission import AdmittedWindow
     from joseph_dal.batch import BatchProviderRegistration
+    from joseph_dal.row_provider import CapabilityDescriptorRegistry
+    from joseph_dal.verify import AdmittedRevision
 
 _RECORDS = {
     CRYPTO_SPOT_MINUTE: ("SpotClosedMinute", "SPOT", None),
@@ -99,6 +103,13 @@ def _clock_and_symbol(capability_id: str, record: Any) -> tuple[Any, str]:
     return clock, observation.instrument.symbol
 
 
+def _archive_convention(capability_id: str) -> str:
+    """Describe historical inspection without supplying any first-known clock."""
+    if capability_id in CRYPTO_MINUTE_IDS:
+        return "historical-viewpoint-bar-end-not-real-time-arrival"
+    return "database-post-eod-not-real-time-arrival"
+
+
 def encode_crypto_row(
     capability_id: str, record: Any, *, evidence: Mapping[str, Any] | None = None
 ) -> Row:
@@ -109,6 +120,7 @@ def encode_crypto_row(
         "day": stamp.date(),
         "symbol": symbol,
         "timestamp": stamp.isoformat(),
+        "availability_convention": _archive_convention(capability_id),
         **({"interval": 1} if capability_id in CRYPTO_MINUTE_IDS else {}),
         "record": record.model_dump_json(),
         **({"evidence": dict(evidence)} if evidence is not None else {}),
@@ -182,6 +194,69 @@ def validate_crypto_cutoff(capability_id: str, row: Row, cutoff: datetime) -> No
         raise RowProviderError(f"{capability_id}: record or field unavailable by cutoff")
 
 
+@contextmanager
+def spot_decimal_context() -> Iterator[None]:
+    """Sum archive quantities exactly, independent of the caller's precision."""
+    with localcontext() as ctx:
+        # Cover 64 integer and 62 fractional digits plus ten carry digits.
+        ctx.prec = 160
+        ctx.traps[Inexact] = True
+        try:
+            yield
+        except Inexact as exc:
+            raise RowProviderError("spot quantities exceed exact accumulation precision") from exc
+
+
+@dataclass
+class _SpotMinute:
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    base_volume: Decimal = Decimal(0)
+    quote_volume: Decimal = Decimal(0)
+    trade_count: int = 0
+    taker_buy_base_volume: Decimal = Decimal(0)
+    taker_buy_quote_volume: Decimal = Decimal(0)
+
+
+class SpotDaySummary:
+    """Accumulate executions in source order under spot_decimal_context."""
+
+    def __init__(self) -> None:
+        self.minutes: list[_SpotMinute | None] = [None] * _MINUTES_PER_DAY
+
+    def add(self, minute: int, price: Decimal, base: Decimal, quote: Decimal, buy: bool) -> None:
+        totals = self.minutes[minute]
+        if totals is None:
+            totals = self.minutes[minute] = _SpotMinute(price, price, price, price)
+        totals.high = max(totals.high, price)
+        totals.low = min(totals.low, price)
+        totals.close = price
+        totals.base_volume += base
+        totals.quote_volume += quote
+        totals.trade_count += 1
+        if buy:
+            totals.taker_buy_base_volume += base
+            totals.taker_buy_quote_volume += quote
+
+    def check(self, minute: int, bar: Any) -> None:
+        actual = self.minutes[minute]
+        if actual is None:
+            raise RowProviderError(f"minute {minute}: no trades")
+        for field in fields(actual):
+            expected = getattr(bar, field.name)
+            value = getattr(actual, field.name)
+            if Decimal(expected) != value:
+                raise RowProviderError(
+                    f"minute {minute}: {field.name} mismatch: bar={expected}, trades={value}"
+                )
+
+
+_SpotScope = tuple[date | None, str | None]
+_PAIR_MEMO = "\0paired-archive"
+
+
 @dataclass
 class _CellInventory:
     archive: tuple[str, str, str, str, str] | None = None
@@ -197,9 +272,13 @@ def validate_crypto_history(
     pairs: Iterable[tuple[CoverageCell, Mapping[str, Any]]],
     *,
     archive_binding: CryptoArchiveBinding | None = None,
+    revision: AdmittedRevision | None = None,
+    summaries: Mapping[_SpotScope, SpotDaySummary] | None = None,
 ) -> dict[CoverageCell, _CellInventory]:
     """Verify complete ordered cells and a single version of each archive partition."""
     inventories = {cell: _CellInventory() for cell in demand}
+    # A verified legacy revision can lack interval evidence on every funding row.
+    require_hours: bool | None = True if revision is None else None
     archive_versions: dict[tuple[str, str, str, str], tuple[str, str]] = {}
     trade_ids = {
         cell.symbol: set[str]() for cell in demand if cell.capability_id == CRYPTO_SPOT_TRADE
@@ -269,6 +348,25 @@ def validate_crypto_history(
             ):
                 raise RowProviderError(f"{cell}: missing or conflicting paired archive digest")
             entry.companion = companion
+            if summaries is not None:
+                summary = summaries[cell.day, cell.symbol]
+                minute = micros // _MICROSECONDS_PER_MINUTE % _MINUTES_PER_DAY
+                if cap == CRYPTO_SPOT_TRADE:
+                    trade = record.trade
+                    if trade.quote_quantity is None or trade.aggressor not in ("BUY", "SELL"):
+                        raise RowProviderError(f"{cell}: missing trade quote quantity or aggressor")
+                    summary.add(
+                        minute,
+                        Decimal(trade.price),
+                        Decimal(trade.base_quantity),
+                        Decimal(trade.quote_quantity),
+                        trade.aggressor == "BUY",
+                    )
+                else:
+                    try:
+                        summary.check(minute, record)
+                    except RowProviderError as exc:
+                        raise RowProviderError(f"{cell}: {exc}") from exc
         if cap in CRYPTO_MINUTE_IDS:
             if micros % (_MINUTES_PER_DAY * _MICROSECONDS_PER_MINUTE) != (
                 entry.count * _MICROSECONDS_PER_MINUTE
@@ -293,6 +391,20 @@ def validate_crypto_history(
             ):
                 raise RowProviderError(f"{cell}: funding requires an independent event inventory")
             assert isinstance(evidence, dict)
+            has_hours = "expected_interval_hours" in evidence
+            if require_hours is None:
+                require_hours = has_hours
+            if require_hours != has_hours:
+                raise RowProviderError(f"{cell}: inconsistent funding interval evidence")
+            if require_hours:
+                hours = evidence["expected_interval_hours"]
+                if (
+                    type(hours) is not int
+                    or hours <= 0
+                    or record.interval.unit != "h"
+                    or record.interval.value != hours
+                ):
+                    raise RowProviderError(f"{cell}: invalid or conflicting funding interval")
             _validate_funding_rate_text(cell, evidence, record.rate)
             inventory = tuple(raw)
             if (
@@ -315,7 +427,51 @@ def validate_crypto_history(
         )
         if entry.count == 0 or entry.count != expected:
             raise RowProviderError(f"{cell}: incomplete archive coverage ({entry.count} rows)")
+    if revision is not None and any(entry.companion for entry in inventories.values()):
+        # Keep the evidence on this verified reader, including when its coverage is reused.
+        revision._coverage_memo[_PAIR_MEMO] = inventories
     return inventories
+
+
+def _check_reciprocal(cell: CoverageCell, left: _CellInventory, right: _CellInventory) -> None:
+    assert left.archive is not None and right.archive is not None
+    if (
+        left.archive[0] != right.archive[0]
+        or left.companion != right.archive[4].lower()
+        or right.companion != left.archive[4].lower()
+    ):
+        raise RowProviderError(f"{cell}: conflicting reciprocal spot archive digests")
+
+
+def validate_paired_archives(
+    windows: Mapping[str, AdmittedWindow], registry: CapabilityDescriptorRegistry
+) -> None:
+    """Compare evidence only where both admitted scopes select the same UTC day and symbol."""
+    from joseph_dal.admission import AdmissionError
+
+    paired = [
+        window
+        for cap, window in windows.items()
+        if registry.for_capability(cap).policy.paired_archive
+    ]
+    if len(paired) < 2:
+        return
+    selected: dict[_SpotScope, _CellInventory | None] = {}
+    for window in paired:
+        for scoped in window.result.revisions:
+            inventory = scoped.revision._coverage_memo.get(_PAIR_MEMO, {})
+            for cell in scoped.scope:
+                key = (cell.day, cell.symbol)
+                entry = inventory.get(cell)
+                if key in selected:
+                    other = selected[key]
+                    if entry is None or other is None:
+                        raise AdmissionError(f"{cell}: missing paired archive evidence")
+                    try:
+                        _check_reciprocal(cell, entry, other)
+                    except RowProviderError as exc:
+                        raise AdmissionError(str(exc)) from exc
+                selected[key] = entry
 
 
 def acquire_crypto_spot_pair(
@@ -356,21 +512,17 @@ def acquire_crypto_spot_pair(
     minute_pairs = _archive_pairs(minute, minute_cells, minute_rows)
     trade_pairs = _archive_pairs(trade, trade_cells, trade_rows)
     del minute_rows, trade_rows
-    minute_evidence = validate_crypto_history(
-        minute_cells, minute_pairs, archive_binding=minute.archive_binding
-    )
-    trade_evidence = validate_crypto_history(
-        trade_cells, trade_pairs, archive_binding=trade.archive_binding
-    )
+    summaries = {scope: SpotDaySummary() for scope in trade_by_scope}
+    with spot_decimal_context():
+        trade_evidence = validate_crypto_history(
+            trade_cells, trade_pairs, archive_binding=trade.archive_binding, summaries=summaries
+        )
+        minute_evidence = validate_crypto_history(
+            minute_cells, minute_pairs, archive_binding=minute.archive_binding, summaries=summaries
+        )
     for cell, bars in minute_evidence.items():
-        trades = trade_evidence[trade_by_scope[cell.day, cell.symbol]]
-        assert bars.archive is not None and trades.archive is not None
-        if (
-            bars.archive[0] != trades.archive[0]
-            or bars.companion != trades.archive[4].lower()
-            or trades.companion != bars.archive[4].lower()
-        ):
-            raise RowProviderError(f"{cell}: conflicting reciprocal spot archive digests")
+        _check_reciprocal(cell, bars, trade_evidence[trade_by_scope[cell.day, cell.symbol]])
+    del summaries
 
     target_dir = Path(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)

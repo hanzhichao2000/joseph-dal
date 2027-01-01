@@ -7,7 +7,7 @@ name = "joseph-dal-binance-vision"
 version = "0.1.0"
 description = "Verified public historical archive provider for Joseph DAL"
 requires-python = ">=3.11"
-dependencies = ["joseph-dal", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.3"]
+dependencies = ["joseph-dal[parquet]", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.3"]
 
 [project.entry-points."joseph_dal.providers"]
 binance-vision-spot-minute = "joseph_dal_binance_vision:spot_minute"

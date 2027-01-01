@@ -19,6 +19,7 @@ from joseph_dal import (
     write_bundle_manifest,
 )
 from joseph_dal.batch import _BatchSource
+from joseph_dal.capability_ids import CRYPTO_HISTORY_IDS
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import GapError, SourceSpec, preflight
 from joseph_dal.preflight_cache import cached_preflight
@@ -121,25 +122,16 @@ def test_config_and_runtime_reject_cache_with_crypto_bundle(funding_pin, tmp_pat
     assert len(calls) == 1
 
 
-def test_config_and_runtime_agree_on_single_receipt_manifest(funding_pin, tmp_path):
-    request, manifest, root, pin, calls = funding_pin
+def test_expected_requires_explicit_revision_before_manifest_io(funding_pin, tmp_path):
+    request, manifest, _, _, calls = funding_pin
     capability = CRYPTO_PERPETUAL_FUNDING
-    path = tmp_path / "preflight.json"
-    path.write_text(json.dumps(manifest))
-    for value in (manifest, path):
+    for value in (
+        manifest,
+        tmp_path / "unreadable.json",
+        dict(manifest, revisions=[]),
+        dict(manifest, revisions=manifest["revisions"] * 2),
+    ):
         manifests = {capability: value}
-        validate_admission_config(
-            sources=request.sources,
-            replay_manifests=manifests,
-            expected_records=request.expected_records,
-        )
-        replay = replace(request, revisions={}, replay_manifests=manifests)
-        result = admit_capabilities(replay).capability(capability)
-        assert result.expected_record == pin
-        assert len(list(result.iter_events())) == 1
-
-    for rows in ([], manifest["revisions"] * 2):
-        manifests = {capability: dict(manifest, revisions=rows)}
         with pytest.raises(ValueError, match="exactly one pinned revision"):
             validate_admission_config(
                 sources=request.sources,
@@ -148,21 +140,21 @@ def test_config_and_runtime_agree_on_single_receipt_manifest(funding_pin, tmp_pa
             )
         with pytest.raises(ValueError, match="exactly one pinned revision"):
             admit_capabilities(replace(request, revisions={}, replay_manifests=manifests))
+        with pytest.raises(ValueError, match="independent expected record"):
+            validate_admission_config(sources=request.sources, replay_manifests=manifests)
+        with pytest.raises(ValueError, match="independent expected record"):
+            admit_capabilities(
+                replace(request, revisions={}, expected_records={}, replay_manifests=manifests)
+            )
+    assert len(calls) == 1
 
-    manifests = {capability: manifest}
-    with pytest.raises(ValueError, match="independent expected record"):
-        validate_admission_config(sources=request.sources, replay_manifests=manifests)
+
+def test_explicit_expected_cannot_alias_receipt(funding_pin, tmp_path):
+    request, _, root, _, calls = funding_pin
     alias = tmp_path / "expected-hardlink.json"
     alias.hardlink_to(root / "receipt.json")
     with pytest.raises(ValueError, match="independent of the receipt"):
-        admit_capabilities(
-            replace(
-                request,
-                revisions={},
-                replay_manifests=manifests,
-                expected_records={capability: alias},
-            )
-        )
+        admit_capabilities(replace(request, expected_records={CRYPTO_PERPETUAL_FUNDING: alias}))
     assert len(calls) == 1
 
 
@@ -254,3 +246,77 @@ def test_spot_minute_interval_across_pinned_cached_and_manifest_reads(api, tmp_p
     with pytest.raises(ValueError, match="interval"):
         CoverageCell(capability, DAY, _cell(capability).symbol)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cap", sorted(CRYPTO_HISTORY_IDS))
+def test_archive_availability_is_separate_from_acquisition_clock(api, cap):
+    from types import SimpleNamespace
+
+    from test_crypto_history import _record
+
+    from joseph_dal.crypto_history import encode_crypto_row
+    from joseph_dal.pit_availability import ACQUISITION_CLOCK, PitTally, summarize_pit_availability
+
+    cell = _cell(cap)
+    row = encode_crypto_row(cap, _record(api, cap, 0))
+    convention = (
+        "historical-viewpoint-bar-end-not-real-time-arrival"
+        if cell.interval
+        else "database-post-eod-not-real-time-arrival"
+    )
+    assert row.get("known_at") is None and "missing" not in row
+    tally = PitTally()
+    tally.add("fixture", cell, row)
+    scoped = SimpleNamespace(
+        revision=SimpleNamespace(record=SimpleNamespace(revision_id="fixture")), scope={cell}
+    )
+
+    def summary():
+        result = SimpleNamespace(
+            manifest={"pit_availability": tally.entries([("fixture", cell)])},
+            revisions=[scoped],
+        )
+        return summarize_pit_availability(cap, [result])
+
+    assert summary() == {"availability_convention": {convention: 1}}
+    tally.add("fixture", cell, {"availability_convention": None})
+    assert summary() == {"availability_convention": {convention: 1, ACQUISITION_CLOCK: 1}}
+
+
+def test_unlabelled_pin_replays_with_historical_caveat(api, tmp_path, monkeypatch):
+    from joseph_dal import row_store
+    from joseph_dal.pit_availability import summarize_pit_availability
+    from joseph_dal.verify import admit_receipt_file
+
+    cap = CRYPTO_PERPETUAL_FUNDING
+    calls = []
+    rows = _rows(api, cap)
+    # Reproduce the original v1 writer, which stored no convention on the row.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            row_store,
+            "normalize_row",
+            lambda spec, row: {
+                key: value for key, value in row.items() if key != "availability_convention"
+            },
+        )
+        registration, root, pin = _publish(api, cap, rows, calls, tmp_path / "data")
+    expected = tmp_path / "expected.json"
+    expected.write_text(pin.to_json())
+    request = AdmissionRequest(
+        demands={cap: {_cell(cap)}},
+        sources={cap: [registration.provider_id]},
+        providers={registration.provider_id: registration},
+        revisions={cap: [root]},
+        expected_records={cap: expected},
+        read_policy="strict_local",
+        work_dir=tmp_path / "work",
+    )
+    admitted = admit_capabilities(request).capability(cap)
+    ((_, row),) = admitted.iter_events()
+    convention = "database-post-eod-not-real-time-arrival"
+    assert row["availability_convention"] == convention and row["known_at"] is None
+    assert summarize_pit_availability(cap, [admitted.result]) == {
+        "availability_convention": {convention: 1}
+    }
+    assert len(calls) == 1 and admit_receipt_file(root, "receipt.json").record == pin

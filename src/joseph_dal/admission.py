@@ -1,8 +1,6 @@
 """Generic capability demand admission over DAL's preflight, stream and verify primitives.
 
-Configuration boundaries, independent expected records, canonical capability identities,
-minute intervals, authority lineage and declared projections live here so pinned, cached,
-minute-window and replay-manifest callers share one validation sequence.
+Pinned, cached, minute-window and replay-manifest callers share one validation sequence.
 """
 
 from __future__ import annotations
@@ -41,6 +39,7 @@ from joseph_dal.contract_binding import (
     is_canonical_product_name,
 )
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.crypto_history import validate_paired_archives
 from joseph_dal.daily_selection import DailyPlan, DailyViews, needs_daily_catalog
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
 from joseph_dal.futures_schema import (
@@ -1958,7 +1957,7 @@ def validate_admission_config(
         m.validate_expected_pin(
             registry.for_capability(capability),
             _config_path_count(revisions, capability=capability, option="revision"),
-            manifest_map.get(capability),
+            has_manifest=capability in manifest_map,
             has_expected=capability in expected_map,
         )
     market_pins = (revision_map.keys() | manifest_map.keys()) - {authority_capability}
@@ -2125,6 +2124,13 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         conflict = min(conflicts)
         raise AdmissionError(
             f"capability {conflict!r} appears in both revisions and replay manifests"
+        )
+    for capability in revision_paths.keys() | manifest_raw.keys() | expected_raw.keys():
+        m.validate_expected_pin(
+            registry.for_capability(capability),
+            len(revision_paths.get(capability, ())),
+            has_manifest=capability in manifest_raw,
+            has_expected=capability in expected_raw,
         )
     authority_capability = _authority_capability_id()
     if authority_capability in manifest_raw:
@@ -2314,20 +2320,11 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
         manifest_maps[capability] = parsed
 
     resolved_expected = bundle.expected_records() if bundle is not None else {}
-    for capability in revision_paths.keys() | manifest_maps.keys() | expected_raw.keys():
-        roots = revision_paths.get(capability, ())
-        manifest_root = m.validate_expected_pin(
-            registry.for_capability(capability),
-            len(roots),
-            manifest_maps.get(capability),
-            has_expected=capability in expected_raw,
-        )
-        if capability not in expected_raw:
-            continue
+    for capability, expected_path in expected_raw.items():
         record = _resolve_expected_record(
             capability=capability,
-            path=expected_raw[capability],
-            revisions=(manifest_root,) if manifest_root is not None else roots,
+            path=expected_path,
+            revisions=revision_paths[capability],
             provider_ids=validated_sources.get(capability, ()),
             providers=request.providers,
             base_dir=request.base_dir,
@@ -2990,6 +2987,7 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 f"insufficient coverage for capability {canonical!r}: "
                 f"{len(missing_required)} missing cells"
             ) from GapError(missing_required)
+    validate_paired_archives(windows, registry)
     m.finish_lake_scope(request, bundle, lake, derived_demands, validated_sources)
     return AdmissionResult(
         capabilities=capabilities,

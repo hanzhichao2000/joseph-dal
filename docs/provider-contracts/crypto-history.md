@@ -26,6 +26,14 @@ minute bars whose exclusive end is at or before it. Each included observation
 requires the API's independent row, field and revision clocks. Inspection without
 a cutoff preserves unknown availability.
 
+The row and the preflight availability summary carry an `availability_convention`.
+Minutes use `historical-viewpoint-bar-end-not-real-time-arrival`. Raw trades and
+funding events use `database-post-eod-not-real-time-arrival` for retrospective
+archive inspection. Neither label establishes when the archive was published or
+the row first became known. No event, bar-end or download clock fills in missing
+API clocks. Readers supply the same caveat for older unlabelled pins in memory
+and preserve their stored bytes and identities.
+
 The legacy `spot-bar-minute` and `future-bar-minute` schemas retain their existing
 interval and reader behavior. A lossless revision is admissible only under its
 registered crypto capability. Consumers can explicitly project the four prices
@@ -35,6 +43,11 @@ lossless pin for trade counts, quote volume, buyer-side volume and archive
 evidence. Trade, mark, index and funding each retain their own role and pin.
 
 ## Publish
+
+The capability descriptor's `exact_archive_replay` policy selects a single revision,
+a streaming row digest, bounded writes and reads without decoded-row caching.
+Its `paired_archive` policy requires explicit joint acquisition and pair evidence
+on replay. Each capability retains its own record validation.
 
 Use registered `RowProviderSpec` bindings and DAL revision storage. For perpetual
 prices and funding, DAL preflight dispatches one capability and validates its source
@@ -54,15 +67,28 @@ must identify the same qualified symbols and UTC days. The minute demand carries
 interval 1. The two registrations share one versioned pair source and one callback.
 DAL invokes the callback once with both cell sets. The callback reconciles each
 authorized archive pair and supplies the reciprocal ZIP hashes as
-`evidence.companion_source_revision`. DAL validates both results and publishes both
-revisions together. A trade ID must be unique for its qualified product across all
+`evidence.companion_source_revision`. Before publishing either revision, DAL aggregates
+the returned trades in source order and checks every minute's open, high, low, close,
+base and quote volume, trade count, and taker-buy base and quote volume. Missing
+trades or a mismatch prevent publication of both revisions. A trade ID must be unique
+for its qualified product across all
 days in the revision. Different products may reuse an ID, and different IDs at
 the same instant retain their source order. The returned roots can be read independently.
+When a request includes both capabilities, DAL checks the reciprocal archive digests
+for each qualified symbol and UTC day in both admitted scopes. Mismatched revisions
+fail admission even if each independent expected record is valid.
 
-For funding, the plugin supplies independently
-verified UTC event coordinates in `evidence.event_times_us` and the original CSV rate
-in `evidence.source_rate_text`. DAL checks both against the decoded events, including
-an exact bounded decimal conversion for exponent notation. Archive digests stay
+For funding, the plugin supplies independently verified UTC event coordinates in
+`evidence.event_times_us`, the expected positive integer hours for each row's event
+in `evidence.expected_interval_hours` and the original CSV rate in
+`evidence.source_rate_text`. DAL checks the decoded event against all three before
+publication and during pinned replay. The interval must use unit `h` and match the
+expected hours exactly. DAL uses bounded decimal conversion for exponent notation.
+Older verified pins with no interval evidence anywhere in the revision remain
+readable. These pins cannot establish independent interval verification. New
+publications always require this evidence, even when republishing old rows.
+
+Archive digests stay
 separate from the DAL revision digest. Perpetual archive failures such as a missing
 file, checksum mismatch, wrong timestamp unit, incomplete minutes, or an invalid
 funding inventory report a fixed reason and the affected capability, product, UTC
@@ -77,7 +103,7 @@ A failed cell leaves the request unresolved. Use a previously verified pin to ro
 
 ## Read offline
 
-Supply exactly one registered provider, one revision root or replay manifest, and its
+Supply exactly one registered provider, one revision root, and its
 independently retained expected record. This example assumes `provider_registration`,
 `revision_root`, `expected_record_path`, and `work_dir` are already configured paths or
 objects.
@@ -109,9 +135,11 @@ for _, row in session.capability(capability).iter_events():
 
 Pinned replay verifies identity, digests and coverage before reading the selected
 capability. A missing cell, altered pin or wrong role fails without a transport call.
-For a manifest, provide `replay_manifests` in place of `revisions` and keep the independent
-`expected_records` entry. Use a successful preflight result's `manifest` mapping or
-its saved JSON path. It must list exactly one receipt with the requested demand and scope.
+In generic admission, each `expected_records` entry requires exactly one explicit
+`revisions` root. A per-capability `replay_manifests` entry cannot supply that root.
+An ordinary manifest alone lacks independent evidence for these exact archives.
+For lower-level `preflight`, supply a trusted `expected_record` alongside the
+`SourceSpec` manifest. For grouped admission use a pinned bundle.
 
 To replay with a bundle, pass the verified preflight manifest to
 `role_from_preflight_manifest` and use `write_bundle_manifest` to store the role

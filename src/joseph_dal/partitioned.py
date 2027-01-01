@@ -18,10 +18,10 @@ from typing import TYPE_CHECKING, Any
 
 from joseph_api import RevisionFile, RevisionRecord, RevisionWindow
 
-from joseph_dal.capability_ids import CRYPTO_HISTORY_IDS
 from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.exceptions import RevisionVerificationError
 from joseph_dal.protocols import Window
+from joseph_dal.schemas import _row_policy
 from joseph_dal.verify import AdmittedRevision, _safe_path
 
 if TYPE_CHECKING:
@@ -620,7 +620,7 @@ def _iter_partition_rows(
         None if pushdown is None else pushdown.cells,
     )
     # Archive event sequences can contain millions of rows in one cell.
-    keep_decoded_rows = revision.record.capability_id not in CRYPTO_HISTORY_IDS
+    keep_decoded_rows = not _row_policy(revision.record.capability_id).exact_archive_replay
     cached = None
     if keep_decoded_rows:
         with revision._partition_rows_lock:

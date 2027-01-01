@@ -27,12 +27,28 @@ text, archive digest and row locator. Scientific notation is converted exactly t
 the API record while its source spelling remains in row evidence. Funding rates are published
 observations, not forecasts or account cash flows.
 
-A funding acquisition requires an independently established ordered inventory of expected
-UTC event times in microseconds for every requested product and day. Supply it to
-`perpetual_funding(event_inventory={(symbol, day): (event_us, ...)})`; the archive cannot
-supply its own completeness evidence. A missing or mismatching inventory fails the request.
-Successful checksum and a comparison against the same archive do not prove that the venue
-published every expected event. No unknown event is filled with zero.
+For each requested product and UTC day, supply an independent schedule mapping event times
+(UTC epoch microseconds) to the applicable positive integer interval in hours. Enter the events
+in strictly increasing time order. For example, the following synthetic schedule changes the
+interval at its second event.
+
+```python
+from datetime import date
+from joseph_dal_binance_vision.perpetual import perpetual_funding
+
+symbol = "BINANCE.LINEAR_PERP:BTCUSDT:USDT"
+day = date(2025, 1, 1)
+schedule = {1735689600015000: 8, 1735718400000000: 4}
+provider = perpetual_funding(event_inventory={(symbol, day): schedule})
+```
+
+Keep the schedule independent of the archive being checked. An effective exchange schedule
+or independently verified event records can supply the intervals. Elapsed time between rows
+alone cannot establish the interval at a frequency change or on a day with one event.
+Missing schedules, empty schedules and the previous time-only tuples fail before download.
+After checking the month for malformed rows and invalid or unordered event times, the provider
+compares each requested day's exact ordered times and hours against its schedule. Any mismatch
+leaves coverage unresolved. No missing event is filled with zero.
 
 Archive event times do not establish when values became known. Records without independent
 first-known evidence cannot satisfy point-in-time requests. DAL publishes and verifies each

@@ -224,34 +224,24 @@ class BundleManifestPlan:
 def validate_expected_pin(
     descriptor: CapabilityDescriptor,
     revision_count: int,
-    manifest: Any,
     *,
+    has_manifest: bool,
     has_expected: bool,
-) -> Path | None:
-    """Validate the pin shape and return its root when supplied as a parsed manifest."""
+) -> None:
+    """A per-capability replay manifest never replaces an explicit expected pin."""
     from joseph_dal.admission import AdmissionError
 
     capability = descriptor.capability_id
-    exact_archive = descriptor.policy.exact_archive_replay
-    if not has_expected:
-        if exact_archive and (revision_count or manifest is not None):
-            raise AdmissionError(f"{capability}: missing independent expected record")
-        return None
-    if revision_count == 1:
-        return None
-    if exact_archive and not revision_count:
-        # Configuration paths are parsed by runtime admission, with its base directory.
-        if isinstance(manifest, (str, Path)):
-            return None
-        if isinstance(manifest, Mapping):
-            rows = manifest.get("revisions")
-            if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], Mapping):
-                root = rows[0].get("root")
-                if isinstance(root, str) and root.strip():
-                    return Path(root)
-    raise AdmissionError(
-        f"expected record for capability {capability!r} requires exactly one pinned revision"
-    )
+    if has_expected and revision_count != 1:
+        raise AdmissionError(
+            f"expected record for capability {capability!r} requires exactly one pinned revision"
+        )
+    if (
+        descriptor.policy.exact_archive_replay
+        and (revision_count or has_manifest)
+        and not has_expected
+    ):
+        raise AdmissionError(f"{capability}: missing independent expected record")
 
 
 def check_expected_location(

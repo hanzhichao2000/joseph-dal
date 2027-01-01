@@ -21,7 +21,7 @@ from typing import Any
 
 from joseph_api import RevisionFile, RevisionRecord
 
-from joseph_dal.capability_ids import CRYPTO_HISTORY_IDS, MINUTE_CAPABILITY_IDS
+from joseph_dal.capability_ids import MINUTE_CAPABILITY_IDS
 from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
 from joseph_dal.partitioned import (
     Partition,
@@ -38,6 +38,7 @@ from joseph_dal.row_provider import (
     check_missing,
     normalize_row,
 )
+from joseph_dal.schemas import _row_policy
 from joseph_dal.verify import AdmittedRevision
 
 _EXACT_CLOCK: Any
@@ -266,6 +267,7 @@ def write_rows(
     except ImportError as exc:
         raise RowProviderError("row storage needs pyarrow; install the parquet extra") from exc
 
+    archive = _row_policy(spec.capability_id).exact_archive_replay
     last_stamp: datetime | None = None
     for path in sorted(by_partition):
         entries = sorted(
@@ -288,8 +290,7 @@ def write_rows(
 
         target = out_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        crypto = spec.capability_id in CRYPTO_HISTORY_IDS
-        batch_size = 32_768 if crypto else max(1, len(entries))
+        batch_size = 32_768 if archive else max(1, len(entries))
         with ExitStack() as writers:
             writer = None
             for start in range(0, max(1, len(entries)), batch_size):
@@ -355,12 +356,10 @@ def write_rows(
                         columns[name] = column(name, values, pa.string())
                     else:
                         # One month partition can exceed the 32-bit string offset with raw trades.
-                        record_type = (
-                            pa.large_string() if spec.capability_id in CRYPTO_HISTORY_IDS else None
-                        )
+                        record_type = pa.large_string() if archive else None
                         columns[name] = column(name, values, record_type)
                 table = pa.table(columns)
-                if crypto:
+                if archive:
                     if writer is None:
                         writer = writers.enter_context(
                             pq.ParquetWriter(target, table.schema, compression="zstd")

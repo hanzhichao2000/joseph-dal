@@ -10,8 +10,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, build_opener
 from zlib import error as ZlibError
 
+from joseph_dal.counters import report_transport_attempt
 from joseph_dal.exceptions import ArchiveFailureCode
 
 BASE_URL = "https://data.binance.vision/data/"
@@ -45,9 +47,25 @@ class ArchiveReadError(ValueError):
         self.code = code
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    """Keep a single request on the verified archive host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def download(url: str, *, timeout: int) -> bytes:
+    """Send a single request without implicit retries or redirect hops."""
+    with build_opener(_NoRedirect).open(url, timeout=timeout) as response:
+        return response.read()
+
+
 def _fetch_bytes(fetch: Callable[[str], bytes], url: str) -> bytes:
+    endpoint = "archive-checksum" if url.endswith(".CHECKSUM") else "archive-zip"
+    ok = False
     try:
         data = fetch(url)
+        ok = isinstance(data, bytes)
     except FileNotFoundError:
         raise ArchiveReadError("missing_archive", "missing archive") from None
     except HTTPError as exc:
@@ -56,7 +74,9 @@ def _fetch_bytes(fetch: Callable[[str], bytes], url: str) -> bytes:
         raise ArchiveReadError("archive_fetch_failed", "archive fetch failed") from None
     except Exception:  # noqa: BLE001 - injected downloaders may raise arbitrary exceptions
         raise ArchiveReadError("archive_fetch_failed", "archive fetch failed") from None
-    if not isinstance(data, bytes):
+    finally:
+        report_transport_attempt(endpoint, "ok" if ok else "failed", "initial", 1)
+    if not ok:
         raise ArchiveReadError("archive_fetch_failed", "archive fetch must return bytes")
     return data
 

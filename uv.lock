@@ -229,13 +229,13 @@ version = "0.1.0"
 source = { editable = "providers/binance-vision" }
 dependencies = [
     { name = "joseph-api" },
-    { name = "joseph-dal" },
+    { name = "joseph-dal", extra = ["parquet"] },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=v0.2.3" },
-    { name = "joseph-dal", editable = "." },
+    { name = "joseph-dal", extras = ["parquet"], editable = "." },
 ]
 
 [[package]]

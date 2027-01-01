@@ -97,10 +97,12 @@ def _record(api, cap, n, *, digest="a" * 64, rate="0.00000098"):
             {
                 "trade": {
                     "instrument": instrument,
-                    "trade_id": str(2 - n),
-                    "trade_time": _clock(START + 2),
+                    "trade_id": str(2 - n if n < 2 else n + 1),
+                    "trade_time": _clock(START + max(0, n - 1) * 60_000_000 + 2),
                     "price": "93599.900",
-                    "base_quantity": "0.00003000",
+                    "base_quantity": "0.00001500" if n < 2 else "0.00003000",
+                    "quote_quantity": "1.40399850" if n < 2 else "2.80799700",
+                    "aggressor": "SELL",
                 },
                 "source": source,
                 "clocks": {},
@@ -136,9 +138,11 @@ def _record(api, cap, n, *, digest="a" * 64, rate="0.00000098"):
             {
                 **candle,
                 "closed": True,
+                "high": candle["open"],
+                "low": candle["open"],
                 "base_volume": "0.00003000",
                 "quote_volume": "2.80799700",
-                "trade_count": 1,
+                "trade_count": 2 if n == 0 else 1,
                 "taker_buy_base_volume": "0",
                 "taker_buy_quote_volume": "0",
             }
@@ -156,12 +160,16 @@ def _record(api, cap, n, *, digest="a" * 64, rate="0.00000098"):
 
 def _rows(api, cap, *, digest=None):
     digest = digest or ("b" if cap == CRYPTO_SPOT_TRADE else "a") * 64
-    size = 1440 if cap in CRYPTO_MINUTE_IDS else 2 if cap == CRYPTO_SPOT_TRADE else 1
+    size = 1440 if cap in CRYPTO_MINUTE_IDS else 1441 if cap == CRYPTO_SPOT_TRADE else 1
     evidence = None
     if cap in SPOT_CAPS:
         evidence = {"companion_source_revision": ("a" if cap == CRYPTO_SPOT_TRADE else "b") * 64}
     elif cap == CRYPTO_PERPETUAL_FUNDING:
-        evidence = {"event_times_us": [START + 15000], "source_rate_text": "9.8E-7"}
+        evidence = {
+            "event_times_us": [START + 15000],
+            "expected_interval_hours": 8,
+            "source_rate_text": "9.8E-7",
+        }
     return [
         encode_crypto_row(cap, _record(api, cap, n, digest=digest), evidence=evidence)
         for n in range(size)
@@ -308,12 +316,13 @@ def test_each_capability_replays_twice_via_independent_expected_record(
         assert decode_crypto_row(cap, events[0][1]) == decode_crypto_row(cap, rows[0])
         assert result.result.revisions[0].revision.record == pin
         if cap == CRYPTO_SPOT_TRADE:
-            assert [(t, decode_crypto_row(cap, row).trade.trade_id) for t, row in events] == [
+            assert [(t, decode_crypto_row(cap, row).trade.trade_id) for t, row in events[:2]] == [
                 (events[0][0], "2"),
                 (events[0][0], "1"),
             ]
         if cap == CRYPTO_PERPETUAL_FUNDING:
             assert events[0][1]["evidence"]["source_rate_text"] == "9.8E-7"
+            assert events[0][1]["evidence"]["expected_interval_hours"] == 8
     assert len(calls) == 1
     with pytest.raises(ValueError, match="independent expected record"):
         admit_capabilities(replace(request, expected_records={}))
@@ -347,7 +356,7 @@ def test_cached_manifest_and_correction_do_not_substitute_pins(api, tmp_path):
         demands={cap: {_cell(cap)}},
         sources={cap: [registration.provider_id]},
         providers={registration.provider_id: registration},
-        replay_manifests={cap: cached.manifest},
+        revisions={cap: [root]},
         expected_records={cap: expected},
         read_policy="strict_local",
         work_dir=tmp_path / "manifest-work",
@@ -356,7 +365,7 @@ def test_cached_manifest_and_correction_do_not_substitute_pins(api, tmp_path):
     bundle = write_bundle_manifest(
         tmp_path / "bundle.json", {cap: role_from_preflight_manifest(cached.manifest)}
     )
-    with_bundle = replace(request, replay_manifests={}, expected_records={}, manifest=bundle)
+    with_bundle = replace(request, revisions={}, expected_records={}, manifest=bundle)
     assert (
         admit_capabilities(with_bundle).capability(cap).result.revisions[0].revision.record == pin
     )
@@ -413,7 +422,11 @@ def test_funding_source_rate_text_requires_exact_bounded_evidence(api, tmp_path,
     row = encode_crypto_row(
         cap,
         _record(api, cap, 0, rate=rate),
-        evidence={"event_times_us": [START + 15000], "source_rate_text": raw},
+        evidence={
+            "event_times_us": [START + 15000],
+            "expected_interval_hours": 8,
+            "source_rate_text": raw,
+        },
     )
     if valid:
         _, root, _ = _publish(api, cap, [row], [], tmp_path)
@@ -422,6 +435,78 @@ def test_funding_source_rate_text_requires_exact_bounded_evidence(api, tmp_path,
         with pytest.raises(RowProviderError, match="funding rate text"):
             _publish(api, cap, [row], [], tmp_path)
         assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "damage,reason",
+    [
+        ("truncated", "minute 1: no trades"),
+        ("price", "open mismatch"),
+        ("base_quantity", "base_volume mismatch"),
+        ("quote_quantity", "quote_volume mismatch"),
+        ("aggressor", "taker_buy_base_volume mismatch"),
+    ],
+)
+def test_spot_pair_reconciles_the_returned_trade_rows(api, tmp_path, damage, reason):
+    rows = _rows(api, CRYPTO_SPOT_TRADE)
+    if damage == "truncated":
+        rows = rows[:2]
+    else:
+        original = decode_crypto_row(CRYPTO_SPOT_TRADE, rows[0])
+        payload = original.model_dump(mode="json")
+        payload["trade"][damage] = "BUY" if damage == "aggressor" else "3"
+        rows[0] = encode_crypto_row(
+            CRYPTO_SPOT_TRADE,
+            api.TradeDelivery.model_validate(payload),
+            evidence=rows[0]["evidence"],
+        )
+    pair = _pair(api, [], trade_rows=rows)
+    with pytest.raises(RowProviderError, match=reason):
+        _acquire_pair(pair, tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("changed", SPOT_CAPS)
+def test_joint_spot_replay_checks_both_companion_digests(api, tmp_path, changed):
+    def publish(corrected):
+        cap = changed
+        rows = _rows(api, cap, digest="c" * 64) if corrected else None
+        pair = _pair(
+            api,
+            [],
+            minute_rows=rows if cap == CRYPTO_SPOT_MINUTE else None,
+            trade_rows=rows if cap == CRYPTO_SPOT_TRADE else None,
+        )
+        result = {}
+        roots = _acquire_pair(pair, tmp_path / "revisions")
+        for cap, root, reg in zip(SPOT_CAPS, roots, pair, strict=True):
+            expected = tmp_path / f"{cap}-{corrected}.json"
+            expected.write_text(admit_receipt_file(root, "receipt.json").record.to_json())
+            result[cap] = (reg, root, expected)
+        return result
+
+    def replay(pins):
+        return admit_capabilities(
+            AdmissionRequest(
+                demands={cap: {_cell(cap)} for cap in pins},
+                sources={cap: [reg.provider_id] for cap, (reg, _, _) in pins.items()},
+                providers={reg.provider_id: reg for reg, _, _ in pins.values()},
+                revisions={cap: [root] for cap, (_, root, _) in pins.items()},
+                expected_records={cap: pin for cap, (_, _, pin) in pins.items()},
+                read_policy="strict_local",
+                work_dir=tmp_path / "work",
+            )
+        )
+
+    original, corrected = publish(False), publish(True)
+    for pins in (original, corrected):
+        both = replay(pins)
+        for cap in SPOT_CAPS:
+            single = replay({cap: pins[cap]})
+            assert next(single.iter_events(cap)) == next(both.iter_events(cap))
+    for cap in SPOT_CAPS:
+        with pytest.raises(ValueError, match="reciprocal spot archive digests"):
+            replay({**original, cap: corrected[cap]})
 
 
 @pytest.mark.parametrize("damage", ["minute", "trade", "digest", "scope", "callback"])
@@ -527,7 +612,11 @@ def test_funding_cutoff_requires_both_observation_and_revision_clock(api, tmp_pa
     row = encode_crypto_row(
         cap,
         api.PublishedFundingRate.model_validate(payload),
-        evidence={"event_times_us": [START + 15000], "source_rate_text": "9.8E-7"},
+        evidence={
+            "event_times_us": [START + 15000],
+            "expected_interval_hours": 8,
+            "source_rate_text": "9.8E-7",
+        },
     )
     registration, root, pin = _publish(api, cap, [row], [], tmp_path / "data")
     expected = tmp_path / "expected.json"
@@ -581,9 +670,10 @@ def test_cutoff_admits_only_the_chronological_prefix(api, cap, tmp_path):
         boundary = START + 15_000
         later_boundary = START + 28_800_000_000
         if cap == CRYPTO_SPOT_TRADE:
+            later_boundary = START + 30_000
             first["trade"]["trade_time"] = _clock(boundary)
             nxt["trade"]["trade_time"] = _clock(later_boundary)
-            for field in ("trade_time", "price", "base_quantity"):
+            for field in ("trade_time", "price", "base_quantity", "quote_quantity", "aggressor"):
                 first[f"{field}_first_known"] = _clock(boundary)
         else:
             first["event_time"] = _clock(boundary)

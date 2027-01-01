@@ -7,6 +7,8 @@ import json
 from datetime import UTC, date, datetime
 from typing import Any
 
+from joseph_dal.counters import report_transport_attempt
+
 
 def compare_ccxt(exchange: Any, symbol: str, day: date, bars: list[Any]) -> dict[str, Any]:
     """Compare a complete closed day using a caller-supplied CCXT spot client."""
@@ -30,7 +32,14 @@ def compare_ccxt(exchange: Any, symbol: str, day: date, bars: list[Any]) -> dict
     page_sizes: list[int] = []
     while cursor < end:
         limit = min(1000, (end - cursor) // 60_000)
-        page = exchange.fetch_ohlcv(symbol, timeframe="1m", since=cursor, limit=limit)
+        ok = False
+        try:
+            page = exchange.fetch_ohlcv(symbol, timeframe="1m", since=cursor, limit=limit)
+            ok = True
+        finally:
+            report_transport_attempt(
+                "spot-ohlcv", "ok" if ok else "failed", "page" if page_sizes else "initial", limit
+            )
         if not page:
             raise ValueError(f"REST returned no rows at {cursor}")
         if len(page) > limit:

@@ -19,9 +19,6 @@ from joseph_api import AuthDeclaration
 from joseph_dal.capability_ids import (
     CANONICAL_CAPABILITY_IDS,
     CRYPTO_HISTORY_IDS,
-    CRYPTO_MINUTE_IDS,
-    CRYPTO_SPOT_PAIR_IDS,
-    MINUTE_CAPABILITY_IDS,
     RETIRED_CAPABILITY_IDS,
     retired_capability_error,
     retired_replacement,
@@ -342,6 +339,7 @@ class CapabilityPolicy:
     legacy_receipt_roles: Mapping[str, str] = field(default_factory=dict)
     exact_archive_replay: bool = False
     check_observation_clocks: bool = False
+    paired_archive: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -783,9 +781,14 @@ def _clocked_fields(row: Row, stamp: datetime, fields: Iterable[str]) -> Row:
 
 
 def _observation_after_cutoff(capability_id: str, timestamp: datetime, cutoff: datetime) -> bool:
-    """Cut off crypto bars at their exclusive end and other observations at their event time."""
-    if capability_id in CRYPTO_MINUTE_IDS:
-        return cutoff - timestamp < timedelta(minutes=1)
+    """Use the exclusive window end for clock-checked bars and event time otherwise."""
+    from joseph_dal.schemas import default_capability_registry
+
+    descriptor = default_capability_registry().descriptors_by_id.get(capability_id)
+    if descriptor is not None and descriptor.policy.check_observation_clocks and descriptor.minute:
+        if descriptor.minute_interval is None:
+            raise RowProviderError("clock-checked bars require a declared minute interval")
+        return cutoff - timestamp < timedelta(minutes=descriptor.minute_interval)
     return timestamp > cutoff
 
 
@@ -1042,14 +1045,16 @@ class RowProviderSpec:
     archive_binding: CryptoArchiveBinding | None = None
 
     def __post_init__(self) -> None:
+        from joseph_dal.schemas import _row_policy
+
         if (self.pair_source_identity is not None or self.fetch_pair is not None) and (
-            self.capability_id not in CRYPTO_SPOT_PAIR_IDS
+            not _row_policy(self.capability_id).paired_archive
             or not isinstance(self.pair_source_identity, str)
             or not self.pair_source_identity.strip()
             or not callable(self.fetch_pair)
         ):
             raise RowProviderError(
-                "paired spot acquisition requires a versioned source and callback"
+                "paired archive acquisition requires a versioned source and callback"
             )
         if self.archive_binding is not None and not isinstance(
             self.archive_binding, CryptoArchiveBinding
@@ -1187,6 +1192,8 @@ class SchemaRegistry:
         return capability_id in self._schemas
 
     def validate(self, spec: RowProviderSpec) -> RowProviderSpec:
+        from joseph_dal.schemas import default_capability_registry
+
         owner = f"row provider {spec.provider_id!r}"
         if (
             not isinstance(spec.supported_intervals, tuple)
@@ -1194,7 +1201,8 @@ class SchemaRegistry:
             or len(set(spec.supported_intervals)) != len(spec.supported_intervals)
         ):
             raise RowProviderError(f"{owner} has invalid supported intervals")
-        if spec.capability_id in MINUTE_CAPABILITY_IDS:
+        descriptor = default_capability_registry().descriptors_by_id.get(spec.capability_id)
+        if descriptor is not None and descriptor.minute:
             if not spec.supported_intervals:
                 raise RowProviderError(f"{owner} requires supported intervals")
         elif spec.supported_intervals:
@@ -1202,10 +1210,10 @@ class SchemaRegistry:
         if not isinstance(spec.provider_id, str) or not spec.provider_id.strip():
             raise RowProviderError("row provider requires a non-empty provider_id")
         schema = self.for_capability(spec.capability_id)
-        if spec.capability_id in CRYPTO_HISTORY_IDS:
+        if descriptor is not None and descriptor.policy.exact_archive_replay:
             if spec.archive_binding is None:
                 raise RowProviderError(f"{owner} requires a registered archive binding")
-            required_intervals = (1,) if spec.capability_id in CRYPTO_MINUTE_IDS else ()
+            required_intervals = (descriptor.minute_interval,) if descriptor.minute else ()
             if (
                 spec.supported_intervals != required_intervals
                 or spec.fields != ("record",)
@@ -1213,7 +1221,7 @@ class SchemaRegistry:
                 or "file" not in spec.transports
             ):
                 raise RowProviderError(
-                    f"{owner} requires the crypto record field, declared intervals and file replay"
+                    f"{owner} requires the archive record field, declared intervals and file replay"
                 )
         _check_names(spec.fields, owner=owner, label="fields")
         reserved = RESERVED_ROW_KEYS & set(spec.fields)
@@ -1445,6 +1453,11 @@ def _missing_fields(row: Row, required: tuple[str, ...]) -> tuple[str, ...]:
 
 def normalize_row(spec: RowProviderSpec | CapabilitySchema, row: Row) -> Row:
     """Normalize supported values before either storage or memory admission."""
+    if spec.capability_id in CRYPTO_HISTORY_IDS and row.get("availability_convention") is None:
+        # Older pinned rows predate the explicit caveat. Leave the stored revision untouched.
+        from joseph_dal.crypto_history import _archive_convention
+
+        return {**row, "availability_convention": _archive_convention(spec.capability_id)}
     if spec.capability_id == "execution-terms":
         from joseph_dal.schemas import INTRADAY_OPEN_FIELDS
 

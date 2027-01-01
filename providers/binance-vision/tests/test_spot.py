@@ -796,3 +796,114 @@ def test_corrupt_compressed_member_reports_unscanned_scope():
     message = str(failure.value)
     assert part.relative_path in message
     assert "archive scan not started; counts unavailable" in message
+
+
+@pytest.mark.parametrize(
+    ("dataset", "column", "value", "diagnostic"),
+    [
+        ("klines", 0, "1_735689600000000", "invalid integer"),
+        ("klines", 6, " 1735689659999999", "invalid integer"),
+        ("klines", 8, "0_1", "invalid integer"),
+        ("klines", 8, "１", "invalid integer"),
+        ("klines", 11, "garbage", "invalid decimal"),
+        ("trades", 0, "+1", "invalid trade ID"),
+        ("trades", 0, "１", "invalid trade ID"),
+        ("trades", 4, "1_735689600000000", "invalid timestamp"),
+    ],
+)
+def test_spot_rejects_malformed_number_text(dataset, column, value, diagnostic):
+    require_crypto()
+    day = date(2025, 1, 1)
+    files, fetch = fixture(day)
+    part = _partition("BTCUSDT", day, dataset)
+    with zipfile.ZipFile(io.BytesIO(files[part.relative_path])) as archive:
+        lines = archive.read(part.member).decode().splitlines()
+    first = lines[0].split(",")
+    first[column] = value
+    lines[0] = ",".join(first)
+    replace_archive(files, part, "\n".join(lines) + "\n")
+    with pytest.raises(ValueError, match=diagnostic):
+        verify_day("BINANCE.SPOT:BTCUSDT", day, fetch)
+
+
+@pytest.mark.parametrize("fail_at", [None, 1, 2])
+def test_archive_reports_each_transport_attempt(fail_at):
+    from joseph_dal.counters import source_counter_scope
+
+    day = date(2025, 1, 1)
+    _, fetch = fixture(day)
+    part = _partition("BTCUSDT", day, "klines")
+    calls = []
+
+    def tracked(url):
+        calls.append(url)
+        if len(calls) == fail_at:
+            raise TimeoutError
+        return fetch(url)
+
+    with source_counter_scope() as sink:
+        sink.begin_dispatch()
+        if fail_at is None:
+            load_archive(part, tracked)
+        else:
+            with pytest.raises(ValueError, match="archive fetch failed"):
+                load_archive(part, tracked)
+        sink.end_dispatch()
+    summary = sink.summary()
+    attempts = fail_at or 2
+    assert summary["measured"]
+    assert summary["initial"] == summary["attempts"] == len(calls) == attempts
+    assert summary["by_outcome"] == {
+        "ok": attempts - int(bool(fail_at)),
+        "failed": int(bool(fail_at)),
+    }
+    assert summary["by_endpoint"] == (
+        {"archive-checksum": 1} if fail_at == 1 else {"archive-checksum": 1, "archive-zip": 1}
+    )
+    assert summary["batch_sizes"] == {"min": 1, "max": 1, "sum": attempts}
+
+
+@pytest.mark.parametrize("role,timeout", [("spot", 60), ("perpetual", 30)])
+def test_default_archive_transport_sends_once_and_rejects_redirects(role, timeout, monkeypatch):
+    from email.message import Message
+    from urllib.request import HTTPSHandler
+    from urllib.response import addinfourl
+
+    from joseph_dal.counters import source_counter_scope
+
+    module = importlib.import_module(f"joseph_dal_binance_vision.{role}")
+    day = date(2025, 1, 1)
+    part = _partition("BTCUSDT", day, "klines")
+    calls = []
+
+    def send(self, request):
+        calls.append((request.full_url, request.timeout))
+        headers = Message()
+        headers["Location"] = "https://example.invalid/redirect"
+        result = addinfourl(io.BytesIO(), headers, request.full_url, 302)
+        result.msg = "Found"
+        return result
+
+    monkeypatch.setattr(HTTPSHandler, "https_open", send)
+    with source_counter_scope() as sink, pytest.raises(ValueError, match="archive fetch failed"):
+        load_archive(part, module._download)
+    assert calls == [
+        ("https://data.binance.vision/data/" + part.relative_path + ".CHECKSUM", timeout)
+    ]
+    assert sink.attempts == sink.failed == 1
+
+
+def test_rest_reports_each_page_including_failure():
+    from joseph_dal.counters import source_counter_scope
+
+    class Exchange:
+        def fetch_ohlcv(self, symbol, timeframe, since, limit):
+            if limit != 1000:
+                raise TimeoutError
+            return [[since + i * 60000, 2, 2, 2, 2, 1] for i in range(limit)]
+
+    with source_counter_scope() as sink, pytest.raises(TimeoutError):
+        compare_ccxt(Exchange(), "BTC/USDT", date(2025, 1, 1), comparison_bars())
+    assert sink.initial == sink.pages == sink.failed == sink.ok == 1
+    assert sink.by_endpoint == {"spot-ohlcv": 2}
+    assert sink.batch_sum == 1440

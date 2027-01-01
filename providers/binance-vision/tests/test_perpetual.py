@@ -35,6 +35,7 @@ JAN1_MS = 1735689600000
 JAN2_MS = 1735776000000
 FEB1_MS = 1738368000000
 JAN1_EVENTS_US = (1735689600015000, 1735718400000000)
+JAN1_SCHEDULE = {1735689600015000: 8, 1735718400000000: 4}
 PRICE_HEADER = (
     "open_time,open,high,low,close,volume,close_time,quote_volume,count,"
     "taker_buy_volume,taker_buy_quote_volume,ignore"
@@ -144,11 +145,16 @@ def test_funding_month_mapping_and_original_text():
     ]
     fetch, calls = archive_fetch([archive])
     expected = JAN1_EVENTS_US
-    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): expected})
+    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): JAN1_SCHEDULE})
     cell = CoverageCell(spec.capability_id, DAY, SYMBOL)
     rows = spec.fetch(frozenset({cell}))
     assert len(calls) == 2
-    assert rows[0]["evidence"] == {"event_times_us": list(expected), "source_rate_text": "9.8E-7"}
+    assert rows[0]["evidence"] == {
+        "event_times_us": list(expected),
+        "expected_interval_hours": 8,
+        "source_rate_text": "9.8E-7",
+    }
+    assert rows[1]["evidence"]["expected_interval_hours"] == 4
     assert decode_crypto_row(spec.capability_id, rows[0]).rate == "0.00000098"
     validate_crypto_history(frozenset({cell}), [(cell, row) for row in rows])
     rows[0]["evidence"]["source_rate_text"] = "9.9E-7"
@@ -164,7 +170,7 @@ def test_funding_unproven_and_wrong_inventory_fail():
         perpetual_funding(fetch=fetch).fetch(frozenset({cell}))
     assert calls == []
     with pytest.raises(ValueError, match="inventory mismatch"):
-        perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): (JAN1_MS * 1000,)}).fetch(
+        perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): {JAN1_MS * 1000: 8}}).fetch(
             frozenset({cell})
         )
 
@@ -196,9 +202,9 @@ def test_month_planning_fetch_once_per_partition_and_filter_days():
     feb = funding_archive(feb1)
     fetch, calls = archive_fetch([jan, feb])
     inventory = {
-        (SYMBOL, DAY): JAN1_EVENTS_US,
-        (SYMBOL, jan2): (1735776000001000,),
-        (SYMBOL, feb1): (1738368000015000, 1738396800000000),
+        (SYMBOL, DAY): JAN1_SCHEDULE,
+        (SYMBOL, jan2): {1735776000001000: 8},
+        (SYMBOL, feb1): {1738368000015000: 8, 1738396800000000: 4},
     }
     spec = perpetual_funding(fetch=fetch, event_inventory=inventory)
     cells = frozenset(CoverageCell(spec.capability_id, d, SYMBOL) for d in (DAY, jan2, feb1))
@@ -222,7 +228,7 @@ def test_funding_rejects_damage_outside_requested_day_and_digest_failure():
             else fetch(url)
         )
 
-    inventory = {(SYMBOL, DAY): JAN1_EVENTS_US}
+    inventory = {(SYMBOL, DAY): JAN1_SCHEDULE}
     spec = perpetual_funding(fetch=bad_fetch, event_inventory=inventory)
     with pytest.raises(ValueError, match="checksum mismatch"):
         spec.fetch(frozenset({CoverageCell(spec.capability_id, DAY, SYMBOL)}))
@@ -240,8 +246,7 @@ def test_funding_missing_archive_and_negative_rate_are_not_filled():
         calls.append(url)
         raise FileNotFoundError("missing archive")
 
-    expected = JAN1_EVENTS_US
-    spec = perpetual_funding(fetch=missing, event_inventory={(SYMBOL, DAY): expected})
+    spec = perpetual_funding(fetch=missing, event_inventory={(SYMBOL, DAY): JAN1_SCHEDULE})
     with pytest.raises(ValueError, match="missing archive"):
         spec.fetch(frozenset({CoverageCell(spec.capability_id, DAY, SYMBOL)}))
     assert len(calls) == 1 and calls[0].endswith(".CHECKSUM")
@@ -268,7 +273,7 @@ def test_funding_exact_midnight_belongs_only_to_next_day():
     archive = replace(archive, payload=archive.payload + f"{JAN2_MS},8,0\n".encode())
     fetch, _ = archive_fetch([archive])
     expected = JAN1_EVENTS_US
-    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): expected})
+    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): JAN1_SCHEDULE})
     rows = spec.fetch(frozenset({CoverageCell(spec.capability_id, DAY, SYMBOL)}))
     assert len(rows) == 2
     assert all(
@@ -277,7 +282,7 @@ def test_funding_exact_midnight_belongs_only_to_next_day():
     )
     next_day = date(2025, 1, 2)
     next_spec = perpetual_funding(
-        fetch=fetch, event_inventory={(SYMBOL, next_day): (1735776000000000,)}
+        fetch=fetch, event_inventory={(SYMBOL, next_day): {1735776000000000: 8}}
     )
     next_rows = next_spec.fetch(
         frozenset({CoverageCell(next_spec.capability_id, next_day, SYMBOL)})
@@ -491,7 +496,7 @@ def test_funding_frozen_inventory_rejects_changed_archive(damage):
         lines[-1] = lines[-1].replace(b"1735718400000", b"1735718400001")
     archive = replace(archive, payload=b"\n".join(lines) + b"\n")
     fetch, calls = archive_fetch([archive])
-    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): JAN1_EVENTS_US})
+    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): JAN1_SCHEDULE})
     cell = CoverageCell(spec.capability_id, DAY, SYMBOL)
     with pytest.raises(ValueError, match="funding inventory mismatch"):
         spec.fetch(frozenset({cell}))
@@ -525,9 +530,71 @@ def test_falsey_injected_fetch_is_used_without_default_transport(role, monkeypat
         cell = CoverageCell(spec.capability_id, DAY, SYMBOL, 1)
         expected_count = 1440
     else:
-        spec = perpetual_funding(fetch=injected, event_inventory={(SYMBOL, DAY): JAN1_EVENTS_US})
+        spec = perpetual_funding(fetch=injected, event_inventory={(SYMBOL, DAY): JAN1_SCHEDULE})
         cell = CoverageCell(spec.capability_id, DAY, SYMBOL)
         expected_count = 2
     rows = spec.fetch(frozenset({cell}))
     assert len(rows) == expected_count
     assert len(calls) == 2 and calls[0].endswith(".CHECKSUM")
+
+
+@pytest.mark.usefixtures("crypto_models")
+@pytest.mark.parametrize("hours", [(240, 240), (8, 8), (4, 8), (7777, 4)])
+def test_funding_requires_matching_interval_for_every_event(hours):
+    archive = funding_archive()
+    payload = archive.payload.replace(b",8,", f",{hours[0]},".encode()).replace(
+        b",4,-", f",{hours[1]},-".encode()
+    )
+    fetch, calls = archive_fetch([replace(archive, payload=payload)])
+    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): JAN1_SCHEDULE})
+    cell = CoverageCell(spec.capability_id, DAY, SYMBOL)
+    with pytest.raises(ValueError, match="funding inventory mismatch"):
+        spec.fetch(frozenset({cell}))
+    assert len(calls) == 2
+
+
+@pytest.mark.usefixtures("crypto_models")
+@pytest.mark.parametrize(
+    "inventory",
+    [
+        JAN1_EVENTS_US,
+        {},
+        {JAN1_EVENTS_US[0]: None},
+        {JAN1_EVENTS_US[0]: 0},
+        {JAN1_EVENTS_US[0]: True},
+        {JAN1_EVENTS_US[0]: "8"},
+        {JAN1_EVENTS_US[1]: 4, JAN1_EVENTS_US[0]: 8},
+        {JAN2_MS * 1000: 8},
+    ],
+)
+def test_funding_insufficient_interval_evidence_fails_before_transport(inventory):
+    fetch, calls = archive_fetch([funding_archive()])
+    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): inventory})
+    cell = CoverageCell(spec.capability_id, DAY, SYMBOL)
+    with pytest.raises(ValueError, match="invalid funding inventory"):
+        spec.fetch(frozenset({cell}))
+    assert calls == []
+
+
+@pytest.mark.usefixtures("crypto_models")
+@pytest.mark.parametrize("damage", ["value", "unit", "remove"])
+def test_funding_rejects_interval_mutation_after_fetch(tmp_path, damage):
+    fetch, _ = archive_fetch([funding_archive()])
+    spec = perpetual_funding(fetch=fetch, event_inventory={(SYMBOL, DAY): JAN1_SCHEDULE})
+    cell = CoverageCell(spec.capability_id, DAY, SYMBOL)
+
+    def mutate(cells):
+        rows = spec.fetch(cells)
+        row = rows[1]
+        if damage == "remove":
+            row["evidence"].pop("expected_interval_hours", None)
+        else:
+            record = json.loads(row["record"])
+            record["interval"][damage] = 240 if damage == "value" else "m"
+            row["record"] = json.dumps(record)
+        return rows
+
+    registration = register_row_provider(replace(spec, fetch=mutate), registry=default_registry())
+    with pytest.raises(ValueError, match="funding interval"):
+        list(registration.provider().acquire(frozenset({cell}), target_dir=tmp_path))
+    assert not list(tmp_path.iterdir())

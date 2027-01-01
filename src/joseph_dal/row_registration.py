@@ -22,7 +22,6 @@ from joseph_dal.batch import BatchProviderRegistration, _BatchSource, discover_b
 from joseph_dal.capability_ids import (
     CANONICAL_CAPABILITY_IDS,
     CRYPTO_HISTORY_IDS,
-    CRYPTO_SPOT_PAIR_IDS,
     MINUTE_CAPABILITY_IDS,
 )
 from joseph_dal.coverage import Coverage, CoverageCell
@@ -49,6 +48,7 @@ from joseph_dal.row_store import (
     supplies_fields,
     write_rows,
 )
+from joseph_dal.schemas import _row_policy
 from joseph_dal.verify import AdmittedRevision
 
 
@@ -126,7 +126,8 @@ def _fetch(
     research_evidence_out: dict[CoverageCell, Mapping[str, Any]] | None = None,
 ) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell], dict[CoverageCell, datetime]]:
     validate_intervals(spec, demand)
-    if spec.capability_id in CRYPTO_SPOT_PAIR_IDS:
+    policy = _row_policy(spec.capability_id)
+    if policy.paired_archive:
         raise RowProviderError(
             f"{spec.capability_id} acquisition requires explicit paired dispatch"
         )
@@ -143,15 +144,18 @@ def _fetch(
             raise RowProviderError("catalog members require explicit research mode")
     else:
         rows, empty = result, frozenset()
-    if spec.capability_id in CRYPTO_HISTORY_IDS:
-        from joseph_dal.crypto_history import validate_crypto_history
-
+    if policy.exact_archive_replay:
         if empty or attestation is not None or completeness or catalog_members or catalog_evidence:
             raise RowProviderError(f"{spec.capability_id} requires explicit archive records")
         # Reuse demand cells throughout packaging. A raw trade day can carry millions of rows.
         requested_cells = {cell: cell for cell in demand}
         pairs = [(requested_cells.get(cell, cell), row) for cell, row in iter_cells(spec, rows)]
-        validate_crypto_history(demand, pairs, archive_binding=spec.archive_binding)
+        if spec.capability_id in CRYPTO_HISTORY_IDS:
+            from joseph_dal.crypto_history import validate_crypto_history
+
+            validate_crypto_history(demand, pairs, archive_binding=spec.archive_binding)
+        elif {cell for cell, _ in pairs} != demand:
+            raise RowProviderError("archive rows must cover exactly the requested cells")
         return pairs, frozenset(), {}
 
     pairs = list(iter_cells(spec, rows))
@@ -486,13 +490,14 @@ def register_row_provider(
     declared_transports = spec.transports if transports is None else transports
     replay_only = published_only
     empty_attestation = covered_empty
+    policy = _row_policy(spec.capability_id)
 
     class Provider:
         provider_id = spec.provider_id
         source = spec.source
         transports = declared_transports
         published_only = replay_only
-        single_revision = spec.capability_id in CRYPTO_HISTORY_IDS
+        single_revision = policy.exact_archive_replay
         receipt_name = "receipt.json"
         cache_default = spec.cache_default
         row_spec = spec
@@ -560,33 +565,31 @@ def register_row_provider(
             if revision.record.schema_version != schema_version:
                 return cast(Coverage, previous_offline().coverage(revision))
             manifest = read_partition_manifest(revision)
+            if policy.paired_archive:
+                if not any(item.path == PAIR_SOURCE_PATH for item in revision.record.files):
+                    raise RowProviderError("archive revision has no paired dispatch evidence")
+                pair_source = json.loads(revision.read_bytes(PAIR_SOURCE_PATH))
+                value = (
+                    pair_source.get("source_identity") if isinstance(pair_source, dict) else None
+                )
+                if (
+                    not isinstance(value, str)
+                    or not value.strip()
+                    or (
+                        spec.pair_source_identity is not None and spec.pair_source_identity != value
+                    )
+                ):
+                    raise RowProviderError("archive revision pair source identity mismatch")
+            if policy.exact_archive_replay and manifest.empty_cells:
+                raise RowProviderError("archive revisions cannot declare empty cells")
             if spec.capability_id in CRYPTO_HISTORY_IDS:
                 from joseph_dal.crypto_history import validate_crypto_history
 
-                if spec.capability_id in CRYPTO_SPOT_PAIR_IDS:
-                    if not any(item.path == PAIR_SOURCE_PATH for item in revision.record.files):
-                        raise RowProviderError("spot revision has no paired dispatch evidence")
-                    pair_source = json.loads(revision.read_bytes(PAIR_SOURCE_PATH))
-                    value = (
-                        pair_source.get("source_identity")
-                        if isinstance(pair_source, dict)
-                        else None
-                    )
-                    if (
-                        not isinstance(value, str)
-                        or not value.strip()
-                        or (
-                            spec.pair_source_identity is not None
-                            and spec.pair_source_identity != value
-                        )
-                    ):
-                        raise RowProviderError("spot revision pair source identity mismatch")
-                if manifest.empty_cells:
-                    raise RowProviderError("crypto archive revisions cannot declare empty cells")
                 validate_crypto_history(
                     manifest.coverage.cells,
                     ((cell, row) for cell, _, row in iter_rows(revision, spec=spec)),
                     archive_binding=spec.archive_binding,
+                    revision=revision,
                 )
             return coverage_from_manifest(
                 manifest,

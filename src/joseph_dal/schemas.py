@@ -11,6 +11,7 @@ from joseph_dal.capability_ids import (
     CANONICAL_CAPABILITY_IDS,
     CRYPTO_HISTORY_IDS,
     CRYPTO_MINUTE_IDS,
+    CRYPTO_SPOT_PAIR_IDS,
     FUTURES_OPEN,
 )
 
@@ -492,6 +493,7 @@ _CAPABILITY_POLICY: Mapping[str, CapabilityPolicy] = {
         cap: CapabilityPolicy(
             minute=cap in CRYPTO_MINUTE_IDS,
             exact_archive_replay=True,
+            paired_archive=cap in CRYPTO_SPOT_PAIR_IDS,
             check_observation_clocks=True,
         )
         for cap in CRYPTO_HISTORY_IDS
@@ -678,6 +680,15 @@ def default_capability_registry(
     if declared is None:
         return registry
     return registry.with_declarations(declared)
+
+
+_DEFAULT_ROW_POLICY = CapabilityPolicy()
+
+
+def _row_policy(capability_id: str) -> CapabilityPolicy:
+    """Schema-only extensions retain ordinary row handling unless a descriptor opts in."""
+    descriptor = default_capability_registry().descriptors_by_id.get(capability_id)
+    return descriptor.policy if descriptor is not None else _DEFAULT_ROW_POLICY
 
 
 def capability_descriptor(

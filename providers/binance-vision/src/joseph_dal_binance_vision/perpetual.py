@@ -10,8 +10,8 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from importlib import import_module
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
-from urllib.request import urlopen
 
 if TYPE_CHECKING:
     from joseph_api import (
@@ -27,10 +27,10 @@ from joseph_dal.crypto_history import crypto_row_cell_key, encode_crypto_row
 from joseph_dal.exceptions import ArchiveAcquisitionError, ArchiveFailureCode
 from joseph_dal.row_provider import CryptoArchiveBinding, RowProviderSpec
 
-from .archive import ArchiveReadError, Partition, VerifiedArchive, load_archive
+from .archive import ArchiveReadError, Partition, VerifiedArchive, download, load_archive
 
 Fetch = Callable[[str], bytes]
-Inventory = Mapping[tuple[str, date], tuple[int, ...]]
+Inventory = Mapping[tuple[str, date], Mapping[int, int]]
 _ROLES = {
     "trade": (
         "binance-vision-perpetual-trade-minute",
@@ -326,9 +326,7 @@ def parse_funding(archive: VerifiedArchive, symbol: str, month: date) -> list[Pu
     return [record for record, _ in _funding_with_text(archive, symbol, month)]
 
 
-def _download(url: str) -> bytes:
-    with urlopen(url, timeout=30) as response:
-        return response.read()
+_download = partial(download, timeout=30)
 
 
 def _factory(
@@ -341,7 +339,8 @@ def _factory(
         return _partition(_instrument(cell.symbol).exchange_symbol, cell.day, role).relative_path
 
     def acquire(cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
-        # Validate all scopes before making any network call.
+        # Freeze independent event times and interval hours before any transport.
+        schedules: dict[CoverageCell, tuple[tuple[int, int], ...]] = {}
         for cell in cells:
             if cell.capability_id != capability:
                 raise ValueError(f"{provider}: wrong capability in {cell!r}")
@@ -357,25 +356,28 @@ def _factory(
                 raise ValueError(f"{scope}: invalid interval in {cell!r}")
             if role == "funding":
                 key = (cell.symbol, cell.day)
-                if event_inventory is None or key not in event_inventory:
+                if not isinstance(event_inventory, Mapping) or key not in event_inventory:
                     raise ArchiveAcquisitionError(
                         "missing_funding_inventory", cell, partition.relative_path
                     )
-                expected = event_inventory[key]
+                inventory = event_inventory[key]
+                schedule = tuple(inventory.items()) if isinstance(inventory, Mapping) else ()
+                start_us = _day_ms(cell.day) * 1000
                 if (
-                    not expected
+                    not schedule
                     or any(
                         type(t) is not int
-                        or not _day_ms(cell.day) * 1000
-                        <= t
-                        < (_day_ms(cell.day) + 86_400_000) * 1000
-                        for t in expected
+                        or not start_us <= t < start_us + 86_400_000_000
+                        or type(hours) is not int
+                        or hours <= 0
+                        for t, hours in schedule
                     )
-                    or tuple(sorted(set(expected))) != expected
+                    or any(a[0] >= b[0] for a, b in pairwise(schedule))
                 ):
                     raise ArchiveAcquisitionError(
                         "invalid_funding_inventory", cell, partition.relative_path
                     )
+                schedules[cell] = schedule
         archives: dict[Partition, VerifiedArchive] = {}
         output: list[dict[str, Any]] = []
         funding_rows: dict[Partition, list[tuple[PublishedFundingRate, str]]] = {}
@@ -394,8 +396,7 @@ def _factory(
                         for record in parse_prices(archive, cell.symbol, cell.day, role)
                     )
                 else:
-                    assert event_inventory is not None
-                    expected = event_inventory[(cell.symbol, cell.day)]
+                    expected = schedules[cell]
                     if partition not in funding_rows:
                         funding_rows[partition] = _funding_with_text(archive, cell.symbol, cell.day)
                     records = [
@@ -405,7 +406,13 @@ def _factory(
                         <= record.event_time.value
                         < _day_ms(cell.day) + 86_400_000
                     ]
-                    if tuple(record.event_time.microseconds for record, _ in records) != expected:
+                    if (
+                        tuple(
+                            (record.event_time.microseconds, record.interval.value)
+                            for record, _ in records
+                        )
+                        != expected
+                    ):
                         raise ArchiveAcquisitionError(
                             "funding_inventory_mismatch", cell, partition.relative_path
                         )
@@ -413,9 +420,13 @@ def _factory(
                         encode_crypto_row(
                             capability,
                             record,
-                            evidence={"event_times_us": list(expected), "source_rate_text": text},
+                            evidence={
+                                "event_times_us": [t for t, _ in expected],
+                                "expected_interval_hours": hours,
+                                "source_rate_text": text,
+                            },
                         )
-                        for record, text in records
+                        for (record, text), (_, hours) in zip(records, expected, strict=True)
                     )
             except ArchiveAcquisitionError:
                 raise

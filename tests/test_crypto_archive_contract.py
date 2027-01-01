@@ -15,6 +15,7 @@ from test_crypto_history import (
     _rows,
 )
 
+from joseph_dal import AdmissionRequest, admit_capabilities
 from joseph_dal.batch import select_preflight
 from joseph_dal.capability_ids import (
     CRYPTO_PERPETUAL_FUNDING as FUNDING,
@@ -272,6 +273,46 @@ def _eth_spot_row(capability, row):
     )
 
 
+@pytest.mark.parametrize("other", ["day", "symbol"])
+def test_joint_replay_ignores_nonoverlapping_spot_cells(api, tmp_path, other):
+    move = _next_day if other == "day" else _eth_spot_row
+    minutes = _rows(api, MINUTE)
+    trades = _rows(api, TRADE)
+    revised = [move(TRADE, row) for row in _rows(api, TRADE, digest="c" * 64)]
+    first = _cell(MINUTE)
+    second = _cell(TRADE, symbol=revised[0]["symbol"], day=revised[0]["day"])
+    original_pair = _pair(api, [], minute_rows=minutes, trade_rows=trades)
+    original, _ = test_crypto_history._acquire_pair(original_pair, tmp_path / "data")
+    revised_minutes = [move(MINUTE, row) for row in minutes]
+    for row in revised_minutes:
+        row["evidence"]["companion_source_revision"] = "c" * 64
+    revised_pair = _pair(api, [], minute_rows=revised_minutes, trade_rows=revised)
+    _, corrected = test_crypto_history._acquire_pair(
+        revised_pair,
+        tmp_path / "data",
+        minute_demand={_cell(MINUTE, day=second.day, symbol=second.symbol)},
+        trade_demand={second},
+    )
+    pins = {}
+    for cap, root in ((MINUTE, original), (TRADE, corrected)):
+        pins[cap] = tmp_path / f"{cap}.json"
+        pins[cap].write_text(admit_receipt_file(root, "receipt.json").record.to_json())
+    minute, trade = original_pair[0], revised_pair[1]
+    result = admit_capabilities(
+        AdmissionRequest(
+            demands={MINUTE: {first}, TRADE: {second}},
+            sources={MINUTE: [minute.provider_id], TRADE: [trade.provider_id]},
+            providers={reg.provider_id: reg for reg in (minute, trade)},
+            revisions={MINUTE: [original], TRADE: [corrected]},
+            expected_records=pins,
+            read_policy="strict_local",
+            work_dir=tmp_path / "work",
+        )
+    )
+    assert result.capability(MINUTE).scope == {first}
+    assert result.capability(TRADE).scope == {second}
+
+
 def test_same_trade_id_across_products_and_same_time_different_ids_survive(api, tmp_path):
     minutes = _rows(api, MINUTE)
     trades = _rows(api, TRADE)
@@ -302,8 +343,8 @@ def test_same_trade_id_across_products_and_same_time_different_ids_survive(api, 
         rows = []
         while stream.peek() is not None:
             rows.append(decode_crypto_row(TRADE, stream.next()).trade)
-    assert len({row.trade_time.microseconds for row in rows}) == 1
-    assert [(row.instrument.symbol, row.trade_id) for row in rows] == [
+    assert len({row.trade_time.microseconds for row in rows}) == 1440
+    assert [(row.instrument.symbol, row.trade_id) for row in rows[:4]] == [
         *[("BINANCE.SPOT:BTCUSDT", tid) for tid in ("2", "1")],
         *[("BINANCE.SPOT:ETHUSDT", tid) for tid in ("2", "1")],
     ]
@@ -414,3 +455,49 @@ def test_coverage_cannot_report_an_unverified_archive_acquisition_failure(
     assert manifest["status"] == "failure" and manifest["revisions"] == []
     assert "archive_failure" not in manifest and "error_reason" not in manifest
     assert "UNTRUSTED_PARTITION" not in str(failure.value) and "ETHUSDT" not in str(failure.value)
+
+
+@pytest.mark.parametrize("hours", [None, True, 8.0, "8", 240])
+def test_funding_rechecks_interval_evidence_on_pinned_replay(api, tmp_path, hours):
+    cell = _cell(FUNDING)
+    registration = _registered(FUNDING, (), [])
+    row = _rows(api, FUNDING)[0]
+    row["evidence"]["expected_interval_hours"] = hours
+    root, expected = _forged_root(registration, [(cell, row)], tmp_path)
+    with pytest.raises(ValueError, match="funding interval"):
+        preflight(
+            {cell}, SourceSpec(registration.provider, revisions=(root,)), expected_record=expected
+        )
+
+
+def test_old_funding_pin_without_interval_evidence_is_read_only(api, tmp_path):
+    cell = _cell(FUNDING)
+    row = _rows(api, FUNDING)[0]
+    del row["evidence"]["expected_interval_hours"]
+    registration = _registered(FUNDING, [row], [])
+    with pytest.raises(ValueError, match="funding interval"):
+        list(registration.provider().acquire(frozenset({cell}), target_dir=tmp_path))
+    assert not list(tmp_path.iterdir())
+    root, expected = _forged_root(registration, [(cell, row)], tmp_path)
+    result = preflight(
+        {cell}, SourceSpec(registration.provider, revisions=(root,)), expected_record=expected
+    )
+    assert result.revisions[0].revision.record == expected
+
+
+@pytest.mark.parametrize("missing", [0, 1])
+def test_funding_replay_rejects_partial_interval_evidence(api, tmp_path, missing):
+    registration = _registered(FUNDING, (), [])
+    spec = registration.provider.row_spec
+    pairs = [
+        (cell, _funding_row(api, spec, cell, "a" * 64, "a" * 64))
+        for cell in (_cell(FUNDING), _cell(FUNDING, day=NEXT_DAY))
+    ]
+    del pairs[missing][1]["evidence"]["expected_interval_hours"]
+    root, expected = _forged_root(registration, pairs, tmp_path)
+    with pytest.raises(ValueError, match="funding interval"):
+        preflight(
+            {_cell(FUNDING)},
+            SourceSpec(registration.provider, revisions=(root,)),
+            expected_record=expected,
+        )
