@@ -45,6 +45,8 @@ def role_from_preflight_manifest(manifest: Mapping[str, Any] | str | Path) -> di
         or not doc["revisions"]
     ):
         raise ValueError("role conversion requires a successful preflight manifest with revisions")
+    if "snapshot" in doc:
+        return _snapshot_role(doc)[1]
     refs = []
     for item in doc["revisions"]:
         record = item["record"]
@@ -87,9 +89,143 @@ def declared_fixed(providers: Any, provider_ids: Any) -> bool:
     )
 
 
+def _snapshot_role(doc: Mapping[str, Any]) -> tuple[ManifestRef, dict[str, Any]]:
+    """Reopen the authenticated bundle, resolving relative roots at the original file."""
+    link = doc["snapshot"]
+    if not isinstance(link, dict) or set(link) != {"path", "sha256", "root", "pin", "provider"}:
+        raise ValueError("invalid direct snapshot binding")
+    ref = ManifestRef(link["path"], link["sha256"])
+    path, raw, _ = _read_bundle(ref)
+    cap = doc["capability_id"]
+    role = _bundle_roles(raw).get(cap)
+    if not isinstance(role, dict) or set(role) != {"root", "pin", "scope"}:
+        raise ValueError("missing original snapshot role")
+    root = (path.parent / role["root"]).resolve()
+    scope = _parse_scope(doc["demand"], cap)
+    revisions = doc["revisions"]
+    if (
+        str(root) != link["root"]
+        or role["pin"] != link["pin"]
+        or not scope <= _parse_scope(role["scope"], cap)
+        or len(revisions) != 1
+        or revisions[0]["scope"] != _cells(scope)
+    ):
+        raise ValueError("direct snapshot binding or scope mismatch")
+    return ref, {"root": str(root), "pin": role["pin"], "scope": _cells(scope)}
+
+
+def _direct_preflight(
+    registration: Any,
+    pin: Any,
+    ref: ManifestRef | None,
+    cells: frozenset[CoverageCell],
+    options: dict[str, Any],
+) -> PreflightResult | None:
+    from joseph_dal.batch import _BatchSource
+    from joseph_dal.cache_policy import resolve_cache_policy
+    from joseph_dal.preflight import _preflight
+    from joseph_dal.row_provider import check_missing
+    from joseph_dal.row_registration import _fetch, native_snapshot_provider
+    from joseph_dal.verify import _full_verification
+    from joseph_dal.verify_cache import personal_key
+
+    replay = options["manifest"]
+    provider = registration.provider
+    if (
+        pin is None
+        or not native_snapshot_provider(provider)
+        or provider.row_spec.capability_id != "future-bar"
+        or _full_verification()
+        or personal_key()
+        or options.get("expected_record") is not None
+        or registration._transport_budget is not None
+        or "transport_budget"
+        in (options.get("provider_settings") or {}).get(registration.provider_id, {})
+    ):
+        return None
+    from joseph_dal.lake_admission import direct_revision
+
+    if replay is not None:
+        ref, _ = _snapshot_role(replay)
+    if ref is None:
+        return None
+    link = {
+        "path": str(ref.path.resolve()),
+        "sha256": ref.sha256,
+        "root": str(pin.root.resolve()),
+        "pin": pin.digest,
+        "provider": registration.provider_id,
+    }
+    if not cells <= pin.scope:
+        raise ValueError("direct snapshot request outside fixed scope")
+    # Run the native fetch, including row and field-clock validation. Only a
+    # successful selection can supply an already admitted offline reader.
+    pairs, empty, _ = _fetch(
+        provider.row_spec,
+        cells,
+        optional_pit_fields=provider.row_optional_pit_fields,
+        schema_fields=provider.row_schema_fields,
+        schema_pit_fields=provider.row_schema_pit_fields,
+    )
+    item = direct_revision(registration, pin, cells)
+    if item is None:
+        return None
+    if empty or {cell for cell, _ in pairs} != cells:
+        raise ValueError("direct snapshot fetch coverage mismatch")
+    for cell, row in pairs:
+        check_missing(
+            provider.row_spec, cell, row, conditional_fields=provider.row_conditional_fields
+        )
+    declaration = registration.capabilities[provider.row_spec.capability_id]
+    if replay is not None and (
+        replay.get("status") != "success"
+        or replay["snapshot"] != link
+        or replay.get("source") != declaration.source
+        or replay.get("schema_version") != declaration.schema_version
+        or replay.get("capability_id") != declaration.capability_id
+        or replay.get("demand") != _cells(cells)
+        or replay["revisions"]
+        != [
+            {
+                "root": str(item.revision._root),
+                "record": json.loads(item.revision.record.to_json()),
+                "scope": _cells(cells),
+            }
+        ]
+    ):
+        raise ValueError("direct snapshot replay identity or demand mismatch")
+    work = options["work_dir"]
+    source = _BatchSource(registration, declaration, "strict_local", work, work, on_gap="reject")
+    source._check_offline_methods(cached=False)
+    return _preflight(
+        cells,
+        source,
+        snapshot_selection=(item, link),
+        persist_manifest=options["persist_manifest"],
+        cache_provenance=resolve_cache_policy(
+            registration, options["provider_settings"]
+        ).provenance(),
+        catalog_binding_provenance=options.get("catalog_binding_provenance"),
+    )
+
+
 def fixed_preflight(*args: Any, **kwargs: Any) -> Any:
     """Run inner source preflight with ambient and explicit row-trimming binding cleared."""
     kwargs.pop("contract_binding", None)
+    pin = kwargs.pop("snapshot_pin", None)
+    ref = kwargs.pop("bundle_ref", None)
+    replay = kwargs.get("manifest")
+    direct_replay = replay is not None and "snapshot" in replay
+    if direct_replay or (pin is not None and ref is not None and replay is None):
+        (name,) = args[1]
+        with contract_binding_scope(None):
+            result = _direct_preflight(args[2][name], pin, ref, frozenset(args[0]), kwargs)
+        if result is not None:
+            return name, result
+        if direct_replay:
+            raise ValueError(
+                "direct snapshot evidence unavailable for replay, use the original fixed bundle"
+            )
     if not kwargs.get("revisions") and kwargs.get("manifest") is None:
         requested = frozenset(args[0])
         capabilities = {c.capability_id for c in requested}

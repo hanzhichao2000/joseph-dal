@@ -156,7 +156,11 @@ class Stream(Generic[Revision, Event]):
         if not scope:
             return
         provider = self._provider if self._provider is not None else scoped.provider
-        from joseph_dal.row_provider import _observation_after_cutoff, _schema_clocked_fields
+        from joseph_dal.row_provider import (
+            _historical_daily,
+            _observation_after_cutoff,
+            _schema_clocked_fields,
+        )
         from joseph_dal.row_registration import (
             _research_catalog_reader,
             is_research_catalog_provider,
@@ -192,6 +196,7 @@ class Stream(Generic[Revision, Event]):
                 if (
                     self._cutoff is not None
                     and isinstance(event, Mapping)
+                    and not _historical_daily(self._capability, event, timestamp)
                     and event.get("availability_basis") == "assumed"
                     and not research
                 ):

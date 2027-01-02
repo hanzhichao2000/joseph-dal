@@ -19,6 +19,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from joseph_dal.coverage import CoverageCell
+from joseph_dal.row_provider import _historical_daily
 from joseph_dal.schemas import capability_descriptor
 
 try:
@@ -226,7 +227,11 @@ class ValidationScope:
                 raise ValueError("ambiguous minute opening observation")
             event = bar.astimezone(UTC)
         if self.capability_id != "trading-calendar" and (
-            (row.get("availability_basis") == "assumed" and not self.research)
+            (
+                not _historical_daily(self.capability_id, row, event)
+                and row.get("availability_basis") == "assumed"
+                and not self.research
+            )
             or not row.get("known_at")
             or datetime.fromisoformat(str(row["known_at"])).utcoffset() is None
         ):
@@ -550,7 +555,19 @@ def _known_mask(scope: ValidationScope, table: Any) -> Any:
     unproven = pc.and_(pc.take(assumed, indices), pa.scalar(not scope.research, type=pa.bool_()))
     stamps, known_indices = _distinct(_column(table, "known_at"))
     aware = pa.array([_known_ok(value) for value in stamps], type=pa.bool_())
-    return pc.and_(pc.invert(unproven), pc.take(aware, known_indices))
+    valid = pc.and_(pc.invert(unproven), pc.take(aware, known_indices))
+    if "research_convention" not in table.column_names:
+        return valid
+    tagged = pc.fill_null(pc.equal(table["research_convention"], "china-daily-18-v1"), False)
+    checked = []
+    for position in pc.indices_nonzero(tagged).to_pylist():
+        row = table.slice(position, 1).to_pylist()[0]
+        event = scope.events[position].as_py() if scope.events is not None else None
+        try:
+            checked.append(_historical_daily(scope.capability_id, row, event))
+        except ValueError:
+            checked.append(False)
+    return pc.replace_with_mask(valid, tagged.combine_chunks(), pa.array(checked, type=pa.bool_()))
 
 
 def _known_ok(value: Any) -> bool:

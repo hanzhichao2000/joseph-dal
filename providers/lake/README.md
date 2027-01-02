@@ -436,3 +436,27 @@ A correction does not infer units or tradability, or fill missing amounts.
 If a durability error occurs after pointer replacement, check the current pin
 and its registration before retrying with an old expected pin.
 Private native observations may use a monthly source suffix YYYYMM. Each partition retains its own immutable pins under the same approved root. Rows outside the named month are rejected. Use the delivery index to locate the pins and check actual coverage.
+
+### Selecting a fixed daily snapshot
+
+`joseph_dal_lake.selection.select_snapshot` evaluates an explicit single library,
+source family, source, market, exchange, capability and exact daily cells. Supply
+calendar cells separately; daily bar cells must already exclude ineligible dates
+and securities. The caller's `qualify(registration)` supplies independent field,
+unit, mapping, provenance and point-in-time evidence (`True`, `False`, or `None`
+for unknown); registration alone is not that evidence. Full-coverage candidates
+are read with the existing snapshot verifier before selection.
+
+Pass `preferred=(root, pin)` to bind a known revision. Its exact registration is
+verified directly even without an index, and no other pin is substituted. A unique
+result returns only the existing snapshot role `root`, `pin`, `scope`; use ordinary
+strict admission with the actual cutoff before consumption. Without a preferred
+pin, the selector checks registration files in that one exact leaf to recover
+candidates omitted by discovery. An invalid registration leaves selection evidence
+insufficient. A single qualified candidate returns `unique`, two or more return
+`ambiguous`; these conclusions apply to the registrations observed in that leaf at
+selection time and require no concurrent registration changes. An index miss is
+never proof of missing data. No whole-library record-scan fallback is used. `partial` reports declared scope of a qualified
+candidate, not proof that its objects are intact. `missing_object` means a verified
+candidate's failed read or qualification was traced to a missing pinned file; other invalid or
+unavailable evidence remains `insufficient_evidence`. No candidates are combined.

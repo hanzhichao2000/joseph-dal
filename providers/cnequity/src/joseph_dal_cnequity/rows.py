@@ -13,46 +13,159 @@ from typing import Any
 from joseph_api import RevisionRecord
 
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.row_provider import RowProviderFactory, RowProviderSpec
+from joseph_dal.row_provider import (
+    RowProviderFactory,
+    RowProviderSpec,
+    _daily_time,
+    _historical_daily,
+    china_daily_availability,
+)
 from joseph_dal.verify import AdmittedRevision, admit_receipt_file
 
-from .daily_batch import _json, _normalize_source, _rows
+from .daily_batch import DAILY_CLOCK_ALIASES, UNMAPPED_DAILY_CLOCKS, _json, _normalize_source, _rows
 
 
 def _cell(capability: str, row: dict[str, Any]) -> CoverageCell:
     return CoverageCell(capability, row["day"], row.get("symbol"))
 
 
-def spot_bar(revision: AdmittedRevision) -> RowProviderSpec:
-    """Normalize validated source bars; do not project through the legacy reader."""
+def _historical_clocks(
+    revision: AdmittedRevision | None,
+    day: date,
+    raw: dict[str, Any],
+    trusted: bool,
+    verified_paths: set[str],
+) -> dict[str, Any]:
+    if any(raw.get(key) is not None for key in UNMAPPED_DAILY_CLOCKS):
+        raise ValueError("unsupported source clock field cannot be discarded")
+    for alias, key in DAILY_CLOCK_ALIASES.items():
+        if raw.get(alias) is None:
+            continue
+        if raw.get(key) is not None and _daily_time(raw[key], key) != _daily_time(
+            raw[alias], alias
+        ):
+            raise ValueError(f"conflicting source clocks for {key}")
+        raw = {**raw, key: raw[alias]}
+    extended = any(key.startswith("historical_") for key in raw)
+    status = raw.get("historical_publication_status", None if extended else "unknown")
+    observation_status = raw.get("historical_observation_status", None if extended else "unknown")
+    if status is None or observation_status is None:
+        raise ValueError("explicit historical clock statuses are required")
+    if status == "lost" or observation_status == "lost":
+        raise ValueError("historical clock evidence was lost")
+    if status not in ("unknown", "verified") or observation_status not in ("unknown", "recorded"):
+        raise ValueError("invalid historical clock status")
+    publication = raw.get("historical_publication_at")
+    proof = raw.get("historical_publication_evidence")
+    if status == "unknown" and (publication is not None or proof is not None):
+        raise ValueError("unknown publication cannot carry evidence")
+    if status == "verified":
+        if not trusted or revision is None:
+            raise ValueError("publication evidence requires explicit source trust")
+        if not isinstance(proof, str) or not proof.strip():
+            raise ValueError("publication evidence path is required")
+        if proof not in verified_paths:
+            with revision.open_verified(proof) as file:
+                while file.read(1024 * 1024):
+                    pass
+            verified_paths.add(proof)
+    if raw.get("publication_timestamp") is not None:
+        reported = _daily_time(raw["publication_timestamp"], "publication")
+        if status == "verified" and reported != _daily_time(publication, "publication"):
+            raise ValueError("conflicting publication evidence")
+        if status == "unknown":
+            status, publication = "reported", raw["publication_timestamp"]
+    observed = raw.get("historical_observed_at")
+    if observation_status == "unknown" and observed is not None:
+        raise ValueError("unknown observation cannot carry a timestamp")
+    if raw.get("observed_at") is not None:
+        original = _daily_time(raw["observed_at"], "observation")
+        if observation_status == "recorded" and original != _daily_time(observed, "observation"):
+            raise ValueError("conflicting observation evidence")
+        if observation_status == "unknown":
+            observation_status, observed = "recorded", raw["observed_at"]
+    result: dict[str, Any] = {
+        "research_convention": "china-daily-18-v1",
+        "bar_timestamp": datetime.combine(day, time(7), UTC),
+        "source_publication_status": status,
+        "source_publication_at": publication,
+        "source_publication_evidence": proof,
+        "source_observation_status": observation_status,
+        "source_observed_at": observed,
+    }
+    if observation_status == "recorded":
+        result["observed_at"] = _daily_time(observed, "observation")
+    if raw.get("fetched_at") is not None:
+        result["source_fetched_at"] = _daily_time(raw["fetched_at"], "fetched_at")
+    if raw.get("known_at") is not None:
+        result["source_known_at"] = _daily_time(raw["known_at"], "known_at")
+    visible, basis = china_daily_availability({"day": day, **result})
+    return {
+        **result,
+        "timestamp": visible,
+        "known_at": visible,
+        "availability_basis": "assumed" if basis == "assumed-shanghai-18" else basis,
+        "availability_convention": basis,
+        "research_available_at": visible.isoformat(),
+        "research_available_basis": basis,
+    }
+
+
+def historical_visible(row: dict[str, Any], cutoff: datetime) -> bool:
+    """Check a normalized historical daily row at a timezone-aware cutoff."""
+    cutoff = _daily_time(cutoff, "cutoff")
+    stamp = _daily_time(row.get("timestamp"), "timestamp")
+    if not _historical_daily("spot-bar", row, stamp):
+        raise ValueError("explicit historical research row required")
+    return stamp <= cutoff
+
+
+def spot_bar(
+    revision: AdmittedRevision,
+    *,
+    historical_research: bool = False,
+    trust_source_publication: bool = False,
+) -> RowProviderSpec:
+    """Normalize validated historical daily bars and retain source clock evidence."""
+    if type(historical_research) is not bool or type(trust_source_publication) is not bool:
+        raise ValueError("historical research and publication trust must be booleans")
+    if trust_source_publication and not historical_research:
+        raise ValueError("publication trust is only valid in historical research mode")
 
     def fetch(cells: frozenset[CoverageCell]) -> list[dict[str, Any]]:
-        bars, _, _ = _normalize_source(revision)
+        bars, _, _ = _normalize_source(revision, include_historical_clocks=True)
         rows = []
+        verified_paths: set[str] = set()
         for (symbol, day), bar in sorted(bars.items(), key=lambda item: (item[0][1], item[0][0])):
             if CoverageCell("spot-bar", day, symbol) in cells:
-                stamp = datetime.combine(day, time(7), UTC)
-                rows.append(
-                    {
-                        "day": day,
-                        "symbol": symbol,
-                        "timestamp": stamp,
-                        "availability_basis": "assumed",
-                        "close": bar["close"],
-                        "volume": bar["volume"],
-                        "asset_type": "ETF",
-                    }
-                )
+                row = {
+                    "day": day,
+                    "symbol": symbol,
+                    **_historical_clocks(
+                        revision,
+                        day,
+                        bar["_historical_clocks"],
+                        trust_source_publication,
+                        verified_paths,
+                    ),
+                    "close": bar["close"],
+                    "volume": bar["volume"],
+                    "asset_type": "ETF",
+                }
+                rows.append(row)
         return rows
 
+    identity = "cnequity-daily-historical-18-v2-" + (
+        "trusted" if trust_source_publication else "explicit" if historical_research else "default"
+    )
     return RowProviderSpec(
         provider_id="cnequity_daily_rows",
         capability_id="spot-bar",
         fields=("close", "volume", "asset_type"),
-        pit_fields=(),
+        pit_fields=("close",),
         cell_key=lambda row: _cell("spot-bar", row),
         fetch=fetch,
-        source_identity=f"cnequity-daily-assumed:{revision.record.content_digest}",
+        source_identity=f"{identity}:{revision.record.content_digest}",
         transports=("file",),
     )
 
@@ -181,8 +294,19 @@ def _source(root: str, receipt: str, expected_record: str) -> AdmittedRevision:
     return admit_receipt_file(source, receipt, pin)
 
 
-def spot_bar_source(*, root: str, receipt: str, expected_record: str) -> RowProviderSpec:
-    return spot_bar(_source(root, receipt, expected_record))
+def spot_bar_source(
+    *,
+    root: str,
+    receipt: str,
+    expected_record: str,
+    historical_research: bool = False,
+    trust_source_publication: bool = False,
+) -> RowProviderSpec:
+    return spot_bar(
+        _source(root, receipt, expected_record),
+        historical_research=historical_research,
+        trust_source_publication=trust_source_publication,
+    )
 
 
 def calendar_source(*, root: str, receipt: str, expected_record: str) -> RowProviderSpec:

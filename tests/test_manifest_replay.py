@@ -2221,18 +2221,13 @@ def test_manifest_snapshot_role_never_reads_seeded_cache_revision(tmp_path, monk
     rows = list(res.capability("future-bar").events())
     assert [r["volume"] for r in rows] == [10.0]
     assert res.capability("future-bar").result.manifest.get("strict_local_zero_host_live") is True
-    snapshot_calls = [
-        kwargs
-        for args, kwargs in calls
-        if cell in frozenset(args[0] if args else kwargs.get("demand", ()))
-    ]
-    assert snapshot_calls
-    for kwargs in snapshot_calls:
-        assert kwargs["cache_dir"] is None
-        assert kwargs["read_policy"] == "strict_local"
-        roots = tuple(kwargs["revisions"])
-        assert roots
-        assert all(Path(r).resolve() not in preexisting_roots for r in roots)
+    assert not calls  # the fixed reader already passed source preflight
+    manifest = res.capability("future-bar").result.manifest
+    assert manifest["read_policy"] == "strict_local"
+    assert manifest["snapshot"]["pin"] == pin_hex
+    (item,) = manifest["revisions"]
+    assert Path(item["root"]).parent == lake_root / "objects"
+    assert Path(item["root"]).resolve() not in preexisting_roots
 
 
 def test_manifest_snapshot_partial_demand_aligns_pin_scope_with_role_scope(tmp_path, monkeypatch):
@@ -2501,9 +2496,9 @@ def test_manifest_non_demand_snapshot_role_not_bound_by_other_demand_cutoff(tmp_
     reads = []
     real_select = lake_snapshot._select
 
-    def track_select(root, doc, requested):
+    def track_select(root, doc, requested, **kwargs):
         reads.append((root, frozenset(requested)))
-        return real_select(root, doc, requested)
+        return real_select(root, doc, requested, **kwargs)
 
     verified = []
     real_verify = LakeChecks.verify
@@ -2593,9 +2588,13 @@ def _two_cell_lake(tmp_path):
 def test_manifest_remaining_scope_reads_full_scope_once_without_materialization(
     tmp_path, monkeypatch
 ):
+    from importlib import import_module
+
     from test_futures_schema import STAMP as ROW_STAMP
 
     from joseph_dal import lake_snapshot, manifest_replay
+
+    preflight_module = import_module("joseph_dal.preflight")
     from joseph_dal.lake_admission import LakeChecks
     from joseph_dal.lake_snapshot import _clear_snapshot_pure_cache
 
@@ -2607,9 +2606,9 @@ def test_manifest_remaining_scope_reads_full_scope_once_without_materialization(
     selects = []
     real_select = lake_snapshot._select
 
-    def spy_select(root, doc, requested):
+    def spy_select(root, doc, requested, **kwargs):
         selects.append(frozenset(requested))
-        return real_select(root, doc, requested)
+        return real_select(root, doc, requested, **kwargs)
 
     materialized = []
     real_revisions = manifest_replay.snapshot_revisions
@@ -2619,10 +2618,11 @@ def test_manifest_remaining_scope_reads_full_scope_once_without_materialization(
         return real_revisions(capability, cells, *args, **kwargs)
 
     preflights = []
-    real_preflight = manifest_replay.select_preflight
+    real_preflight = preflight_module._preflight
 
     def spy_preflight(*args, **kwargs):
-        preflights.append(frozenset(args[0]))
+        if kwargs.get("snapshot_selection"):
+            preflights.append(frozenset(args[0]))
         return real_preflight(*args, **kwargs)
 
     verified = []
@@ -2634,7 +2634,7 @@ def test_manifest_remaining_scope_reads_full_scope_once_without_materialization(
 
     monkeypatch.setattr(lake_snapshot, "_select", spy_select)
     monkeypatch.setattr(manifest_replay, "snapshot_revisions", spy_revisions)
-    monkeypatch.setattr(manifest_replay, "select_preflight", spy_preflight)
+    monkeypatch.setattr(preflight_module, "_preflight", spy_preflight)
     monkeypatch.setattr(LakeChecks, "verify", spy_verify)
     cutoff = ROW_STAMP + timedelta(hours=1)
 
@@ -2657,13 +2657,13 @@ def test_manifest_remaining_scope_reads_full_scope_once_without_materialization(
     second = admit("remaining-c2", c2, cutoff)
     assert [r["volume"] for r in second.events(cap)] == [20.0]
     assert [requested for requested in selects if requested == pin_scope] == [pin_scope]
-    assert materialized == [frozenset({c1}), frozenset({c2})]
+    assert materialized == []
     assert preflights == [frozenset({c1}), frozenset({c2})]
 
     early_cutoff = ROW_STAMP - timedelta(hours=1)
     with pytest.raises(AdmissionError):
         admit("remaining-early", c1, early_cutoff)
-    assert materialized == [frozenset({c1}), frozenset({c2}), frozenset({c1})]
+    assert materialized == []
     assert preflights == [frozenset({c1}), frozenset({c2}), frozenset({c1})]
     assert verified == [
         (cap, frozenset({c1}), cutoff),

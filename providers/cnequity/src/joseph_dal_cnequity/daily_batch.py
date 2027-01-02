@@ -80,7 +80,7 @@ def _rows(revision: Any, dataset: str) -> Iterator[dict[str, Any]]:
 def _snapshot(
     revision: Any,
 ) -> tuple[
-    dict[tuple[str, date], dict[str, float | int]],
+    dict[tuple[str, date], dict[str, Any]],
     dict[str, date],
     dict[tuple[date, str], dict[str, Any]],
 ]:
@@ -94,10 +94,46 @@ def _snapshot(
     return _normalize_source(revision)
 
 
+DAILY_CLOCK_ALIASES = {
+    "source_known_at": "known_at",
+    "source_publication_at": "publication_timestamp",
+    "published_at": "publication_timestamp",
+    "source_observed_at": "observed_at",
+    "source_fetched_at": "fetched_at",
+}
+UNMAPPED_DAILY_CLOCKS = (
+    "field_known_at",
+    "source_field_known_at",
+    "availability",
+    "availability_basis",
+    "availability_convention",
+    "source_publication_status",
+    "source_publication_evidence",
+    "source_observation_status",
+    "research_available_at",
+    "research_convention",
+)
+DAILY_CLOCK_FIELDS = (
+    *DAILY_CLOCK_ALIASES,
+    *UNMAPPED_DAILY_CLOCKS,
+    "known_at",
+    "publication_timestamp",
+    "observed_at",
+    "fetched_at",
+    "historical_publication_status",
+    "historical_publication_at",
+    "historical_publication_evidence",
+    "historical_observation_status",
+    "historical_observed_at",
+)
+
+
 def _normalize_source(
     revision: Any,
+    *,
+    include_historical_clocks: bool = False,
 ) -> tuple[
-    dict[tuple[str, date], dict[str, float | int]],
+    dict[tuple[str, date], dict[str, Any]],
     dict[str, date],
     dict[tuple[date, str], dict[str, Any]],
 ]:
@@ -255,7 +291,7 @@ def _normalize_source(
         ):
             raise ValueError("invalid conversion evidence")
         terms[key] = {"split": action["split"], "round_up": action["round_up"]}
-    bars: dict[tuple[str, date], dict[str, float | int]] = {}
+    bars: dict[tuple[str, date], dict[str, Any]] = {}
     bar_key: tuple[str, date]
     for row in _rows(revision, "daily_bars"):
         symbol, day = native.get(row.get("symbol")), row.get("trade_date")
@@ -268,7 +304,10 @@ def _normalize_source(
         close, volume = float(cast(float, close)), cast(int | float, volume)
         if not math.isfinite(close) or not math.isfinite(volume) or close <= 0 or volume < 0:
             raise ValueError("invalid or duplicate daily bar")
-        bar = {"close": close, "volume": volume}
+        bar: dict[str, Any] = {"close": close, "volume": volume}
+        if include_historical_clocks:
+            # Preserve only the explicit raw evidence; legacy normalization stays unchanged.
+            bar["_historical_clocks"] = {key: row[key] for key in DAILY_CLOCK_FIELDS if key in row}
         prices: dict[str, Any] = {field: row.get(field) for field in ("open", "high", "low")}
         if any(value is not None for value in prices.values()):
             if any(

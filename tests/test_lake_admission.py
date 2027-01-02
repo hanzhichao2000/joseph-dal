@@ -1274,3 +1274,341 @@ def test_calendar_snapshot_merges_observation_clocks(
     }
     with pytest.raises(AdmissionError, match="cutoff"):
         admit_capabilities(replace(req, context=AdmissionContext(cutoff=FETCH)))
+
+
+def test_reference_replay_is_bound_to_bundle_and_selected_source(tmp_path, monkeypatch):
+    import json
+
+    from test_futures_schema import STAMP
+    from test_manifest_replay import _bundle, _request, _snap_role, _two_cell_lake
+
+    from joseph_dal import role_from_preflight_manifest, row_registration
+
+    root, pin, first, second, providers, pid = _two_cell_lake(tmp_path)
+    cap = first.capability_id
+    role = _snap_role(root, pin, {first, second})
+    ref = _bundle(tmp_path, {cap: dict(role, root=root.name)})
+    req = _request(
+        tmp_path,
+        "prepare",
+        {cap: {first}},
+        {cap: [pid]},
+        providers,
+        ref,
+        context=AdmissionContext(cutoff=STAMP + timedelta(hours=1)),
+        persist_manifest=True,
+        read_policy="strict_local",
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("fixed snapshot published a derived revision")
+
+    monkeypatch.setattr(row_registration, "publish_revision", unexpected)
+    prepared = admit_capabilities(req)
+    doc = json.loads((req.work_dir / cap / "manifest.json").read_text())
+    assert doc == prepared.capability(cap).result.manifest
+    assert role_from_preflight_manifest(doc) == _snap_role(root, pin, {first})
+    (item,) = doc["revisions"]
+    assert Path(item["root"]).parent == root / "objects"
+    assert item["record"]["source"] == "two-bar-src"
+    assert doc["source"] == f"{pid}.{pin}"
+    (selected,) = prepared.capability(cap).result.revisions
+    assert selected.provider.coverage(selected.revision).cells == {first}
+    with pytest.raises(ValueError, match="direct revision scope"):
+        list(
+            selected.provider.iter_events_scoped(selected.revision, cap, cells=frozenset({second}))
+        )
+    assert [r["volume"] for r in prepared.events(cap)] == [10.0]
+    replay = replace(req, manifest=None, replay_manifests={cap: doc}, persist_manifest=False)
+    assert list(admit_capabilities(replay).events(cap)) == list(prepared.events(cap))
+    with pytest.raises(AdmissionError):
+        admit_capabilities(replace(replay, demands={cap: {second}}))
+    with pytest.raises(AdmissionError):
+        admit_capabilities(
+            replace(replay, context=AdmissionContext(cutoff=STAMP - timedelta(hours=1)))
+        )
+    for bad in [
+        dict(doc, revisions=[dict(item, root=str(tmp_path))]),
+        dict(doc, revisions=[dict(item, record=dict(item["record"], source="other"))]),
+        dict(doc, snapshot=dict(doc["snapshot"], pin="0" * 64)),
+        dict(doc, snapshot=None),
+    ]:
+        with pytest.raises(AdmissionError):
+            admit_capabilities(replace(replay, replay_manifests={cap: bad}))
+    ref.path.write_bytes(ref.path.read_bytes() + b" ")
+    with pytest.raises(AdmissionError, match="sha256"):
+        admit_capabilities(replay)
+    ref.path.unlink()
+    with pytest.raises(AdmissionError, match="unreadable"):
+        admit_capabilities(replay)
+
+
+def test_direct_revision_matches_snapshot_and_binds_files(tmp_path):
+    from contextlib import closing
+
+    from joseph_dal_lake import lake_future_bar
+
+    from joseph_dal.lake_admission import direct_revision
+    from joseph_dal.lake_snapshot import _snapshot_inputs
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.streaming import open_stream
+
+    pin, cell = snapshot(tmp_path, "future-bar")
+    cells = frozenset({cell})
+    expected, _, _ = _snapshot_inputs(tmp_path, pin, cells)
+    spec = lake_future_bar.create(root=str(tmp_path), pin=pin)
+    registration = register_row_provider(spec, registry=default_registry(), transports=("file",))
+    from joseph_dal.verify import count_hash_bytes
+
+    with count_hash_bytes() as hashed:
+        scoped = direct_revision(registration, LakePin(tmp_path, pin, cells), cells)
+    assert hashed[0] == 0
+    assert scoped is not None
+    assert scoped.scope == cells
+    with closing(open_stream([scoped], "future-bar")) as stream:
+        assert stream.next() == expected[0]
+        assert stream.peek() is None
+    (tmp_path / f"{pin}.json").write_text("corrupted")
+    with pytest.raises(ValueError), closing(open_stream([scoped], "future-bar")) as stream:
+        stream.peek()
+
+
+def test_unverified_inputs_do_not_enable_direct_path(tmp_path):
+    from joseph_dal_lake import lake_future_bar
+
+    from joseph_dal.lake_admission import direct_revision
+    from joseph_dal.lake_snapshot import _clear_snapshot_pure_cache
+    from joseph_dal.row_registration import register_row_provider
+
+    pin, cell = snapshot(tmp_path, "future-bar")
+    _clear_snapshot_pure_cache()
+    cells = frozenset({cell})
+    spec = lake_future_bar.create(root=str(tmp_path), pin=pin)
+    registration = register_row_provider(spec, registry=default_registry(), transports=("file",))
+    assert direct_revision(registration, LakePin(tmp_path, pin, cells), cells) is None
+
+
+def test_direct_rejects_outside_role(tmp_path):
+    from dataclasses import replace
+
+    from joseph_dal_lake import lake_future_bar
+
+    from joseph_dal.lake_admission import direct_revision
+    from joseph_dal.lake_snapshot import _snapshot_inputs
+    from joseph_dal.row_registration import register_row_provider
+
+    pin, cell = snapshot(tmp_path, "future-bar")
+    cells = frozenset({cell})
+    _snapshot_inputs(tmp_path, pin, cells)
+    spec = lake_future_bar.create(root=str(tmp_path), pin=pin)
+    registration = register_row_provider(spec, registry=default_registry(), transports=("file",))
+    other = replace(cell, symbol="CFFEX.IF2402")
+    with pytest.raises(ValueError, match="outside snapshot role"):
+        direct_revision(registration, LakePin(tmp_path, pin, cells), frozenset({other}))
+
+
+def test_direct_reference_restarts_without_caches_after_new_publication(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    from test_manifest_replay import STAMP, _bundle, _request, _snap_role, _two_cell_lake
+
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+    from joseph_dal.row_store import _pack
+
+    root, pin, first, second, providers, pid = _two_cell_lake(tmp_path)
+    cap = first.capability_id
+    ref = _bundle(tmp_path, {cap: _snap_role(root, pin, {first, second})})
+    req = _request(
+        tmp_path, "first", {cap: {first}}, {cap: [pid]}, providers, ref, read_policy="strict_local"
+    )
+    prepared = admit_capabilities(req)
+    manifest = prepared.capability(cap).result.manifest
+    saved = tmp_path / "saved.json"
+    saved.write_text(json.dumps(manifest))
+    doc = json.loads((root / "batch" / "export-manifest.json").read_text())
+    rid = manifest["revisions"][0]["record"]["revision_id"]
+    newer = publish_snapshot(
+        root,
+        [LakeExport(doc, {rid: STAMP}, "UTC", "fraction", "v1", "identity")],
+        [first, second],
+        cutover=Cutover("test", cap, None, second.day, "two-bar-src", "later"),
+        parent=pin,
+    )
+    assert newer != pin
+    expected = json.loads(json.dumps(_pack(list(prepared.events(cap)))))
+    child = """
+import json, sys
+from pathlib import Path
+import joseph_dal_lake
+from joseph_dal import AdmissionRequest, admit_capabilities
+from joseph_dal.batch import discover_batch_providers
+from joseph_dal.export import _demand_from_json
+from joseph_dal.row_store import _pack
+from joseph_dal.schemas import default_registry
+saved = Path(sys.argv[1])
+doc = json.loads(saved.read_bytes())
+link, cap = doc["snapshot"], doc["capability_id"]
+pid = link["provider"]
+providers = discover_batch_providers(
+    [joseph_dal_lake], provider_ids={pid}, schemas=default_registry(),
+    provider_settings={pid: {"root":link["root"],"pin":link["pin"]}},
+)
+result = admit_capabilities(AdmissionRequest(
+    demands={cap: _demand_from_json(doc["demand"])}, sources={cap: [pid]},
+    providers=providers, work_dir=Path.cwd() / "work", read_policy="strict_local",
+    replay_manifests={cap: saved},
+))
+assert result.capability(cap).result.manifest["snapshot"] == link
+print(json.dumps(_pack(list(result.events(cap)))))
+"""
+    home = tmp_path / "empty"
+    home.mkdir()
+    run = subprocess.run(
+        [sys.executable, "-c", child, str(saved)],
+        cwd=home,
+        check=True,
+        env={
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "XDG_CACHE_HOME": str(home / "cache"),
+            "JOSEPH_DAL_VERIFY_CACHE": str(home / "verify"),
+        },
+        text=True,
+        stdout=subprocess.PIPE,
+    )
+    assert json.loads(run.stdout) == expected
+    assert not list(home.rglob("*.parquet"))
+    assert not list(home.rglob("receipt.json"))
+
+
+def test_fixed_mixed_sources_retain_materialization_and_old_replay(tmp_path):
+    import joseph_dal_lake
+    from test_export import calendar_provider, providers_map
+    from test_manifest_replay import D1, D2, STAMP, _bundle, _request, _snap_role, _spec
+    from test_v2_export import bar_row
+
+    from joseph_dal import CoverageCell
+    from joseph_dal.export import export_window
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+    from joseph_dal.row_registration import register_row_provider
+
+    root = tmp_path / "mixed"
+    cap, pid = "future-bar", "lake_future_bar"
+    demand = []
+    exports = []
+    for source, day in (("early", D1), ("late", D2)):
+        row = dict(bar_row(), day=day.isoformat())
+        demand.append(CoverageCell(cap, day, row["symbol"]))
+        reg = register_row_provider(
+            _spec(cap, source, lambda cells, r=row: [r]), registry=default_registry()
+        )
+        export = export_window(
+            source,
+            cap,
+            start=day,
+            end=day,
+            symbols=[row["symbol"]],
+            providers=providers_map(calendar_provider()) | {source: reg},
+            sources={"trading-calendar": ["fixture-cal"]},
+            lake_dir=root / source,
+        )
+        rid = export["chunks"][0]["revisions"][0]["record"]["revision_id"]
+        exports.append(LakeExport(export, {rid: STAMP}, "UTC", "fraction", "v1", "identity"))
+    pin = publish_snapshot(
+        root, exports, demand, cutover=Cutover("test", cap, None, D1, "early", "late"), parent=None
+    )
+    providers = discover_batch_providers(
+        [joseph_dal_lake],
+        provider_ids={pid},
+        schemas=default_registry(),
+        provider_settings={pid: {"root": str(root), "pin": pin}},
+    )
+    ref = _bundle(tmp_path, {cap: _snap_role(root, pin, demand)})
+    req = _request(tmp_path, "mixed", {cap: demand}, {cap: [pid]}, providers, ref)
+    result = admit_capabilities(req)
+    doc = result.capability(cap).result.manifest
+    assert "snapshot" not in doc
+    assert [row["data_provider"] for row in result.events(cap)] == ["early", "late"]
+    replay = replace(req, manifest=None, replay_manifests={cap: doc}, read_policy="strict_local")
+    assert list(admit_capabilities(replay).events(cap)) == list(result.events(cap))
+    obj = Path(doc["revisions"][0]["root"])
+    obj.rename(tmp_path / "removed-revision")
+    with pytest.raises(AdmissionError):
+        admit_capabilities(replay)
+
+
+def test_direct_replay_cannot_downgrade_verification_or_repair_missing_source(
+    tmp_path, monkeypatch
+):
+    from test_manifest_replay import _bundle, _lake_env, _request, _snap_role
+
+    root, pin, cell, providers, pid, _, _ = _lake_env(tmp_path)
+    cap = cell.capability_id
+    ref = _bundle(tmp_path, {cap: _snap_role(root, pin, {cell})})
+    req = _request(
+        tmp_path, "normal", {cap: {cell}}, {cap: [pid]}, providers, ref, read_policy="strict_local"
+    )
+    result = admit_capabilities(req)
+    doc = result.capability(cap).result.manifest
+    replay = replace(req, manifest=None, replay_manifests={cap: doc})
+    with monkeypatch.context() as strong:
+        strong.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+        with pytest.raises(AdmissionError, match="original fixed bundle"):
+            admit_capabilities(replay)
+        full = admit_capabilities(replace(req, work_dir=tmp_path / "full"))
+        assert "snapshot" not in full.capability(cap).result.manifest
+        assert list(full.events(cap)) == list(result.events(cap))
+    obj = Path(doc["revisions"][0]["root"])
+    obj.rename(tmp_path / "removed")
+    with pytest.raises(AdmissionError):
+        admit_capabilities(req)
+    with pytest.raises(AdmissionError):
+        admit_capabilities(replay)
+    assert not list(req.work_dir.rglob("*.parquet"))
+
+
+def test_oversized_fixed_bundle_skips_speculative_snapshot_selection(tmp_path, monkeypatch):
+    from test_manifest_replay import _bundle, _lake_env, _request, _snap_role
+
+    from joseph_dal import lake_snapshot
+
+    root, pin, cell, providers, pid, _, _ = _lake_env(tmp_path)
+    cap = cell.capability_id
+    ref = _bundle(tmp_path, {cap: _snap_role(root, pin, {cell})})
+    req = _request(tmp_path, "over-budget", {cap: {cell}}, {cap: [pid]}, providers, ref)
+    monkeypatch.setattr(lake_snapshot, "_PURE_CACHE_MAX_INPUT_BYTES", 1)
+    selected = []
+    select = lake_snapshot._select
+
+    def measure(*args, **kwargs):
+        selected.append(args[2])
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(lake_snapshot, "_select", measure)
+    result = admit_capabilities(req)
+    assert "snapshot" not in result.capability(cap).result.manifest
+    assert [row["close"] for row in result.events(cap)] == [11.0]
+    # Match legacy materialization and independent LakeChecks, without a third scan.
+    assert selected == [frozenset({cell})] * 2
+
+
+def test_direct_reference_preserves_disk_projection_on_reopen(tmp_path):
+    from test_manifest_replay import _bundle, _request, _snap_role, _two_cell_lake
+
+    from joseph_dal.lake_snapshot import _clear_snapshot_pure_cache
+    from joseph_dal.partitioned import decoded_rows
+
+    root, pin, first, second, providers, pid = _two_cell_lake(tmp_path)
+    cap = first.capability_id
+    ref = _bundle(tmp_path, {cap: _snap_role(root, pin, {first, second})})
+    req = _request(tmp_path, "cold", {cap: {first}}, {cap: [pid]}, providers, ref)
+    expected = list(admit_capabilities(req).events(cap))
+    _clear_snapshot_pure_cache()
+    before = decoded_rows()
+    reopened = admit_capabilities(replace(req, work_dir=tmp_path / "reopen"))
+    assert reopened.capability(cap).result.manifest["snapshot"]["pin"] == pin
+    assert list(reopened.events(cap)) == expected
+    # One partition pass. Arrow can decline the predicate for a storage layout.
+    assert 1 <= decoded_rows() - before <= 2

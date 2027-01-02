@@ -921,6 +921,8 @@ def test_snapshot_revision_rechecks_published_target_without_restaging(tmp_path,
 
     from joseph_dal import AdmissionError, admit_capabilities, lake_admission, publish
 
+    # Exercise legacy publication reuse when no direct source proof can be retained.
+    monkeypatch.setattr("joseph_dal.lake_snapshot._direct_eligible", lambda doc: False)
     monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "0")
     root, pin, cell, providers, pid, _, _ = _lake_env(tmp_path)
     cap = cell.capability_id

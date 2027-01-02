@@ -103,13 +103,17 @@ def test_rows_match_original_pin_and_dal_writer(sample_module, tmp_path: Path):
     )
     provider = spot_bar(revision)
     cells = frozenset(CoverageCell("spot-bar", cell.day, cell.symbol) for cell, _, _ in legacy)
-    assert provider.pit_fields == ()
+    assert provider.pit_fields == ("close",)
     assert provider.source != f"cnequity-daily:{revision.record.content_digest}"
     rows = list(provider.fetch(cells))
     assert len(rows) == len(legacy)
     for row, (cell, timestamp, old) in zip(rows, legacy, strict=True):
-        assert (row["symbol"], row["day"], row["timestamp"]) == (cell.symbol, cell.day, timestamp)
-        assert "known_at" not in row and row["availability_basis"] == "assumed"
+        assert (row["symbol"], row["day"], row["bar_timestamp"]) == (
+            cell.symbol,
+            cell.day,
+            timestamp,
+        )
+        assert row["known_at"] == row["timestamp"] and row["availability_basis"] == "assumed"
         assert datetime.fromisoformat(old["known_at"]) == timestamp
         assert (row["close"], row["volume"], row["asset_type"]) == (
             old["close"],
@@ -145,11 +149,12 @@ def test_rows_match_original_pin_and_dal_writer(sample_module, tmp_path: Path):
         assert len(scoped) == 1
         actual = list(registration.provider.iter_events_scoped(admitted, "spot-bar", cells=cells))
         assert all(
-            r.get("known_at") is None and r["availability_basis"] == "assumed" for _, _, r in actual
+            r["known_at"] == t and r["availability_basis"] == "assumed" for _, t, r in actual
         )
-        assert {(c.symbol, c.day, t, row["close"], row["volume"]) for c, t, row in actual} == {
-            (c.symbol, c.day, t, row["close"], row["volume"]) for c, t, row in legacy
-        }
+        assert {
+            (c.symbol, c.day, t - timedelta(hours=3), row["close"], row["volume"])
+            for c, t, row in actual
+        } == {(c.symbol, c.day, t, row["close"], row["volume"]) for c, t, row in legacy}
     calendar = trading_calendar(revision)
     requested = frozenset(
         CoverageCell("trading-calendar", date(2030, 1, day), None) for day in (7, 8, 9)
@@ -281,6 +286,21 @@ def test_rows_match_original_pin_and_dal_writer(sample_module, tmp_path: Path):
     assert [fact["event_id"] for fact in facts] == ["notice-001", "conversion-001"]
     assert facts[1]["conversion_ratio"] == 1.05
     assert facts[1]["missing"] == ["record_date", "payment_date", "cash_dividend"]
+    conversion_registration = register_row_provider(action, registry=default_registry())
+    conversion_batch = _BatchSource(
+        conversion_registration,
+        conversion_registration.capabilities["corporate-action"],
+        "local_first",
+        tmp_path / "work-conversion",
+        tmp_path / "target-conversion",
+    )
+    conversion_roots = tuple(conversion_batch.acquire(frozenset({action_cell})))
+    conversion_result = preflight(
+        {action_cell},
+        SourceSpec(conversion_registration.provider, revisions=conversion_roots),
+        persist_manifest=False,
+    )
+    assert not conversion_result.gaps
     document["symbols"]["SSE.000001"]["conversions"].clear()
     meta["conversions"].clear()
     metadata.write_text(json.dumps(meta))
@@ -324,8 +344,10 @@ def test_rows_match_original_pin_and_dal_writer(sample_module, tmp_path: Path):
         )
 
 
-def test_live_lake_rows_distinguish_assumed_availability(tmp_path, monkeypatch):
+@pytest.mark.parametrize("hour", [None, 8, 11])
+def test_live_lake_rows_distinguish_assumed_availability(tmp_path, monkeypatch, hour):
     import json
+    from datetime import UTC
     from types import SimpleNamespace
 
     import pyarrow as pa
@@ -345,6 +367,10 @@ def test_live_lake_rows_distinguish_assumed_availability(tmp_path, monkeypatch):
         folder = root / "daily_bars"
         folder.mkdir()
         data = [{"symbol": "510050.SH", "trade_date": day, "close": 10, "volume": 10}]
+        if hour is not None:
+            data[0]["source_known_at" if hour == 11 else "known_at"] = datetime(
+                2024, 1, 2, hour, tzinfo=UTC
+            )
         pq.write_table(pa.Table.from_pylist(data), folder / "bars.parquet")
         return {"exported": [current]}
 
@@ -352,7 +378,8 @@ def test_live_lake_rows_distinguish_assumed_availability(tmp_path, monkeypatch):
     monkeypatch.setattr(provider, "_export_raw", export)
     source = DailySource(provider, tmp_path, "cne", {day})
     spec = source.row_spec()
-    assert spec.pit_fields == ()
+    assert spec.pit_fields == ("close",)
     assert spec.source != f"cnequity-daily:{source.work_dir.name}"
     (row,) = spec.fetch(frozenset({CoverageCell("spot-bar", day, "510050.SH")}))
-    assert "known_at" not in row and row["availability_basis"] == "assumed"
+    assert row["known_at"] == row["timestamp"] == datetime(2024, 1, 2, hour or 10, tzinfo=UTC)
+    assert (row["availability_basis"] == "assumed") == (hour is None)

@@ -5,17 +5,18 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from joseph_dal.coverage import CoverageCell
+from joseph_dal.coverage import Coverage, CoverageCell
 from joseph_dal.preflight import PreflightResult
 from joseph_dal.row_provider import Row, RowFetchResult, RowProviderSpec, _clocked_fields
 from joseph_dal.row_store import _pack, _timestamp
-from joseph_dal.streaming import _decode_scoped
+from joseph_dal.streaming import ScopedRevision, _decode_scoped
+from joseph_dal.verify import AdmittedRevision
 
 if TYPE_CHECKING:
     from joseph_dal.admission import AdmissionRequest
@@ -136,6 +137,7 @@ class LakeChecks:
 
         self.request = request
         self.seen: dict[str, set[CoverageCell]] = {}
+        self.direct_candidates: set[str] = set()
         raw_pins = (
             dict(snapshot_pins) if snapshot_pins is not None else dict(request.lake_snapshots)
         )
@@ -292,8 +294,12 @@ class LakeChecks:
             try:
                 # Manifest roles always pass through row verification or the
                 # final complete scope check before admission can succeed.
-                layout = _bundle_layout if snapshot_pins is not None else snapshot_layout
-                fields, interval = layout(pin.root, pin.digest, cap)
+                if snapshot_pins is not None:
+                    (fields, interval), candidate = _bundle_layout(pin.root, pin.digest, cap)
+                    if candidate:
+                        self.direct_candidates.add(cap)
+                else:
+                    fields, interval = snapshot_layout(pin.root, pin.digest, cap)
                 if tuple(spec.fields) != tuple(fields) or any(
                     c.capability_id != cap or c.interval != interval for c in pin.scope
                 ):
@@ -433,3 +439,135 @@ class LakeChecks:
         )
         if scope_mismatch or derived_missing:
             raise AdmissionError("lake snapshot scope differs from selected or derived demand")
+
+
+_NATIVE_LAKE_CALL = LakeRows.__call__
+
+
+def direct_revision(
+    registration: Any, pin: LakePin, cells: frozenset[CoverageCell]
+) -> ScopedRevision[AdmittedRevision] | None:
+    """Use a reader retained by the ordinary verification of this exact pin."""
+    from joseph_dal import lake_snapshot, vector_validate
+
+    root = Path(pin.root).resolve()
+    cells = frozenset(cells)
+    if not cells or not cells <= pin.scope:
+        raise ValueError("requested cells are outside snapshot role scope")
+    spec = getattr(registration.provider, "row_spec", None)
+    if not isinstance(spec, RowProviderSpec) or type(spec.fetch) is not LakeRows:
+        return None
+    fetch = spec.fetch
+    if LakeRows.__call__ is not _NATIVE_LAKE_CALL or fetch.research_catalog_cutoff is not None:
+        return None
+    if (Path(fetch.root).resolve(), fetch.pin) != (root, pin.digest):
+        raise ValueError("snapshot fetch does not match pinned role")
+    if (
+        spec.evidence_type != "snapshot"
+        or spec.transports != ("file",)
+        or registration.transports != ("file",)
+    ):
+        return None
+    if (Path(spec.evidence_ref.get("root", "")).resolve(), spec.evidence_ref.get("pin")) != (
+        root,
+        pin.digest,
+    ):
+        raise ValueError("snapshot evidence does not match pinned role")
+    if any(c.capability_id != "future-bar" or c.interval is not None for c in cells):
+        return None
+    if spec.capability_id != "future-bar":
+        raise ValueError("snapshot capability mismatch")
+    declaration = registration.capabilities.get("future-bar")
+    if declaration is None or declaration.source != spec.source:
+        raise ValueError("snapshot source declaration mismatch")
+    key = lake_snapshot._pure_cache_key(root, pin.digest, cells)
+    proof = lake_snapshot._cached_snapshot(key)
+    if proof is None or proof.personal is not None or proof.direct_source is None:
+        return None
+    if not cells <= proof.scope:
+        raise ValueError("snapshot role or request outside verified scope")
+    if proof.receipts or proof.empty & cells:
+        return None
+    if declaration.schema_version != proof.layout_version or tuple(spec.fields) != proof.layout[0]:
+        raise ValueError("snapshot schema or fields mismatch")
+    selected = proof.direct_source
+    scoped = selected.scoped
+    revision = scoped.revision
+    if type(revision) is not AdmittedRevision or not cells <= scoped.scope:
+        raise ValueError("source revision does not cover requested cells")
+    if (revision.record.capability_id, revision.record.schema_version) != (
+        "future-bar",
+        declaration.schema_version,
+    ):
+        raise ValueError("source revision identity mismatch")
+    from joseph_dal.verify import _local_date
+
+    if revision._verified_on != _local_date():
+        return None
+    source = revision.record.source
+    validator = vector_validate.make_scope(
+        "future-bar",
+        {cell: (revision.record.revision_id, selected.fetched_at) for cell in cells},
+        source,
+        selected.timezone,
+        selected.session_open,
+        None,
+        False,
+    )
+    identities = proof.identities
+    provider: Any = scoped.provider
+
+    # A disk verification hit may have populated only a predicate-specific
+    # partition cache. Preserve that projection, without leaking a predicate
+    # into another stream while this generator is suspended.
+    predicate = _lake_predicate(cells) if selected.projected else None
+
+    def decode(wanted: frozenset[CoverageCell]) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+        from joseph_dal.partitioned import PartitionPushdown, partition_predicate_scope
+
+        events = provider.iter_events_scoped(revision, "future-bar", cells=wanted)
+        if predicate is None:
+            yield from events
+            return
+        projection = PartitionPushdown(predicate, cells)
+        try:
+            while True:
+                with partition_predicate_scope(projection):
+                    event = next(events, None)
+                if event is None:
+                    return
+                yield event
+        finally:
+            events.close()
+
+    class DirectReader:
+        @staticmethod
+        def coverage(actual: AdmittedRevision) -> Coverage:
+            if actual is not revision or lake_snapshot._changed_identity(identities):
+                raise ValueError("changed direct snapshot coverage")
+            coverage: Coverage = provider.coverage(actual)
+            if not coverage.supported or not cells <= coverage.cells:
+                raise ValueError("direct revision lacks selected coverage")
+            return replace(coverage, cells=cells)
+
+        @staticmethod
+        def iter_events_scoped(
+            actual: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
+        ) -> Iterator[tuple[CoverageCell, datetime, Row]]:
+            if (
+                actual is not revision
+                or capability != "future-bar"
+                or not cells <= validator.cells.keys()
+            ):
+                raise ValueError("direct revision scope mismatch")
+            if changed := lake_snapshot._changed_identity(identities):
+                raise ValueError(f"snapshot file changed since verification: {changed}")
+            for cell, stamp, row in decode(cells):
+                checked, stamp, metadata = validator.check(stamp, row)
+                if checked != cell or cell not in cells:
+                    raise ValueError("direct revision returned an unexpected cell")
+                yield cell, stamp, {**row, **metadata}
+            if changed := lake_snapshot._changed_identity(identities):
+                raise ValueError(f"snapshot file changed during reading: {changed}")
+
+    return ScopedRevision(revision, cells, DirectReader)
