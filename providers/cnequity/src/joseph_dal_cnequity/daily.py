@@ -17,6 +17,8 @@ from joseph_dal.protocols import Window
 from joseph_dal.row_provider import RowProviderSpec
 
 from . import CnequityProvider
+from .daily_batch import DAILY_CLOCK_FIELDS
+from .rows import _historical_clocks
 
 
 class DailySource:
@@ -40,15 +42,15 @@ class DailySource:
             json.dumps([catalog["meta_root"], current, source]).encode()
         ).hexdigest()
         self.work_dir = cache / "cnequity" / key
-        self.cache_dir = self.work_dir / "canonical-rows-v1"
-        self.source_identity = f"cnequity-daily-assumed:{key}"
+        self.cache_dir = self.work_dir / "canonical-rows-v2"
+        self.source_identity = f"cnequity-daily-historical-18-v2-current:{key}"
 
     def row_spec(self) -> RowProviderSpec:
         return RowProviderSpec(
             provider_id="cnequity_daily_live",
             capability_id="spot-bar",
             fields=("close", "volume"),
-            pit_fields=(),
+            pit_fields=("close",),
             cell_key=lambda row: CoverageCell("spot-bar", row["day"], row["symbol"]),
             fetch=self.fetch,
             source_identity=self.source_identity,
@@ -84,7 +86,7 @@ class DailySource:
                 for path in paths:
                     with path.open("rb") as stream:
                         for batch in pq.ParquetFile(stream).iter_batches(
-                            columns=["trade_date", "symbol", "close", "volume"]
+                            columns=["trade_date", "symbol", "close", "volume", *DAILY_CLOCK_FIELDS]
                         ):
                             for row in batch.to_pylist():
                                 day = row["trade_date"]
@@ -105,7 +107,7 @@ class DailySource:
                                 if cell in cells:
                                     yield {
                                         "day": day,
-                                        "availability_basis": "assumed",
+                                        **_historical_clocks(None, day, row, False, set()),
                                         "symbol": row["symbol"],
                                         "close": close,
                                         "volume": volume,

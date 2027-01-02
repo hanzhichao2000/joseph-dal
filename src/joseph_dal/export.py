@@ -30,7 +30,7 @@ from joseph_dal.counters import CounterSink
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.exceptions import DalHostError, ProviderDiscoveryError
 from joseph_dal.futures_schema import validate_request
-from joseph_dal.host import _entry_points, _load_entry_point
+from joseph_dal.host import TransportKey, _entry_points, _load_entry_point, _transport_key
 from joseph_dal.preflight import _cells, _persist
 from joseph_dal.protocols import PROVIDER_ENTRY_POINT_GROUP
 from joseph_dal.row_provider import Row
@@ -581,17 +581,23 @@ def discover_export_providers(
     names: Iterable[str],
     *,
     provider_settings: Mapping[str, Mapping[str, Any]] | None = None,
+    _entry_keys: dict[str, TransportKey] | None = None,
 ) -> dict[str, BatchProviderRegistration]:
     wanted = sorted(set(names))
-    entries = {ep.name: ep for ep in _entry_points(PROVIDER_ENTRY_POINT_GROUP)}
-    modules: list[ModuleType] = []
-    seen_modules: set[str] = set()
+    entries = _entry_points(PROVIDER_ENTRY_POINT_GROUP)
+    selected = []
     for name in wanted:
         _validate_provider_id(name)
-        ep = entries.get(name)
-        if ep is None:
+        matches = [ep for ep in entries if ep.name == name]
+        if len(matches) != 1:
             raise ProviderDiscoveryError(f"expected one installed provider {name!r}")
-        declared = _load_entry_point(ep)
+        selected.append(matches[0])
+
+    modules: list[ModuleType] = []
+    seen_modules: set[str] = set()
+    loaded = [(ep, _load_entry_point(ep)) for ep in selected]
+    for ep, declared in loaded:
+        name = ep.name
         module = import_module(ep.module)
         if vars(module).get("DAL_PROVIDERS", {}).get(name) is not declared:
             raise ProviderDiscoveryError("entry point differs from provider registration")
@@ -608,6 +614,12 @@ def discover_export_providers(
     missing = set(wanted) - registrations.keys()
     if missing:
         raise ProviderDiscoveryError(f"providers not discovered: {sorted(missing)}")
+    if _entry_keys is not None:
+        for ep in selected:
+            if ep.dist is not None and ep.dist.metadata.get("Version"):
+                key = _transport_key(ep)
+                if key and all(part.strip() for part in key):
+                    _entry_keys[ep.name] = key
     return registrations
 
 

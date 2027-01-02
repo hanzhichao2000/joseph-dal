@@ -229,3 +229,111 @@ def test_status_empty_coverage_is_not_a_status(tmp_path):
     provider = register_row_provider(source, registry=default_registry()).provider
     with pytest.raises(RowProviderError, match="requires a row"):
         list(provider().acquire(frozenset({cell}), target_dir=tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("kind", "cash", "currency", "ratio", "payment", "expected"),
+    [
+        ("dividend", 1.0, "CNY", None, None, ()),
+        ("conversion", None, None, 1.1, None, ()),
+        ("dividend", None, "CNY", None, None, ("cash_dividend",)),
+        ("dividend", 1.0, None, None, None, ("currency",)),
+        ("conversion", None, None, None, None, ("conversion_ratio",)),
+        ("dividend", None, "CNY", 1.1, None, ("cash_dividend",)),
+        ("conversion", 1.0, None, 1.1, None, ("currency",)),
+        ("conversion", None, "CNY", 1.1, None, ("cash_dividend",)),
+        ("conversion", None, None, 1.1, DAY, ("cash_dividend", "currency")),
+        ("conversion", None, "CNY", 1.1, DAY, ("cash_dividend",)),
+        ("conversion", 0.0, None, 1.1, None, ("currency",)),
+        ("mixed", 1.0, "CNY", None, None, ("conversion_ratio",)),
+        ("unknown", None, None, 1.1, None, ("cash_dividend", "currency")),
+    ],
+)
+def test_action_required_fields_match_preflight(
+    tmp_path, kind, cash, currency, ratio, payment, expected
+):
+    from joseph_dal.row_provider import missing_required_fields
+    from joseph_dal.schemas import CORPORATE_ACTION
+
+    fields = (
+        "event_id",
+        "event_type",
+        "publication_date",
+        "cash_dividend",
+        "currency",
+        "conversion_ratio",
+        "payment_date",
+    )
+    row = event(
+        "one",
+        event_type=kind,
+        cash_dividend=cash,
+        currency=currency,
+        conversion_ratio=ratio,
+        payment_date=payment,
+    )
+    row["missing"] = [name for name in fields if row[name] is None]
+    helper = missing_required_fields(CORPORATE_ACTION, row, fields)
+    source = RowProviderSpec(
+        "fixture-applicability",
+        "corporate-action",
+        fields,
+        fields[1:],
+        lambda row: CELL,
+        lambda cells: [row],
+    )
+    provider = register_row_provider(source, registry=default_registry()).provider
+    (root,) = provider().acquire(frozenset({CELL}), target_dir=tmp_path)
+    result = preflight({CELL}, SourceSpec(provider, revisions=(root,)), persist_manifest=False)
+    assert bool(result.gaps) == bool(expected)
+    assert helper == expected
+    entries = result.manifest["field_gaps"]
+    assert {field for entry in entries for field in entry["missing_fields"]} == set(expected)
+
+
+def test_action_required_fields_handle_null_nan_and_missing_diagnostics():
+    from joseph_dal.row_provider import missing_required_fields
+    from joseph_dal.schemas import CORPORATE_ACTION
+
+    fields = ("cash_dividend", "currency", "conversion_ratio")
+    dividend = {"event_type": "dividend", "cash_dividend": 1.0, "currency": "CNY"}
+    assert missing_required_fields(CORPORATE_ACTION, dividend, fields) == ()
+    assert missing_required_fields(
+        CORPORATE_ACTION, {**dividend, "cash_dividend": float("nan")}, fields
+    ) == ("cash_dividend",)
+    assert missing_required_fields(
+        CORPORATE_ACTION, {**dividend, "missing": ["cash_dividend", "conversion_ratio"]}, fields
+    ) == ("cash_dividend",)
+    assert (
+        missing_required_fields(
+            CORPORATE_ACTION, {**dividend, "currency": None}, ("cash_dividend", "conversion_ratio")
+        )
+        == ()
+    )
+
+    conversion = {"event_type": "conversion", "conversion_ratio": 1.1}
+    assert missing_required_fields(
+        CORPORATE_ACTION, {**conversion, "currency": "CNY", "missing": ["cash_dividend"]}, fields
+    ) == ("cash_dividend",)
+    assert (
+        missing_required_fields(CORPORATE_ACTION, {**conversion, "currency": float("nan")}, fields)
+        == ()
+    )
+    assert (
+        missing_required_fields(
+            CORPORATE_ACTION, {**conversion, "cash_dividend": float("nan")}, fields
+        )
+        == ()
+    )
+    assert missing_required_fields(
+        CORPORATE_ACTION, {**conversion, "missing": ["conversion_ratio"]}, fields
+    ) == ("conversion_ratio",)
+    assert (
+        missing_required_fields(
+            CORPORATE_ACTION, {**dividend, "conversion_ratio": float("nan")}, fields
+        )
+        == ()
+    )
+    assert missing_required_fields(
+        CORPORATE_ACTION, {**dividend, "missing": ["event_type"]}, fields
+    ) == ("conversion_ratio",)

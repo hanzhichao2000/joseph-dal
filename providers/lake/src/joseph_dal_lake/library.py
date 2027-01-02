@@ -174,6 +174,17 @@ def _scope_from_json(rows: Any) -> frozenset[CoverageCell]:
     return frozenset(cells)
 
 
+def _production_report() -> dict[str, Any]:
+    # A v1 registration binds a snapshot and declared origin, without writer attestation.
+    return {
+        "qualification": "unknown",
+        "writer": "unknown",
+        "raw_request": "unknown",
+        "raw_response": "unknown",
+        "quality": "unknown",
+    }
+
+
 @dataclass(frozen=True)
 class Registration:
     """Immutable per-pin registration bound to one leaf, source, exchange and origin."""
@@ -197,6 +208,11 @@ class Registration:
     cell_count: int
     scope: frozenset[CoverageCell]
     version: int = 1
+
+    @property
+    def production(self) -> dict[str, Any]:
+        """Report evidence separately from the immutable registration record."""
+        return _production_report()
 
     def lake_pin(self) -> LakePin:
         """Return the admission pin for this exact leaf and snapshot digest."""
@@ -980,6 +996,48 @@ class LakeLibrary:
             sync_directory(self.meta_dir)
         return len(verified)
 
+    def registered_pin(self, leaf: str, pin: str) -> Registration | None:
+        """Verify one exact registration without consulting or scanning the index."""
+        try:
+            self._check_base_paths()
+            path = self._check_record_path(leaf, _pin(pin), must_exist=True)
+            record = json.loads(path.read_bytes())
+            if (
+                not isinstance(record, dict)
+                or record.get("leaf") != leaf
+                or record.get("pin") != pin
+            ):
+                return None
+            return self._record_from_verified(record, None, None, None)
+        except (ValueError, TypeError, KeyError, OSError):
+            return None
+
+    def registrations_in_leaf(
+        self, leaf: str, verified: frozenset[str] = frozenset()
+    ) -> tuple[list[Registration], bool]:
+        """Verify registrations in one leaf, skipping pins verified by this discovery."""
+        try:
+            self._check_base_paths()
+            rel = Path(leaf)
+            if rel.is_absolute() or ".." in rel.parts or len(rel.parts) not in (4, 5):
+                return [], False
+            _check_chain(self.registrations_dir, rel, must_exist=True)
+            directory = self.registrations_dir / rel
+            entries = sorted(path for path in directory.iterdir() if path.suffix == ".json")
+        except (ValueError, OSError):
+            return [], False
+        records = []
+        complete = True
+        for path in entries:
+            if path.stem in verified:
+                continue
+            reg = self.registered_pin(leaf, path.stem)
+            if reg is None:
+                complete = False
+            else:
+                records.append(reg)
+        return records, complete
+
     def discover(
         self,
         *,
@@ -994,6 +1052,7 @@ class LakeLibrary:
         end_day: date | str | None = None,
         symbols: Iterable[str] | None = None,
         current_only: bool = False,
+        allow_record_fallback: bool = True,
     ) -> list[Registration]:
         """Return verified registered pins matching bounded criteria (read-only).
 
@@ -1077,6 +1136,8 @@ class LakeLibrary:
                     continue
                 results.append(found)
             return results
+        if not allow_record_fallback:
+            return []
         return self._discover_from_records(
             market=market,
             source=source,
@@ -1293,7 +1354,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             planned = plan(library, request)
             target = target_leaf(library, request)
             if args.command == "preflight":
-                report = {"pin": planned["parent"], "missing": planned["batches"]}
+                report = {
+                    "pin": planned["parent"],
+                    "missing": planned["batches"],
+                    "production": _production_report(),
+                }
             else:
                 report = execute(
                     library,
@@ -1355,10 +1420,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             pin=args.pin,
             acquisition_origin=args.acquisition_origin,
         )
-        result = reg.to_record()
+        result = {**reg.to_record(), "production": reg.production}
     else:
         result = [
-            reg.to_record()
+            {**reg.to_record(), "production": reg.production}
             for reg in lib.discover(
                 market=args.market,
                 source=args.source,

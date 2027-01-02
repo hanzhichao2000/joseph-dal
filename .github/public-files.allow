@@ -71,6 +71,8 @@ providers/cnequity/src/joseph_dal_cnequity/py.typed
 providers/cnequity/src/joseph_dal_cnequity/rows.py
 providers/cnequity/tests/test_daily_rows.py
 providers/cnequity/tests/test_pull.py
+providers/cnequity/tests/test_historical_clock_counterexamples.py
+providers/cnequity/tests/test_historical_research_rows.py
 providers/lake/README.md
 providers/lake/pyproject.toml
 providers/lake/src/joseph_dal_lake/__init__.py
@@ -86,6 +88,7 @@ providers/lake/src/joseph_dal_lake/market_plan.py
 providers/lake/src/joseph_dal_lake/market_repair.py
 providers/lake/src/joseph_dal_lake/observations.py
 providers/lake/src/joseph_dal_lake/sync.py
+providers/lake/src/joseph_dal_lake/selection.py
 providers/tiingo/README.md
 providers/tiingo/pyproject.toml
 providers/tiingo/src/joseph_dal_tiingo/__init__.py
@@ -101,6 +104,7 @@ src/joseph_dal/_cache_store.py
 src/joseph_dal/_futures_market.py
 src/joseph_dal/_locks.py
 src/joseph_dal/_member_terms.py
+src/joseph_dal/_minute_quality.py
 src/joseph_dal/_resolved_futures_context.py
 src/joseph_dal/_selection.py
 src/joseph_dal/admission.py
@@ -294,6 +298,7 @@ tests/test_market_online.py
 tests/test_market_plan.py
 tests/test_memory_batch.py
 tests/test_minute_interval_declaration.py
+tests/test_minute_quality.py
 tests/test_observations.py
 tests/test_partitioned.py
 tests/test_physical_member.py
@@ -363,5 +368,6 @@ tests/test_vector_validate.py
 tests/test_verified_stream.py
 tests/test_verify.py
 tests/test_verify_cache.py
+tests/test_lake_selection.py
 tools/capability_metadata.py
 uv.lock

@@ -78,6 +78,15 @@ These rows carry `availability_basis="assumed"`. Read them for replay without an
 cutoff. A cutoff read rejects assumed timing because it cannot prove historical visibility.
 A verified receipt authenticates the snapshot, not its publication time.
 
+For newly normalized Chinese historical `spot-bar` rows only, the explicit
+`china-daily-18-v1` convention separates a 15:00 Shanghai close from its
+visibility event. A supplied source known time or trusted publication takes
+precedence over the 18:00 fallback. Later publication delays the event. DAL
+checks the source evidence and requires matching event, effective `known_at`
+and research availability. Ordinary Lake and cutoff reads retain the assumed
+marker when 18:00 was inferred. Observation and backfill clocks remain separate.
+Bare assumed labels and other capabilities receive no such exception.
+
 Daily index observations use `spot-bar`; historical index pins remain read-only and keep
 their original receipt identity. Such pins declare `asset_type` as `INDEX` and `tradable`
 as false; contradictory identities or unavailable field clocks are refused.
@@ -175,7 +184,14 @@ The cell is `(corporate-action, publication_date, exchange-qualified symbol)`.
 - `cash_dividend` is cash per pre-action share in `currency`; `conversion_ratio` is shares
   received per pre-action share. Supply the fields applicable to the event, and name missing
   values in diagnostics when a declared field is unavailable. Consumers must not infer
-  currency, cash or conversion terms from a price series.
+  currency, cash or conversion terms from a price series. For required-field preflight,
+  a `dividend` row without a conversion term does not require `conversion_ratio`, and a
+  `conversion` row without a cash amount, currency or payment date does not require
+  `cash_dividend` or `currency`. A supplied currency or payment date can indicate a cash
+  component even when its amount is missing, so the ordinary checks still apply then.
+  Other classifications and rows carrying both terms retain the ordinary required-field
+  checks. Dividends require currency when the provider declares it. These rules leave
+  the provider projection and the optional status of the three event dates unchanged.
 - `event_type`, all dates and economic fields are point-in-time facts available at the row's
   explicit `known_at`. Both `known_at` and `timestamp` must be timezone-aware and identify
   the same actual availability instant, and the local date of `known_at` cannot precede the
@@ -351,3 +367,37 @@ numeric futures validation diagnostics, `error_reason` records the capability,
 physical symbol, day and invalid field. Export failure entries include the same
 safe reason in their error text. Other provider exception details are redacted;
 field gaps continue to describe coverage rather than these validation failures.
+
+## Offline minute quality checks
+
+The internal `joseph_dal._minute_quality.diagnose` helper returns advisory
+`warnings` and evidence `gaps` for one physical futures group. It does no
+I/O and has no effect on admission, manifests, prices, clocks or source choice.
+There is no automatic batch hook. Use it after a run on an independent row view.
+
+- Supply four distinct physical symbols, one trading day, one verified minute
+  source, its immutable evidence reference and an explicit schedule of one-minute
+  bar ends in increasing order. Use one local date and UTC offset. Exclude breaks.
+  Only `bar_timestamp` determines the event minute. Each row must identify its
+  physical symbol, day and interval. Supply positive closes and nonnegative
+  per-minute volumes as ordinary numeric values.
+- Set `min_minutes` explicitly to at least two. A warning covers a maximal run
+  where all four volumes are zero and each close is exactly constant within
+  that run. Its first observation counts even at a window boundary. Breaks,
+  duplicate, missing and invalid cells reset the run and prior-volume evidence.
+  The previous minute and each last positive-volume time can be unknown.
+  Quiet trading can produce the same pattern. A warning establishes no cause.
+- For separate daily checks supply one `future-bar` row per symbol and day, a
+  pinned full-day calendar (`calendar_pin`, `day_grid`) and both `Evidence`
+  values. The caller verifies the calendar, contract mapping, provenance and
+  bases before supplying them. Pass only safe immutable references. Use
+  `unadjusted_points` for comparable closes and `single_sided_lots` for
+  comparable whole-lot volumes. Unknown or different bases give field gaps.
+  Compare close only at the calendar's final end, and sum volumes only with
+  complete full-day coverage. No conversions or historical availability claims.
+- At run end, `summarize(reports, limit=n)` retains the first n distinct reports
+  with findings. It counts their warnings and gaps once, counts identical
+  repeats in `duplicates` and counts clean inputs separately. Nonpositive n
+  retains no details. Beyond capacity, omitted report, warning and gap counts
+  describe occurrences without deduplication. Each retained scope covers at
+  most one local day of whole minutes. See `tests/test_minute_quality.py`.

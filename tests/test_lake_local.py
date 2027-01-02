@@ -557,10 +557,12 @@ def test_cli_register_discover_rebuild_and_no_scripts_in_lake(tmp_path, capsys):
     )
     out = json.loads(capsys.readouterr().out)
     assert out["pin"] == pin and out["acquisition_origin"] == LEGACY_IMPORT
+    assert out["production"]["qualification"] == "unknown"
 
     assert main([str(lib.root), "discover", "--source", "alpha-v1"]) == 0
     found = json.loads(capsys.readouterr().out)
     assert len(found) == 1 and found[0]["pin"] == pin
+    assert found[0]["production"] == out["production"]
     assert main([str(lib.root), "rebuild-index"]) == 0
     assert json.loads(capsys.readouterr().out) == {"indexed": 1}
     assert not list(lib.root.rglob("*.py"))
@@ -1349,6 +1351,8 @@ def test_backfill_cache_hit_without_acquisition_evidence_fails(tmp_path, monkeyp
     )
     assert result["pin"]
     assert len(bars.calls) == 1
+    assert result["production"]["current_export"]["observed_revisions"] == []
+    assert result["production"]["writer"] == "unknown"
 
 
 def test_terms_backfill_requires_catalog_binding(tmp_path):

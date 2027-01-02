@@ -52,6 +52,18 @@ from joseph_dal.verify import (
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from joseph_dal.streaming import ScopedRevision
+
+
+@dataclass(frozen=True)
+class _DirectSource:
+    scoped: ScopedRevision[AdmittedRevision]
+    fetched_at: datetime
+    timezone: str
+    session_open: str | None
+    projected: bool
+
+
 _PROVENANCE = {"data_provider", "source_revision", "fetched_at"}
 
 
@@ -288,6 +300,7 @@ def _rows(
     *,
     minute_scope: _MinuteScope | None = None,
     predicate_cells: frozenset[CoverageCell] | None = None,
+    direct_sources: list[_DirectSource] | None = None,
 ) -> Iterable[tuple[CoverageCell, datetime, dict[str, Any]]]:
     doc = copy.deepcopy(batch["manifest"])
     zone = ZoneInfo(batch["timezone"])
@@ -411,6 +424,23 @@ def _rows(
                 del minute_scope.rows[start_index:]
             seen.clear()
         stream = open_export(doc, research_catalog_cutoff=stream_cutoff)
+        if direct_sources is not None:
+            source_revisions = tuple(stream._source_revisions)
+            if (
+                len(source_revisions) == 1
+                and type(source_revisions[0].revision) is AdmittedRevision
+            ):
+                scoped = source_revisions[0]
+                rid = scoped.revision.record.revision_id
+                direct_sources.append(
+                    _DirectSource(
+                        scoped,
+                        datetime.fromisoformat(batch["fetched_at"][rid]),
+                        batch["timezone"],
+                        batch["session_open"],
+                        predicate_cells is not None,
+                    )
+                )
         try:
             while (event := stream.peek()) is not None:
                 row = stream.next()
@@ -599,6 +629,7 @@ def _select(
     receipts: list[_ResearchReceipt] | None = None,
     predicate: pa.compute.Expression | None = None,
     predicate_cells: frozenset[CoverageCell] | None = None,
+    direct_sources: list[_DirectSource] | None = None,
 ) -> tuple[
     list[dict[str, Any]] | None,
     dict[CoverageCell, datetime],
@@ -685,6 +716,7 @@ def _select(
                     frozenset() if _research_integrity_only else requested,
                     receipts,
                     predicate_cells=predicate_cells if pushdown is not None else None,
+                    direct_sources=direct_sources,
                 ):
                     coords = candidates.setdefault(cell, {}).setdefault(source, {})
                     # A second daily publication for a symbol is not a second bar.
@@ -763,7 +795,9 @@ def _is_research_catalog_snapshot(root: Path, pin: str, *, for_scope_check: bool
     )
 
 
-def _bundle_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str, ...], int | None]:
+def _bundle_layout(
+    root: Path, pin: str, capability_id: str
+) -> tuple[tuple[tuple[str, ...], int | None], bool]:
     """Compare declarations only. Never use this lookup to authorize a read."""
     key = _capability_key(root.resolve(), pin, capability_id)
     if key is not None and not _full_verification():
@@ -771,8 +805,18 @@ def _bundle_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str,
         with _PURE_CACHE_LOCK:
             entry = _PURE_CACHE.get(key)
             if entry is not None and entry.personal == namespace and entry.layout_version == key[3]:
-                return entry.layout
-    return snapshot_layout(root, pin, capability_id)
+                return entry.layout, entry.direct_source is not None
+    if capability_id != "future-bar" or _full_verification() or verify_cache.personal_key():
+        return snapshot_layout(root, pin, capability_id), False
+    root = root.resolve()
+    doc = _load(root, pin)
+    layout = _declared_layout(root, doc, capability_id)
+    # A speculative fetch would decode an oversized pin twice before the
+    # independent row comparison. Check the same input budget before decoding.
+    if not _direct_eligible(doc):
+        return layout, False
+    files = _snapshot_identities(root, pin, doc)
+    return layout, _input_bytes(files) <= _PURE_CACHE_MAX_INPUT_BYTES
 
 
 def snapshot_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str, ...], int | None]:
@@ -784,7 +828,12 @@ def snapshot_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str
         if cached.layout_version != key[3]:
             raise ValueError("snapshot schema version does not match requested registry")
         return cached.layout
-    doc = _load(root, pin)
+    return _declared_layout(root, _load(root, pin), capability_id)
+
+
+def _declared_layout(
+    root: Path, doc: dict[str, Any], capability_id: str
+) -> tuple[tuple[str, ...], int | None]:
     policy = doc["cutover"]
     if policy["capability_id"] != capability_id:
         raise ValueError("snapshot capability mismatch")
@@ -849,6 +898,7 @@ class _PureSnapshot:
     row_scope: frozenset[CoverageCell] = frozenset()
     minute_index: _MinuteIndex | None = None
     personal: tuple[Path, str] | None = None
+    direct_source: _DirectSource | None = None
 
     def window(self, requested: frozenset[CoverageCell]) -> frozenset[CoverageCell]:
         if self.minute_index is not None:
@@ -1316,6 +1366,10 @@ def _disk_cached_snapshot(
     return entry
 
 
+def _input_bytes(identities: tuple[tuple[Path, tuple[int, ...]], ...]) -> int:
+    return sum(sig[3] for _, sig in identities if len(sig) > 3)
+
+
 def _index_snapshot(
     capability: str,
     rows: list[dict[str, Any]] | None,
@@ -1328,7 +1382,7 @@ def _index_snapshot(
     fields: tuple[str, ...],
 ) -> _PureSnapshot:
     # Charge the entire input even if only one small projection is retained.
-    input_bytes = sum(sig[3] for _, sig in identities if len(sig) > 3)
+    input_bytes = _input_bytes(identities)
     # _layout verified one common field declaration and schema across all chunks.
     version = doc["batches"][0]["manifest"]["chunks"][0]["schema_version"]
     layout = fields, doc["cutover"]["interval"]
@@ -1362,6 +1416,27 @@ def _project_oversized(
     # Fresh uncached rows are owned by this caller.
     _, clocks, empty = entry.project(requested, scope_only=True)
     return rows, clocks, empty
+
+
+def _direct_eligible(doc: dict[str, Any] | None) -> bool:
+    if doc is None or doc["cutover"]["capability_id"] != "future-bar":
+        return False
+    batches = doc["batches"]
+    if (
+        len(batches) != 1
+        or _full_verification()
+        or verify_cache.personal_key()
+        or doc["cutover"]["interval"] is not None
+    ):
+        return False
+    manifest = batches[0]["manifest"]
+    chunks = manifest["chunks"]
+    return (
+        manifest.get("research_catalog_cutoff") is None
+        and len(doc["scope"]) <= _PURE_CACHE_MAX_ROWS
+        and len(chunks) == 1
+        and len(chunks[0]["revisions"]) == 1
+    )
 
 
 def _snapshot_inputs(
@@ -1439,6 +1514,7 @@ def _snapshot_inputs_unchecked(
                 window = cached.window(requested)
                 doc = _load(root, pin) if cached.minute_index is None else None
                 compared = window
+                direct_sources: list[_DirectSource] = []
                 if cached.receipts:
                     rows, clocks, empty, _ = _select(
                         root, doc, window, _verified=cached, _research_integrity_only=True
@@ -1452,14 +1528,23 @@ def _snapshot_inputs_unchecked(
                         _verified=cached,
                         predicate=predicate,
                         predicate_cells=requested,
+                        direct_sources=direct_sources if _direct_eligible(doc) else None,
                     )
                 else:
-                    rows, clocks, empty, _ = _select(root, doc, window, _verified=cached)
+                    rows, clocks, empty, _ = _select(
+                        root,
+                        doc,
+                        window,
+                        _verified=cached,
+                        direct_sources=direct_sources if _direct_eligible(doc) else None,
+                    )
                 assert rows is not None
                 if not cached.personal and (changed := _changed_identity(cached.identities)):
                     raise ValueError(f"snapshot file changed during projection: {changed}")
                 if ([], clocks, empty) != cached.project(compared, scope_only=True):
                     raise ValueError("projected snapshot evidence mismatch")
+                if len(direct_sources) == 1:
+                    cached = replace(cached, direct_source=direct_sources[0])
                 return _project_oversized(key, cached, rows, requested, window, populate_cache)
         manifest_path = _inside(root, root / f"{_pin(pin)}.json")
         manifest = _identity(manifest_path)
@@ -1469,10 +1554,13 @@ def _snapshot_inputs_unchecked(
             raise ValueError("unsupported snapshot or request outside scope")
         identities = _snapshot_identities(root, pin, doc)
         receipts: list[_ResearchReceipt] = []
+        direct_sources = []
         if scope_only and research_catalog_cutoff is None and doc["cutover"]["interval"]:
             rows, clocks, empty, fields = _select(root, doc, scope, _scope_only=True)
         elif research_catalog_cutoff is None:
-            rows, clocks, empty, fields = _select(root, doc, scope)
+            rows, clocks, empty, fields = _select(
+                root, doc, scope, direct_sources=direct_sources if _direct_eligible(doc) else None
+            )
         else:
             # Only the full export at the recorded clocks is reusable. Authorize
             # the consumer separately on both cold and warm reads.
@@ -1503,6 +1591,8 @@ def _snapshot_inputs_unchecked(
         entry = _index_snapshot(
             key[2], rows, clocks, empty, scope, identities, tuple(receipts), doc, fields
         )
+        if len(direct_sources) == 1:
+            entry = replace(entry, direct_source=direct_sources[0])
         entry.authorize(requested, research_catalog_cutoff, research_evidence)
         if (
             entry.rows is None

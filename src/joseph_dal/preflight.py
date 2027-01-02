@@ -765,6 +765,7 @@ def _preflight(
     contract_binding: ContractBinding | None = None,
     catalog_binding_provenance: Mapping[str, Any] | None = None,
     compare_explicit_overlaps: bool = False,
+    snapshot_selection: tuple[Any, dict[str, Any]] | None = None,
 ) -> PreflightResult:
     if type(persist_manifest) is not bool:
         raise TypeError("persist_manifest must be bool")
@@ -954,7 +955,10 @@ def _preflight(
             field_schema = None
     read_only_field_gaps = False
     explicit_pin = (
-        expected_record is not None or bool(supplied.revisions) or supplied.manifest is not None
+        expected_record is not None
+        or bool(supplied.revisions)
+        or supplied.manifest is not None
+        or snapshot_selection is not None
     )
     pass_counts = {"initial": 0, "field_gap_requery": 0, "total": 0}
     unresolved_field_cells: set[CoverageCell] = set()
@@ -1122,7 +1126,7 @@ def _preflight(
         schema_seen: set[CoverageCell] = set()
         empty_method = getattr(provider, "covered_empty", None)
         required = field_schema.required_fields
-        # A full current projection has the same required fields on every row.
+        # Precompute the projection before applying event-specific requirements.
         # Sparse and legacy projections still depend on each decoded row.
         supplied = frozenset(row_spec_fields or ())
         full_projection = row_spec_fields is not None and supplied.issuperset(required)
@@ -1138,7 +1142,7 @@ def _preflight(
                     raise ValueError(f"covered_empty verification failed: {exc}") from exc
                 if isinstance(value, frozenset):
                     scan.empty_cells.update(cell for cell in value if cell in item_scope)
-            events = _decode_scoped(provider, item.revision, spec.capability_id, item_scope)
+            events = _decode_scoped(item.provider, item.revision, spec.capability_id, item_scope)
             revision_id = item.revision.record.revision_id
             item_pit = PitTally()
             for cell in item_scope:
@@ -1169,7 +1173,7 @@ def _preflight(
                         fields = tuple(
                             name for name in required if name in row_dict or name in extra
                         )
-                    for field_name in _missing_fields(row_dict, fields):
+                    for field_name in _missing_fields(field_schema.capability_id, row_dict, fields):
                         if (
                             field_name == "listing_date"
                             and is_research_catalog_provider(provider)
@@ -1253,6 +1257,34 @@ def _preflight(
             raise ValueError("invalid gap policy")
         if any(cell.capability_id != spec.capability_id for cell in requested):
             raise ValueError("demand capability mismatch")
+        if snapshot_selection is not None:
+            # The snapshot selector admitted the source receipt under its own identity.
+            # Keep the outer provider identity and run normal scoped field and file checks.
+            item, binding = snapshot_selection
+            record = item.revision.record
+            if (
+                spec.read_policy != "strict_local"
+                or spec.cache_dir is not None
+                or spec.manifest is not None
+                or spec.revisions
+                or expected_record is not None
+                or item.scope != requested
+                or record.capability_id != spec.capability_id
+                or record.schema_version != spec.schema_version
+            ):
+                raise ValueError("invalid direct snapshot selection")
+            scoped.append(item)
+            remaining.clear()
+            manifest["snapshot"] = binding
+            manifest["revisions"].append(
+                {
+                    "root": str(item.revision._root),
+                    "record": json.loads(record.to_json()),
+                    "scope": _cells(item.scope),
+                }
+            )
+        if spec.manifest is not None and "snapshot" in spec.manifest:
+            raise ValueError("snapshot replay requires grouped admission")
         if spec.manifest is not None and spec.revisions:
             raise ValueError("manifest and revisions are mutually exclusive")
         replay_rows = spec.manifest.get("revisions") if spec.manifest is not None else None

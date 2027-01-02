@@ -36,6 +36,7 @@ from joseph_dal.row_provider import (
     SchemaReaderMissing,
     SchemaRegistry,
     _clocked_fields,
+    _historical_daily,
     _schema_clocked_fields,
     check_missing,
     iter_cells,
@@ -57,6 +58,35 @@ from joseph_dal.verify_cache import personal_namespace
 
 if TYPE_CHECKING:
     from joseph_dal.crypto_history import FundingZeroEventDay
+
+
+class _RegisteredRows:
+    """DAL-owned registration identity, independent of provider naming."""
+
+    _snapshot_registration: tuple[object, ...] | None = None
+
+    @classmethod
+    def _snapshot_methods(cls) -> tuple[object, ...]:
+        names = (
+            "row_spec",
+            "acquire",
+            "iter_events_scoped",
+            "iter_events",
+            "coverage",
+            "compatible",
+        )
+        return (cls, *(vars(cls)[name] for name in names))
+
+
+def native_snapshot_provider(provider: Any) -> bool:
+    """Require the exact host adapter and unmodified decoding and acquisition methods."""
+    return (
+        isinstance(provider, type)
+        and issubclass(provider, _RegisteredRows)
+        and provider._snapshot_registration is not None
+        and provider._snapshot_registration[0] is provider
+        and provider._snapshot_registration == provider._snapshot_methods()
+    )
 
 
 def _week() -> date:
@@ -247,9 +277,16 @@ def _fetch(
             fields.update(set(spec.fields) - {"asset_type", "tradable"})
         if clock_schema is not None and clock_schema.require_field_clocks:
             fields.update(set(schema_pit_fields) & set(spec.fields))
+        historical = (
+            _historical_daily(spec.capability_id, row, _timestamp(cell, row))
+            if row.get("research_convention") == "china-daily-18-v1"
+            else False
+        )
         if fields:
-            if row.get("availability_basis") == "assumed" and not (
-                catalog_members and spec.capability_id == "future-contract-catalog"
+            if (
+                not historical
+                and row.get("availability_basis") == "assumed"
+                and not (catalog_members and spec.capability_id == "future-contract-catalog")
             ):
                 raise RowProviderError("assumed availability cannot support point-in-time fields")
             if (
@@ -562,7 +599,7 @@ def register_row_provider(
         tuple[int, tuple[Path, str] | None, Path, frozenset[CoverageCell]], RevisionRecord
     ] = {}
 
-    class Provider:
+    class Provider(_RegisteredRows):
         provider_id = spec.provider_id
         source = spec.source
         transports = declared_transports
@@ -900,6 +937,8 @@ def register_row_provider(
                 published[key] = record
             return destination
 
+    if snapshot:
+        Provider._snapshot_registration = Provider._snapshot_methods()
     module = ModuleType("row_provider_registration")
     vars(module)["DAL_PROVIDERS"] = {spec.provider_id: Provider}
     return discover_batch_providers([module], controlled=controlled, offline_config=offline_config)[

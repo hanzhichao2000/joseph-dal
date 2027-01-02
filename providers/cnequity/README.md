@@ -12,10 +12,9 @@ layout. The plugin validates their relationships and normalizes source facts;
 DAL owns publication, preflight, and reading of resulting rows.
 
 The row sources currently expose close, volume, asset type and calendar flags.
-The daily label is 15:00 Asia/Shanghai and the calendar label is midnight UTC.
-These labels and the live lake daily date are assumptions. The row sources
-mark `availability_basis` as `assumed`, omit `known_at` and declare no
-point-in-time fields. Their source identities isolate prior cached rows.
+The calendar label remains midnight UTC with assumed timing and no point-in-time
+fields. Historical daily rows use the visibility rules below. Calendar rows,
+corporate actions and legacy receipts do not inherit the daily bar convention.
 
 The legacy daily replay provider preserves raw open, high and low prices when
 present together in the verified source. Prices must be finite, positive and
@@ -85,3 +84,43 @@ readback checks that the revision remains unchanged. These observations do not
 establish historical completeness. `joseph_dal_cnequity.pull.etf_days` returns
 observed trading days within listing intervals, using the Shanghai observation
 date when a listing date is absent and treating the interval end as exclusive.
+
+## Historical daily visibility
+
+Both the pinned daily row factory and the current local daily export retain
+15:00 Asia/Shanghai as the close in `bar_timestamp`. The stream `timestamp`
+and effective `known_at` indicate when the bar can be consumed. DAL checks
+close availability and admits these rows through ordinary Lake and cutoff reads.
+
+- Preserve timezone-aware source `known_at` as `source_known_at`. In its absence,
+  an explicitly trusted, verified publication determines visibility.
+- Otherwise use 18:00 Asia/Shanghai on the trading date and retain
+  `availability_basis="assumed"` and `availability_convention="assumed-shanghai-18"`.
+  This research convention cannot establish actual publication or receipt.
+- A later publication always delays visibility. A raw `publication_timestamp`
+  without verified evidence can delay the bar but cannot advance the fallback.
+- Source observation and acquisition are retained separately as `observed_at`,
+  `source_observed_at` and `source_fetched_at` when supplied. Lake attaches its
+  own revision-level `fetched_at`. A later backfill does not determine publication.
+
+The file factory still accepts `historical_research=true`. Trusting a verified
+publication requires that setting, `trust_source_publication=true`, an aware
+`historical_publication_at` and a `historical_publication_evidence` file in
+the independently pinned receipt. The caller must establish the evidence's
+meaning. File integrity alone cannot establish publication. Source identities
+separate trust settings and isolate old caches. Existing pins are unchanged.
+
+Raw clock aliases `source_known_at`, `source_publication_at` or `published_at`,
+`source_observed_at` and `source_fetched_at` are accepted for the corresponding
+source fields. If two representations disagree, the row is rejected. Already
+projected availability conventions and source-status metadata cannot be
+reinterpreted as raw evidence.
+
+An archive without the historical extension can supply raw clocks or leave them
+unknown. If the extension is present, each row needs both
+`historical_publication_status` (unknown or verified) and
+`historical_observation_status` (unknown or recorded). Recorded observations
+require `historical_observed_at`. Lost, contradictory, unsupported field clocks,
+naive timestamps and incomplete evidence are refused. The historical helper
+and DAL validate the same tagged evidence at the event time. A cutoff before
+visibility cannot consume the row, including a 15:00 decision on an assumed bar.

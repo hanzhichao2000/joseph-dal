@@ -540,9 +540,9 @@ def test_non_demand_catalog_snapshot_role_gets_direct_full_scope_read(tmp_path, 
     reads = []
     real_select = lake_snapshot._select
 
-    def track_select(root, doc, requested):
+    def track_select(root, doc, requested, **kwargs):
         reads.append((root, frozenset(requested)))
-        return real_select(root, doc, requested)
+        return real_select(root, doc, requested, **kwargs)
 
     verified: list[tuple[str, frozenset]] = []
     materialized: list[tuple[str, frozenset]] = []

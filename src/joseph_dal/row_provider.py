@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from math import isnan
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -744,6 +744,94 @@ class RowProviderError(ValueError):
     """A row-provider specification or its capability schema reference is invalid."""
 
 
+def _daily_time(value: Any, name: str) -> datetime:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            raise ValueError(f"{name} must be a timezone-aware timestamp") from None
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError(f"{name} must be a timezone-aware timestamp")
+    return value
+
+
+def china_daily_availability(row: Mapping[str, Any]) -> tuple[datetime, str]:
+    """Resolve a historical China close from source evidence, independently of ingestion."""
+    day = row.get("day")
+    if isinstance(day, str):
+        day = date.fromisoformat(day)
+    if type(day) is not date:
+        raise ValueError("invalid historical day")
+    close = datetime.combine(day, time(7), UTC)
+    if _daily_time(row.get("bar_timestamp"), "bar timestamp") != close:
+        raise ValueError("invalid historical bar timestamp")
+    known = row.get("source_known_at")
+    if known is not None:
+        known = _daily_time(known, "source known_at")
+        if known < close:
+            raise ValueError("known_at precedes the daily bar")
+    status = row.get("source_publication_status")
+    publication = row.get("source_publication_at")
+    proof = row.get("source_publication_evidence")
+    if status == "verified":
+        if not isinstance(proof, str) or not proof.strip():
+            raise ValueError("publication evidence path is required")
+    elif status == "unknown":
+        if publication is not None or proof is not None:
+            raise ValueError("unknown publication cannot carry evidence")
+    elif status != "reported" or proof is not None:
+        raise ValueError("invalid historical publication evidence")
+    if status != "unknown":
+        publication = _daily_time(publication, "publication")
+        if publication < close:
+            raise ValueError("publication precedes the daily bar")
+    observed = row.get("source_observed_at")
+    observation_status = row.get("source_observation_status")
+    if observation_status == "recorded":
+        observed = _daily_time(observed, "observation")
+        if observed < close or (publication is not None and observed < publication):
+            raise ValueError("observation precedes publication or close")
+        if observed != _daily_time(row.get("observed_at"), "observed_at"):
+            raise ValueError("conflicting observation evidence")
+    elif (
+        observation_status != "unknown"
+        or observed is not None
+        or row.get("observed_at") is not None
+    ):
+        raise ValueError("invalid historical observation evidence")
+    fallback = datetime.combine(day, time(10), UTC)
+    if known is not None:
+        visible, basis = known, "source-known-at"
+    elif status == "verified" and publication is not None:
+        visible = publication
+        basis = "source-publication-later" if publication > fallback else "source-publication"
+    else:
+        visible, basis = fallback, "assumed-shanghai-18"
+    if publication is not None and publication > visible:
+        visible, basis = publication, "source-publication-later"
+    return visible.astimezone(UTC), basis
+
+
+def _historical_daily(capability: str, row: Mapping[str, Any], event: datetime | None) -> bool:
+    """Allow only consistent tagged daily bars through the ordinary assumed-time guard."""
+    if row.get("research_convention") != "china-daily-18-v1":
+        return False
+    if capability != "spot-bar":
+        raise ValueError("historical close convention requires daily spot bars")
+    visible, basis = china_daily_availability(row)
+    if (
+        row.get("availability_basis") != ("assumed" if basis == "assumed-shanghai-18" else basis)
+        or row.get("availability_convention") != basis
+        or row.get("research_available_basis") != basis
+        or _daily_time(row.get("research_available_at"), "research availability") != visible
+        or _daily_time(row.get("known_at"), "known_at") != visible
+        or _daily_time(row.get("timestamp"), "timestamp") != visible
+        or event != visible
+    ):
+        raise ValueError("inconsistent research availability")
+    return True
+
+
 def _clocked_fields(row: Row, stamp: datetime, fields: Iterable[str]) -> Row:
     """Require each present field to be available no later than its emitted event."""
     if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
@@ -1445,13 +1533,28 @@ def missing_required_fields(
     if supplied_fields is not None:
         supplied = set(supplied_fields)
         required = tuple(name for name in required if name in supplied)
-    return _missing_fields(row, required)
+    return _missing_fields(schema.capability_id, row, required)
 
 
-def _missing_fields(row: Row, required: tuple[str, ...]) -> tuple[str, ...]:
+def _absent_action_term(value: object) -> bool:
+    return value is None or (isinstance(value, float) and isnan(value))
+
+
+def _missing_fields(capability_id: str, row: Row, required: tuple[str, ...]) -> tuple[str, ...]:
     """Check a precomputed projection in schema order."""
     raw_named = row.get(MISSING_KEY, ()) or ()
     named = set(raw_named) if isinstance(raw_named, (list, tuple)) else set()
+    if capability_id == "corporate-action" and "event_type" not in named:
+        # Preserve checks for mixed events even when only the currency or payment date
+        # identifies a cash leg. A zero amount is still a supplied term.
+        kind = row.get("event_type")
+        if kind == "dividend" and _absent_action_term(row.get("conversion_ratio")):
+            required = tuple(name for name in required if name != "conversion_ratio")
+        elif kind == "conversion" and all(
+            _absent_action_term(row.get(name))
+            for name in ("cash_dividend", "currency", "payment_date")
+        ):
+            required = tuple(name for name in required if name not in {"cash_dividend", "currency"})
     gaps = []
     for name in required:
         value = row.get(name)

@@ -9,6 +9,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -72,6 +73,7 @@ from joseph_dal.row_provider import (
     CapabilityDescriptor,
     CapabilityDescriptorRegistry,
     ProviderPolicyFlags,
+    _historical_daily,
     _observation_after_cutoff,
     _schema_clocked_fields,
 )
@@ -467,6 +469,7 @@ class AdmittedWindow:
             if (
                 cutoff is not None
                 and isinstance(row, Mapping)
+                and not _historical_daily(self.capability_id, row, stamp)
                 and row.get("availability_basis") == "assumed"
             ):
                 raise ValueError("assumed replay times cannot establish cutoff availability")
@@ -2599,8 +2602,15 @@ def _admit(request: AdmissionRequest) -> AdmissionResult:
         fixed_decl = m.declared_fixed(request.providers, provider_ids) or (
             request.research_catalog_cutoff is not None and capability in lake.pins
         )
+        direct_replay = manifest is not None and "snapshot" in manifest
         runner = (
-            m.fixed_preflight if bundle is not None or fixed_decl or pinned else select_preflight
+            partial(
+                m.fixed_preflight,
+                bundle_ref=request.manifest if capability in lake.direct_candidates else None,
+                snapshot_pin=lake.pins.get(capability),
+            )
+            if bundle is not None or fixed_decl or pinned or direct_replay
+            else select_preflight
         )
         eff_cache = (
             (request.cache_dir or capability_work / "cache")
@@ -2916,7 +2926,7 @@ def _admit(request: AdmissionRequest) -> AdmissionResult:
             ),
             catalog_binding=binding_info,
             lake_snapshot=lake.provenance_for(capability).get("lake_snapshot"),
-            isolate_binding=bundle is not None,
+            isolate_binding=bundle is not None or direct_replay,
         )
         if research_terms:
             from joseph_dal._member_terms import _ResearchTermsWindow

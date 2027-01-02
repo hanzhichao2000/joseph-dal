@@ -151,6 +151,32 @@ partial windows, fallback sources and ordinary file registrations cannot use
 this path. Without lake inputs, ordinary authority and expected-record checks
 remain in force.
 
+### Direct references in fixed bundles
+
+For ordinary daily `future-bar` windows, DAL can reuse the source reader
+admitted during snapshot selection. This requires a native file-only Lake
+registration and a single verified batch, chunk and revision. The current
+request must fit the role, selected source and pin. DAL applies the same
+source metadata and checks the scoped rows and clocks before delivery.
+No derived revision is written on this path. A new admission can still
+write verification metadata and an optional work manifest.
+
+In a successful direct preflight manifest, `source` names the Lake provider
+identity. The sole `revisions` entry identifies the actual Lake object and
+source receipt, scoped to the demand. The `snapshot` link records the original
+bundle path and SHA-256, resolved root, provider ID and pin. Retain that
+bundle and the pinned Lake files. Use grouped admission with
+`replay_manifests` for the same physical demand. The link is checked against
+the original role and the configured snapshot, independently of `CURRENT`.
+`role_from_preflight_manifest` returns a narrowed snapshot role.
+
+Fresh fixed bundles use ordinary materialization for other layouts, wrappers,
+personal trust, full verification or unavailable reader evidence. A saved
+direct manifest requires direct evidence and fails if unavailable. In those
+modes use the original fixed bundle. Invalid pins, changed files and scope or
+clock violations fail admission. Legacy receipt manifests still require their
+original revision directories. Automatic acquisition is unchanged.
+
 ### Catalog completeness
 
 A catalog producer supplies an aware enumeration timestamp for each product
@@ -176,6 +202,36 @@ Publication and registration of an existing leaf use a nonblocking exclusive
 their semantics above. Each pin gets an immutable registration record containing
 exact `source`, `exchange`, `acquisition_origin` (`legacy_import` or
 `native_download`), original `fetched_at` bounds and a separate `imported_at`.
+
+Treat `acquisition_origin` as a caller declaration. Even a locally registered
+provider can supply `native_download`. Use `Registration.production` or the
+`production` field in register-leaf, discover, preflight, ingest and
+backfill-execute output to see the evidence boundary. The v1 record cannot
+establish the actual writer, production qualification, raw request or response
+traceability, or data quality. These fields remain `unknown` even with a complete
+snapshot and no missing cells. Keep such pins out of selections requiring
+proven production qualification. Existing registration bytes and pinned reads
+are unchanged.
+
+For a new export, discovery requires a single installed entry per requested
+provider and checks its loaded object against the module registration.
+Backfill checks the registered provider, capability, schema and configured
+source against the request before export and checks the returned manifest
+before publication. The execution report includes `production.current_export`
+for this invocation only. Its `entry_point` lists distribution, version, group,
+name and value when available, otherwise null. These are installed declarations.
+The caller must independently trust the installed code and its configuration.
+`observed_revisions` lists only target revision IDs whose full receipts matched
+new acquisitions observed during that export. Each newly exported batch also
+lists its date bounds, a digest of its planned scope, its verified batch snapshot
+pin and the revisions observed in that batch. The digest identifies the exact
+planned batch without printing its symbols. It does not prove the writer or
+an original request or response. An empty list of observed revisions means no new
+receipt was matched. Writer declaration conflicts identify
+the mismatched field without printing its value. Parent coverage, resumed batches
+and cache hits inherit no writer evidence. Fixed research replay and calls
+with no new export omit `current_export`. A plan or acquisition timestamp cannot
+replace independently retained, redacted requests and linked raw responses.
 
 A rebuildable SQLite WAL index supports bounded discovery by market, source,
 capability, interval, exchange, date and symbol. Index contents do not establish
@@ -205,3 +261,86 @@ and change times. A changed or missing tracked file evicts the entry and fails
 closed; it does not silently serve the cached rows. After a change, restore the immutable pinned files and retry so the
 cache can be rebuilt by verifying the pin and its objects. A changed object
 cannot be repaired by trusting the cache or by changing `CURRENT`.
+
+### Advisory minute quality
+
+After publishing and verifying the snapshot, backfill checks the one-minute
+futures rows read from new or resumed batches. It compares all visible physical
+contracts for each day with at least two contracts. All must have zero volume
+and individually unchanged closes for five consecutive observed minutes to
+trigger a warning. An active contract can mask a stall in a subset. The Python
+logger reports the snapshot pin and observed ranges. Missing bars break a run.
+Gaps, unknown clocks,
+and the absence of a warning do not establish quality. No trading calendar,
+daily comparison, completeness claim, or volume unit is inferred. Above 100,000
+rows the run is marked unevaluated. Logs show up to three ranges with affected
+cell counts and the total number of ranges. Diagnostic failures do not change
+the result or publication. Parent-only and strict-local returns do not run this check.
+
+### Explicit private rebuild
+
+The Lake provider's private `backfill._rebuild` is an explicit, single-source
+correction path. The caller supplies the exact existing parent pin, target leaf,
+provider registrations and all affected cells, and explicitly authorizes that
+leaf. It must prepare and verify the provider's evidence and retain the old and
+new pins for readers. The call creates a fresh row-cache directory for every
+selected cell, disregards caller cache locations, retains unaffected complete
+revisions, and publishes through the existing library writer lock and snapshot
+validation. Ordinary append and replay do not invoke this path or compare
+historical evidence.
+
+The selection must cover each intersecting old revision in full.
+A partial revision is rejected before acquisition. The caller must decide the
+complete affected scope and, when necessary, use a different separately designed
+migration. Research snapshots and execution-terms are not supported by this
+private path. It does not discover upstream corrections, authenticate a provider,
+or validate the authority of the supplied evidence.
+
+On an error during export, publication or registration,
+`RebuildError` identifies the stage and the observed current pin. The observed
+pin may reflect a concurrent publisher or be unavailable. Verify the snapshot
+and registration before recovery. Never automatically retry against the old
+parent or switch readers. Existing pinned snapshots remain
+readable if their underlying objects are retained.
+
+### Controlled catalog production
+
+Use `joseph_dal_lake.backfill.produce_catalog` with an explicit product-day
+request, a trusted preparation callback and an independently authorized target.
+The callback runs under the library writer lock before coverage reuse. It takes
+the previous evidence path and SHA-256 (both `None` initially) and returns a
+registered catalog writer together with the exact bytes it prepared. It must
+verify the supplied evidence for every requested day, including old overlaps,
+and bind the same mode, scopes and interpretation to the writer. The caller
+authenticates the original files and retains them. The host checks the returned
+selection against the requested cells and the pinned parent.
+
+```python
+result = produce_catalog(
+    library, request, prepare=prepare, mode="append",
+    parent=previous["pin"] if previous else None,
+    parent_evidence_sha256=previous["evidence_sha256"] if previous else None,
+    providers={calendar.provider_id: calendar},
+    authorize=True, authorized_target=approved_leaf,
+)
+```
+
+First publication requires an empty dedicated leaf with no registrations.
+Pass the boolean `True` only after authorization. A missing current pointer
+on an existing leaf requires manual reconciliation. Use the ordinary backfill request
+including calendar sources. Provider and source default to the prepared writer.
+Evidence is version 1 JSON with `rules` and cumulative `scopes` keyed by ISO
+`day` and canonical `product`. The provider defines all other scope fields.
+`rules.layout` must match timezone, units, transform and symbol_mapping.
+This path assumes identical source and output units and no session override.
+Research snapshot inputs and execution terms use their existing separate paths.
+
+Append preserves all old scope evidence and fetches only uncovered cells.
+Use `mode="rebuild"` for declared corrections to complete existing revisions.
+Both modes isolate every new product-day export from caller cache locations.
+Retain the returned pin and evidence digest together. The evidence file at
+`_backfill/catalog-<pin>.json` is permanent and must travel with its leaf.
+An interrupted write can leave a registered snapshot without usable evidence.
+On `RebuildError`, check the stage, observed current pin, registration and
+evidence against the retained inputs before recovery. Keep readers pinned to
+the previous verified result. Never infer a selection from the current pointer.
