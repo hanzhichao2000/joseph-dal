@@ -13,7 +13,8 @@ import json
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, time
 from importlib import import_module
 from pathlib import Path
@@ -689,16 +690,45 @@ def _decode_rows(
         yield cell, stamp, normalize_row(spec, row)
 
 
-def _read_research_catalog_evidence(
-    revision: AdmittedRevision,
-) -> tuple[
+_CatalogEvidence = tuple[
     dict[CoverageCell, tuple[str, ...]],
     dict[CoverageCell, dict[str, Any]],
     dict[CoverageCell, datetime],
-]:
+]
+_CatalogInput = tuple[Path, tuple[int, int], RevisionRecord, bytes]
+_CATALOG_PARSE: ContextVar[tuple[_CatalogInput, _CatalogEvidence] | tuple[()] | None] = ContextVar(
+    "catalog_parse", default=None
+)
+
+
+@contextmanager
+def _catalog_parse_scope() -> Iterator[None]:
+    """Keep only the most recent parse within one snapshot read, never its authorization."""
+    token = _CATALOG_PARSE.set(())
+    try:
+        yield
+    finally:
+        _CATALOG_PARSE.reset(token)
+
+
+def _read_research_catalog_evidence(revision: AdmittedRevision) -> _CatalogEvidence:
     if not any(f.path == CATALOG_MEMBERS_PATH for f in revision.record.files):
         raise RowProviderError("missing research catalog evidence")
-    raw = json.loads(revision.read_bytes(CATALOG_MEMBERS_PATH))
+    # Always use the current reader, including its file checks and personal slice guard.
+    data = revision.read_bytes(CATALOG_MEMBERS_PATH)
+    previous = _CATALOG_PARSE.get()
+    if previous is None:
+        return _parse_catalog_evidence(revision, data)
+    key = revision._root, revision._root_identity, revision.record, data
+    if previous and previous[0] == key:
+        return previous[1]
+    result = _parse_catalog_evidence(revision, data)
+    _CATALOG_PARSE.set((key, result))
+    return result
+
+
+def _parse_catalog_evidence(revision: AdmittedRevision, data: bytes) -> _CatalogEvidence:
+    raw = json.loads(data)
     if not isinstance(raw, dict) or set(raw) != {"version", "entries"} or raw["version"] != 2:
         raise RowProviderError("research catalog requires source evidence")
     members = {}

@@ -709,6 +709,41 @@ the variable unset or empty, or set `0`, to keep the once-per-day rule. Any othe
 admission rather than silently choosing a mode. Verified reads hash the file on every read in both
 modes.
 
+For personal offline research with immutable lake snapshots, set
+`JOSEPH_DAL_PERSONAL_RESEARCH=1` and use a fixed manifest with
+`read_policy="strict_local"`. Once a snapshot passes verification, DAL trusts
+that version across processes without expiry. This exception applies only to
+the bound snapshot and its source slices. Derived revisions keep their normal
+checks. In-place changes may go undetected. Use a private cache and set
+`JOSEPH_DAL_FULL_VERIFICATION=1` to force fresh verification. See the
+[lake replay rules](providers/lake/README.md) for cache and scope details.
+
+DAL owns the following optional settings in `joseph_dal.verify.VERIFICATION_DECLARATIONS`.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `JOSEPH_DAL_PERSONAL_RESEARCH` | `0` | Allow indefinite reuse of verified immutable snapshots for fixed, strict-local admissions. |
+| `JOSEPH_DAL_FULL_VERIFICATION` | `0` | Force verification even when personal mode is enabled. |
+| `JOSEPH_DAL_VERIFY_CACHE` | `~/.cache/joseph-dal/verify` | Select a private directory for verification records. Its path is redacted in runtime reports. |
+
+Flags accept `0` or `1`. Empty values use the defaults. Use a private absolute
+directory to keep cache locations independent of the working directory.
+Changing directories isolates personal trust even within one process.
+
+Standalone DAL resolves these declarations with `joseph_api.env.Registry`.
+The optional shared file is `$XDG_CONFIG_HOME/joseph/.env` for an absolute
+XDG location, otherwise `~/.config/joseph/.env`. It must be owned by the
+current account and accessible only to that account (mode 0600 or stricter).
+Environment values take precedence in ordinary mode and produce diagnostics
+without values. Use `with joseph_dal.verify.verification_scope():` around
+related standalone operations to resolve the settings once. Pass
+`controlled=True` to require the file and reject inherited settings.
+
+A composing host registers the declarations with its other modules before
+finalizing the registry. Pass its resolved values to `parse_verification`,
+then bind the returned immutable settings with `verification_scope(settings)`
+for the run. Leaving the context restores the previous policy.
+
 Each priority is checked for compatible closed-week coverage before verified gaps are requested.
 Overlapping cache candidates must agree on each requested overlapping cell's event sequence.
 Two empty sequences agree; an empty sequence and a nonempty sequence conflict.
@@ -751,8 +786,15 @@ every source dispatch reported at least one transport attempt (`dispatches` and
 `observed_dispatches`) or when the request made zero dispatches. Credential resolution and
 authentication inside delegated acquisition still need separate observation. Preflight
 reports full receipt verification attempts and bytes hashed
-during admission, compatibility, and coverage separately in `host_counters`. Automatic preparation
-reuses bounded admission evidence within the lifetime of the discovered provider registrations,
+during admission, compatibility, and coverage separately in `host_counters`.
+When automatic discovery has an `expected_record`, the host counts the full verification
+of each candidate, including valid candidates skipped because their records differ.
+A matching candidate can reuse that verification within the same request after rechecking
+the receipt and file identities. A warm registration can therefore still report admission
+work. Explicit revisions and manifest replay bypass this discovery step.
+
+Automatic preparation reuses bounded admission evidence within the lifetime of the
+discovered provider registrations,
 keyed by resolved root and receipt digest. Each reuse checks the identity,
 type, size and timestamps of every listed file; a change triggers full verification again.
 Create new registrations for each independent run. Explicit replay through those registrations
@@ -1316,6 +1358,22 @@ when it contains every requested field. Older revisions use their Parquet
 column names for this check.
 
 ### Intraday opening terms
+
+For a fixed, strict-local research catalog request with explicit physical members
+and receipt-backed execution terms,
+only a proved leg can consume an applicable fee and margin schedule recorded after
+its cutoff. The reader keeps the recorded event time and emits
+`research_execution_terms_clock_assumed`. This assumption cannot establish
+historical availability. Missing, contradictory or duplicate economics fail.
+Ordinary requests and snapshot verification retain their point-in-time checks.
+
+Before publication of a session's research receipt, an explicit previous session
+can support a positive contract proof only from the adjacent covered catalog.
+The effective previous session must agree for the catalog and execution terms;
+capability-specific values override the global value and conflicts fail.
+The listing and maturity dates must cover the execution day and all source
+clocks must be visible at the requested cutoff. This does not grant access to
+the unpublished roster or override a visible exclusion.
 
 `execution-terms` accepts optional `intraday_open_rate` (fraction of notional)
 and `intraday_open_fixed_per_lot` (currency per lot). Each has its own visibility

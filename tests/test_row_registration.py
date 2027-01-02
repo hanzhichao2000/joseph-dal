@@ -914,3 +914,117 @@ def test_archive_dispatch_and_storage_follow_descriptor(monkeypatch, tmp_path, p
     ((seen, _, payload),) = provider.iter_events(revision, cap)
     assert seen == cell and payload["record"] == "example"
     assert not revision._partition_rows
+
+
+def test_snapshot_revision_rechecks_published_target_without_restaging(tmp_path, monkeypatch):
+    from test_manifest_replay import _bundle, _lake_env, _request, _snap_role
+
+    from joseph_dal import AdmissionError, admit_capabilities, lake_admission, publish
+
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "0")
+    root, pin, cell, providers, pid, _, _ = _lake_env(tmp_path)
+    cap = cell.capability_id
+    ref = _bundle(tmp_path, {cap: _snap_role(root, pin, {cell})})
+    request = _request(
+        tmp_path, "repeat", {cap: {cell}}, {cap: [pid]}, providers, ref, read_policy="strict_local"
+    )
+    stages = []
+    write = publish._write_receipt
+
+    def measure(path, name, record):
+        write(path, name, record)
+        stages.append(sum(p.stat().st_size for p in path.rglob("*") if p.is_file()))
+
+    monkeypatch.setattr(publish, "_write_receipt", measure)
+
+    def read():
+        result = admit_capabilities(request)
+        assert result.provenance[cap]["lake_snapshot"] == pin
+        (row,) = result.events(cap)
+        assert row["close"] == 11.0
+        return result.capability(cap).result.revisions[0].revision
+
+    first = read()
+    assert len(stages) == 1 and stages[0] > 0
+    assert read().record == first.record
+    assert len(stages) == 1
+    first._root.rename(tmp_path / "removed")
+    assert read().record == first.record
+    assert stages == [stages[0]] * 2
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+    assert read().record == first.record
+    assert stages == [stages[0]] * 3
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "0")
+
+    decode = lake_admission._decode_scoped
+
+    def changed(*args):
+        for key, stamp, row in decode(*args):
+            yield key, stamp, row | {"close": 99.0}
+
+    monkeypatch.setattr(lake_admission, "_decode_scoped", changed)
+    with pytest.raises(AdmissionError, match="decoded revisions"):
+        read()
+    assert len(stages) == 3
+
+
+@pytest.mark.parametrize(
+    "damage", ["schema_version", "revision_id", "window", "data", "missing_receipt"]
+)
+def test_snapshot_revision_rejects_changed_winner(tmp_path, monkeypatch, damage):
+    from joseph_api import RevisionWindow
+    from test_manifest_replay import _lake_env
+
+    from joseph_dal import RevisionVerificationError
+    from joseph_dal.schemas import default_registry
+    from joseph_dal.verify import admit_receipt_file
+
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "0")
+    _, _, cell, providers, pid, _, _ = _lake_env(tmp_path)
+    calls = spy_on_publication(monkeypatch)
+
+    def acquire_snapshot():
+        provider = providers[pid].activate("local_first")
+        return next(provider.acquire(frozenset({cell}), target_dir=tmp_path))
+
+    dest = acquire_snapshot()
+    receipt = dest / "receipt.json"
+    if damage == "data":
+        next(dest.rglob("*.parquet")).write_bytes(b"broken")
+    elif damage == "missing_receipt":
+        receipt.unlink()
+    else:
+        record = admit_receipt_file(dest, "receipt.json").record
+        # The content digest does not bind the window.
+        value = RevisionWindow(start=cell.day, end=cell.day) if damage == "window" else "wrong"
+        receipt.write_text(record.model_copy(update={damage: value}).to_json())
+    before = {p: p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+    with pytest.raises(RevisionVerificationError):
+        acquire_snapshot()
+    assert before == {p: p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+    assert len(calls) == 1
+
+    # A new registration cannot learn the expected record from the existing target.
+    providers[pid] = register_row_provider(
+        providers[pid].provider.row_spec, registry=default_registry()
+    )
+    with pytest.raises(RevisionVerificationError):
+        acquire_snapshot()
+    assert len(calls) == 2
+
+
+def test_snapshot_revision_keeps_personal_proofs_separate(tmp_path, monkeypatch):
+    from test_manifest_replay import _lake_env
+
+    from joseph_dal.verify_cache import personal_replay
+
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "0")
+    monkeypatch.setenv("JOSEPH_DAL_PERSONAL_RESEARCH", "1")
+    _, _, cell, providers, pid, _, _ = _lake_env(tmp_path)
+    calls = spy_on_publication(monkeypatch)
+    provider = providers[pid].activate("local_first")
+    for digest in ("a" * 64, "a" * 64, "b" * 64, None):
+        with personal_replay(digest):
+            (dest,) = provider.acquire(frozenset({cell}), target_dir=tmp_path)
+            assert dest.is_dir()
+    assert len(calls) == 3

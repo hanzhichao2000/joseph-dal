@@ -1006,7 +1006,13 @@ def _preflight(
         raise failure
 
     def admit(
-        root: Path, name: str, pin: RevisionRecord | None = None, *, reuse: bool = False
+        root: Path,
+        name: str,
+        pin: RevisionRecord | None = None,
+        *,
+        reuse: bool = False,
+        unpinned: bool = False,
+        initial: AdmittedRevision | None = None,
     ) -> AdmittedRevision:
         """Admit one receipt; ``reuse`` lets the registration memo answer a repeat receipt.
 
@@ -1014,18 +1020,24 @@ def _preflight(
         every recorded file unchanged and still enforces the pin, so explicit revisions and
         replay rows share it with automatic candidates. Data reads keep their own verification.
         """
-        if expected_record is not None:
+        if expected_record is not None and not unpinned:
             if pin is not None and pin != expected_record:
                 raise ValueError("manifest expected record mismatch")
             pin = expected_record
         memo = getattr(provider, "_admission_memo", None) if reuse else None
         with count_admissions() as count:
             try:
-                if memo is not None:
+                if memo is not None or initial is not None:
                     return cast(
                         AdmittedRevision,
                         measured(
-                            "hash_bytes_admission", _admit_receipt_file, root, name, pin, memo
+                            "hash_bytes_admission",
+                            _admit_receipt_file,
+                            root,
+                            name,
+                            pin,
+                            memo,
+                            initial,
                         ),
                     )
                 return cast(
@@ -1345,10 +1357,14 @@ def _preflight(
                     candidate: AdmittedRevision | None = None
                     try:
                         if expected_record is not None:
-                            unpinned = admit_receipt_file(root, spec.receipt_name)
-                            if unpinned.record != expected_record:
+                            unpinned_candidate = admit(root, spec.receipt_name, unpinned=True)
+                            if unpinned_candidate.record != expected_record:
                                 return None
-                        candidate = admit(root, spec.receipt_name, reuse=True)
+                            candidate = admit(
+                                root, spec.receipt_name, reuse=True, initial=unpinned_candidate
+                            )
+                        else:
+                            candidate = admit(root, spec.receipt_name, reuse=True)
                         check_identity(candidate.record)
                         if (
                             measured("hash_bytes_compatible", spec.provider.compatible, candidate)

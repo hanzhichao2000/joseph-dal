@@ -696,11 +696,15 @@ def _iter_partition_rows(
                 coverage_candidates = (
                     part.cells if pushdown is None else part.cells & pushdown.cells
                 )
-                covered = frozenset(
-                    cell
-                    for cell in coverage_candidates
-                    if set(_row_groups(file, frozenset({cell}))) <= set(groups)
-                )
+                if len(groups) == file.metadata.num_row_groups:
+                    covered = coverage_candidates
+                else:
+                    selected_groups = set(groups)
+                    covered = frozenset(
+                        cell
+                        for cell in coverage_candidates
+                        if selected_groups.issuperset(_row_groups(file, frozenset({cell})))
+                    )
                 with revision._partition_rows_lock:
                     revision._partition_rows[key] = (covered, rows)
                     revision._partition_rows.move_to_end(key)

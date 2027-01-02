@@ -179,3 +179,105 @@ def test_warm_reads_detect_drift_after_multiple_hits(
     next((tmp_path / "objects").rglob("*.parquet")).write_bytes(b"changed")
     with pytest.raises(ValueError, match="changed|digest|mismatch"):
         read_snapshot(tmp_path, pin, DEMAND)
+
+
+def _verification_file(tmp_path, monkeypatch, text):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    for declaration in verify.VERIFICATION_DECLARATIONS:
+        monkeypatch.delenv(declaration.name, raising=False)
+    directory = tmp_path / "joseph"
+    directory.mkdir()
+    path = directory / ".env"
+    path.write_text(text)
+    path.chmod(0o600)
+    return path
+
+
+def test_standalone_verification_settings(tmp_path, monkeypatch, caplog):
+    from joseph_api.env import Declaration, Registry
+
+    from joseph_dal.exceptions import DalHostError
+
+    registry = Registry()
+    for item in verify.VERIFICATION_DECLARATIONS:
+        assert item.owner == "dal"
+        registry.register(item)
+        registry.register(item)
+    assert len(registry.finalize()) == 3
+    registry.register(Declaration("mini", "JOSEPH_DAL_VERIFY_CACHE"))
+    with pytest.raises(ValueError):
+        registry.finalize()
+    path = _verification_file(
+        tmp_path,
+        monkeypatch,
+        "JOSEPH_DAL_PERSONAL_RESEARCH=1\nJOSEPH_DAL_FULL_VERIFICATION=0\n"
+        f"JOSEPH_DAL_VERIFY_CACHE={tmp_path / 'from-file'}\n",
+    )
+    with verify.verification_scope(controlled=True):
+        assert not verify._full_verification()
+        assert verify_cache.cache_dir() == tmp_path / "from-file"
+        with verify_cache.personal_replay("a" * 64):
+            assert verify_cache.personal_key() == "a" * 64
+        monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+        monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(tmp_path / "from-environment"))
+        assert not verify._full_verification()
+        assert verify_cache.cache_dir() == tmp_path / "from-file"
+    with (
+        pytest.raises(DalHostError, match="Disallowed environment"),
+        verify.verification_scope(controlled=True),
+    ):
+        pytest.fail("must fail during configuration")
+    with verify_cache.personal_replay("a" * 64):
+        assert verify._full_verification()
+        assert verify_cache.personal_key() is None
+        assert verify_cache.cache_dir() == tmp_path / "from-environment"
+    assert "JOSEPH_DAL_VERIFY_CACHE file environment" in caplog.text
+    assert "from-environment" not in caplog.text
+    path.chmod(0o644)
+    with pytest.raises(DalHostError, match="Unsafe shared file"):
+        verify.verification_settings()
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("JOSEPH_DAL_PERSONAL_RESEARCH", "maybe"),
+        ("JOSEPH_DAL_FULL_VERIFICATION", "yes"),
+        ("JOSEPH_DAL_VERIFY_CACHE", "  "),
+    ],
+)
+def test_invalid_verification_settings_fail_before_read(tmp_path, monkeypatch, name, value):
+    from joseph_dal.exceptions import DalHostError
+
+    _verification_file(tmp_path, monkeypatch, "")
+    monkeypatch.setenv(name, value)
+    with pytest.raises(DalHostError, match=name) as exc:
+        verify.verification_settings()
+    assert value not in str(exc.value)
+
+
+def test_cache_root_scopes_in_memory_trust(tmp_path, monkeypatch):
+    from test_manifest_replay import D1
+
+    from joseph_dal import admit_capabilities
+
+    _verification_file(tmp_path, monkeypatch, "JOSEPH_DAL_PERSONAL_RESEARCH=1\n")
+    a, b = tmp_path / "one", tmp_path / "two"
+    monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(a))
+    root, pin, cells, request = _minute_bundle(tmp_path, monkeypatch)
+    cap = cells[0].capability_id
+    key = lake_snapshot._capability_key(root, pin, cap)
+    reset_process_state()
+    first = request("first", D1)
+    original = list(admit_capabilities(first).events(cap))
+    assert len(list((a / "personal-v1").glob("*.json"))) == 1
+    monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(b))
+    with verify_cache.personal_replay(first.manifest.sha256):
+        assert lake_snapshot._cached_snapshot(key) is None
+    assert list(admit_capabilities(request("second", D1)).events(cap)) == original
+    assert len(list((b / "personal-v1").glob("*.json"))) == 1
+    monkeypatch.delenv("JOSEPH_DAL_VERIFY_CACHE")
+    monkeypatch.setenv("JOSEPH_DAL_PERSONAL_RESEARCH", "0")
+    with verify_cache.personal_replay(first.manifest.sha256):
+        assert verify_cache.personal_key() is None
+        assert lake_snapshot._cached_snapshot(key) is None

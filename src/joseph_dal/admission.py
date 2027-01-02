@@ -1,7 +1,4 @@
-"""Generic capability demand admission over DAL's preflight, stream and verify primitives.
-
-Pinned, cached, minute-window and replay-manifest callers share one validation sequence.
-"""
+"""Admit pinned and replayed demands with shared authority, scope and revision checks."""
 
 from __future__ import annotations
 
@@ -36,6 +33,7 @@ from joseph_dal.contract_binding import (
     _require_fixed_catalog,
     _resolve_catalog_binding,
     check_manifest_pin,
+    current_contract_binding,
     is_canonical_product_name,
 )
 from joseph_dal.coverage import CoverageCell
@@ -55,6 +53,7 @@ from joseph_dal.lake_admission import LakeChecks, LakePin
 from joseph_dal.physical_member import (
     PhysicalMemberDemand,
     PhysicalMemberProof,
+    _research_terms,
     prepare_member_proofs,
     validate_member_request,
     verify_member_terms,
@@ -84,6 +83,7 @@ from joseph_dal.schemas import (
 )
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision, admit_receipt_file
+from joseph_dal.verify_cache import personal_replay
 
 
 class AdmissionError(ValueError):
@@ -361,12 +361,8 @@ class AdmittedWindow:
 
             result = candidate.result
             memory_manifest = dict(result.manifest)
-            memory_manifest["capability_id"] = memory_manifest.get(
-                "capability_id", self.capability_id
-            )
-            memory_manifest["demand"] = _cells(self.demand)
-            memory_manifest["gaps"] = []
-            memory_manifest["status"] = "success"
+            memory_manifest.setdefault("capability_id", self.capability_id)
+            memory_manifest.update(demand=_cells(self.demand), gaps=[], status="success")
             return MemoryPreflight(
                 result.revisions,
                 list(result.journal),
@@ -394,10 +390,7 @@ class AdmittedWindow:
             key: value for key, value in result.manifest.items() if key != "revisions"
         }
         manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
-        manifest["demand"] = _cells(requested)
-        manifest["gaps"] = []
-        manifest["status"] = "success"
-        manifest["revisions"] = rows
+        manifest.update(demand=_cells(requested), gaps=[], status="success", revisions=rows)
         return PreflightResult(tuple(revisions), [], manifest, frozenset())
 
     def _combined_result(
@@ -407,10 +400,7 @@ class AdmittedWindow:
             base = self.candidates[0].result.manifest if self.candidates else {}
             manifest = {key: value for key, value in base.items() if key != "revisions"}
             manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
-            manifest["demand"] = []
-            manifest["gaps"] = []
-            manifest["status"] = "success"
-            manifest["revisions"] = []
+            manifest.update(demand=[], gaps=[], status="success", revisions=[])
             return PreflightResult((), [], manifest, frozenset())
         if len(selections) == 1:
             candidate, requested = selections[0]
@@ -427,18 +417,14 @@ class AdmittedWindow:
         for candidate, requested in selections:
             scoped = self._scope_result(candidate, requested)
             revisions.extend(scoped.revisions)
-            rows.extend(
-                dict(row)
-                for row in scoped.manifest.get("revisions", ())
-                if isinstance(row, Mapping)
-            )
+            revision_rows = scoped.manifest.get("revisions", ())
+            rows.extend(dict(row) for row in revision_rows if isinstance(row, Mapping))
             requested_union.update(requested)
         manifest = {key: value for key, value in base_result.manifest.items() if key != "revisions"}
         manifest["capability_id"] = manifest.get("capability_id", self.capability_id)
-        manifest["demand"] = _cells(frozenset(requested_union))
-        manifest["gaps"] = []
-        manifest["status"] = "success"
-        manifest["revisions"] = rows
+        manifest.update(
+            demand=_cells(frozenset(requested_union)), gaps=[], status="success", revisions=rows
+        )
         pit = [e for c, _ in selections for e in c.result.manifest.get("pit_availability") or ()]
         manifest.pop("pit_availability", None)
         manifest.update({"pit_availability": pit} if pit else {})
@@ -454,9 +440,7 @@ class AdmittedWindow:
         return selections[0][0].provider_id, self._combined_result(selections)
 
     def _validate_memory_read(
-        self,
-        cells: Iterable[CoverageCell] | None,
-        cutoff: datetime | None,
+        self, cells: Iterable[CoverageCell] | None, cutoff: datetime | None
     ) -> frozenset[CoverageCell] | None:
         requested = None if cells is None else self._check_requested(cells)
         if cells is not None:
@@ -475,10 +459,7 @@ class AdmittedWindow:
                 raise ValueError("assumed replay times cannot establish cutoff availability")
         return requested
 
-    def _memory_rows(
-        self,
-        cutoff: datetime | None,
-    ) -> Iterator[tuple[datetime, Any]]:
+    def _memory_rows(self, cutoff: datetime | None) -> Iterator[tuple[datetime, Any]]:
         result = cast(Any, self.candidates[0].result)
         for stamp, row in result.events():
             if not isinstance(stamp, datetime) or stamp.utcoffset() != timedelta(0):
@@ -513,7 +494,6 @@ class AdmittedWindow:
         if cutoff is None:
             return
         from joseph_dal.schemas import default_registry
-        from joseph_dal.streaming import _decode_scoped
 
         schema = default_registry().for_capability(self.capability_id)
         index_context = self.context is not None and self.context.instrument_kind == "index"
@@ -528,21 +508,7 @@ class AdmittedWindow:
         late: set[CoverageCell] = set()
         visible: set[CoverageCell] = set()
         for candidate, scope in self._selections(requested):
-            result = candidate.result
-            if _is_memory(result):
-                result = cast(Any, result)
-                events = (
-                    (cell, stamp, row)
-                    for cell, (stamp, row) in zip(result._cells, result.events(), strict=True)
-                )
-            else:
-                events = (
-                    event
-                    for scoped in result.revisions
-                    for event in _decode_scoped(
-                        scoped.provider, scoped.revision, self.capability_id, scoped.scope & scope
-                    )
-                )
+            events = _cutoff_events(candidate.result, self.capability_id, scope)
             for cell, stamp, row in events:
                 if cell not in scope:
                     continue
@@ -580,14 +546,28 @@ class AdmittedWindow:
         if cells is not None:
             cells = frozenset(cells)
         self._check_cutoff_rows(cells, cutoff)
+        yield from self._iter_events_checked(cells, cutoff=cutoff)
+
+    def _iter_events_checked(
+        self,
+        cells: frozenset[CoverageCell] | None,
+        *,
+        cutoff: datetime | None,
+        binding: ContractBinding | None = None,
+        check_binding: bool = False,
+    ) -> Iterator[tuple[datetime, Any]]:
+        if check_binding and current_contract_binding() is not binding:
+            self._check_cutoff_rows(cells, cutoff)
         if self.mode == "memory":
             yield from self._memory_events(cells, cutoff=cutoff)
             return
         requested = self.scope if cells is None else self._check_requested(cells)
         result = self._combined_result(self._selections(requested))
         stream: Stream[Any, Any] = m.window_stream_for(self, result, cutoff)
+        first = True
         try:
             while (stamp := stream.peek()) is not None:
+                first = False
                 row = stream.next()
                 if cutoff is not None and isinstance(row, Mapping):
                     _schema_clocked_fields(
@@ -598,6 +578,10 @@ class AdmittedWindow:
                         and self.context.instrument_kind == "index",
                     )
                 yield stamp, row
+        except RevisionVerificationError:
+            if check_binding and first:
+                self._check_cutoff_rows(cells, cutoff)
+            raise
         finally:
             stream.close()
 
@@ -616,6 +600,7 @@ class AdmittedWindow:
         cutoff = self._effective_cutoff(cutoff)
         if cells is not None:
             cells = frozenset(cells)
+        binding = current_contract_binding()
         self._check_cutoff_rows(cells, cutoff)
         if self.mode == "memory":
             self._validate_memory_read(cells, cutoff)
@@ -625,7 +610,9 @@ class AdmittedWindow:
             and self.context is not None
             and self.context.instrument_kind == "index"
         ):
-            return _MemoryEventStream(self.iter_events(cells, cutoff=cutoff))
+            return _MemoryEventStream(
+                self._iter_events_checked(cells, cutoff=cutoff, binding=binding, check_binding=True)
+            )
         requested = self.scope if cells is None else self._check_requested(cells)
         result = self._combined_result(self._selections(requested))
         return m.window_stream_for(self, result, cutoff)
@@ -669,10 +656,8 @@ class AdmittedWindow:
 
     @property
     def providers(self) -> tuple[str, ...]:
-        if not self.candidates:
-            return ()
-        if not self.scope:
-            return (self.candidates[0].provider_id,)
+        if not self.candidates or not self.scope:
+            return (self.candidates[0].provider_id,) if self.candidates else ()
         return tuple(
             dict.fromkeys(candidate.provider_id for candidate, _ in self._selections(self.scope))
         )
@@ -849,6 +834,21 @@ def _authority_capability_id() -> str:
         if descriptor.policy.provider_flags.authority_receipt:
             return descriptor.capability_id
     raise AdmissionError("DAL has no declared authority capability")
+
+
+def _cutoff_events(
+    result: PreflightResult, capability: str, scope: frozenset[CoverageCell] | None = None
+) -> Iterator[tuple[CoverageCell, datetime, Any]]:
+    from joseph_dal.streaming import _decode_scoped
+
+    if _is_memory(result):
+        memory = cast(Any, result)
+        for cell, (stamp, row) in zip(memory._cells, memory.events(), strict=True):
+            yield cell, stamp, row
+        return
+    for scoped in result.revisions:
+        cells = scoped.scope if scope is None else scoped.scope & scope
+        yield from _decode_scoped(scoped.provider, scoped.revision, capability, cells)
 
 
 def _is_memory(result: PreflightResult) -> bool:
@@ -1040,12 +1040,9 @@ def resolve_expected_record(
     base_dir: Path | None = None,
     declared: Any | None = None,
 ) -> RevisionRecord:
-    """Resolve and validate an independent expected record for one pinned revision.
-
-    The record path is resolved relative to ``base_dir``; the path must be outside the
-    revision directory and must not alias the provider receipt (including symlinks and
-    hardlinks). A configured record requires exactly one pinned revision.
-    """
+    """Validate an independent record for exactly one pinned revision.
+    Resolve against ``base_dir`` outside the revision directory. Reject aliases
+    of the provider receipt, including symbolic and hard links."""
     registry = default_capability_registry(declared=declared)
     registry.validate(capability)
     raw = [revisions] if isinstance(revisions, (str, Path)) else list(revisions)
@@ -2034,6 +2031,12 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
     """Admit grouped capability demands through one validation sequence."""
     if not isinstance(request, AdmissionRequest):
         raise TypeError("admission requires an AdmissionRequest")
+    fixed = request.manifest if request.read_policy == "strict_local" else None
+    with personal_replay(fixed.sha256 if isinstance(fixed, ManifestRef) else None):
+        return _admit(request)
+
+
+def _admit(request: AdmissionRequest) -> AdmissionResult:
     if request.items is not None:
         return b.admit_batch_items(request)
     request = _prepare_research_request(request)
@@ -2846,37 +2849,20 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
                 else descriptor.schema_version
             )
         )
+        research_terms = _research_terms(request, bundle, capability, member_proofs, context)
         schema = descriptor.schema
         check_clocks = descriptor.policy.check_observation_clocks
         if (
-            context.cutoff is not None
+            not research_terms
+            and context.cutoff is not None
             and schema is not None
             and (check_clocks or schema.require_field_clocks or schema.index_field_clocks)
         ):
             try:
-                from joseph_dal.streaming import _decode_scoped
-
                 visible = set()
                 late = set()
                 for candidate in candidates:
-                    result = candidate.result
-                    if _is_memory(result):
-                        result = cast(Any, result)
-                        events = (
-                            (cell, stamp, row)
-                            for cell, (stamp, row) in zip(
-                                result._cells, result.events(), strict=True
-                            )
-                        )
-                    else:
-                        events = (
-                            event
-                            for scoped in result.revisions
-                            for event in _decode_scoped(
-                                scoped.provider, scoped.revision, capability, scoped.scope
-                            )
-                        )
-                    for cell, stamp, row in events:
+                    for cell, stamp, row in _cutoff_events(candidate.result, capability):
                         if cell not in requested:
                             continue
                         if (check_clocks or daily_plan is not None) and _observation_after_cutoff(
@@ -2932,8 +2918,13 @@ def admit_capabilities(request: AdmissionRequest) -> AdmissionResult:
             lake_snapshot=lake.provenance_for(capability).get("lake_snapshot"),
             isolate_binding=bundle is not None,
         )
+        if research_terms:
+            from joseph_dal._member_terms import _ResearchTermsWindow
+
+            window = _ResearchTermsWindow(**vars(window), members=request.physical_member_demands)
         verify_member_terms(
-            window, request.physical_member_demands if capability == "execution-terms" else ()
+            window,
+            request.physical_member_demands if capability == "execution-terms" else (),
         )
         if context.scope is not None:
             if any(cell.capability_id != capability for cell in context.scope):

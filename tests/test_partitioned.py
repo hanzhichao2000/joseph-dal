@@ -1534,7 +1534,7 @@ def test_projection_coverage_checks_only_requested_cells(tmp_path, monkeypatch):
             )
         )
         assert first == [(a, STAMP, {"quantity": 1})]
-        assert checked == [frozenset({a, b}), frozenset({a})]
+        assert checked == [frozenset({a, b})]
         checked.clear()
         assert (
             list(
@@ -1554,3 +1554,115 @@ def test_projection_coverage_checks_only_requested_cells(tmp_path, monkeypatch):
                 revision, cells=frozenset({a, b}), columns=("quantity",)
             )
         ) == [(b, STAMP, {"quantity": 2})]
+
+
+def test_all_row_groups_selected_only_checks_metadata_once(tmp_path, monkeypatch):
+    values = [(JAN_31, f"P{i:03d}", STAMP, i) for i in range(128)]
+    root, record = _publish(tmp_path, _batch(*values))
+    revision = admit_receipt_file(root, "receipt.json", record)
+    cells = partitioned.read_partition_manifest(revision).coverage.cells
+    original = partitioned._row_groups
+    calls = []
+
+    def track(file, requested):
+        calls.append(requested)
+        return original(file, requested)
+
+    monkeypatch.setattr(partitioned, "_row_groups", track)
+    expected = [
+        (CoverageCell("bars", day, symbol), stamp, {"quantity": value})
+        for day, symbol, stamp, value in values
+    ]
+    for _ in range(2):
+        assert (
+            list(partitioned.iter_partitioned_rows(revision, cells=cells, columns=("quantity",)))
+            == expected
+        )
+    assert len(calls) == 1
+
+
+def test_partial_group_cache_does_not_hide_rows_from_later_wider_scope(tmp_path, monkeypatch):
+    root, record = _publish(
+        tmp_path,
+        _batch((JAN_31, "A", STAMP, 1), (JAN_31, "Z", STAMP, 2)),
+        _batch(
+            (JAN_31, "A", STAMP + timedelta(minutes=1), 3),
+            (JAN_31, "C", STAMP + timedelta(minutes=1), 4),
+        ),
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    a, b, c = (CoverageCell("bars", JAN_31, symbol) for symbol in "AZC")
+    original = partitioned._row_groups
+    calls = []
+
+    def track(file, requested):
+        groups = original(file, requested)
+        calls.append((requested, groups))
+        return groups
+
+    monkeypatch.setattr(partitioned, "_row_groups", track)
+
+    def read(scope, columns=("quantity",)):
+        return list(
+            partitioned.iter_partitioned_rows(revision, cells=frozenset(scope), columns=columns)
+        )
+
+    assert read([b]) == [(b, STAMP, {"quantity": 2})]
+    assert calls[0] == (frozenset({b}), [0])
+    before = len(calls)
+    assert read([a, b, c]) == [
+        (a, STAMP, {"quantity": 1}),
+        (b, STAMP, {"quantity": 2}),
+        (a, STAMP + timedelta(minutes=1), {"quantity": 3}),
+        (c, STAMP + timedelta(minutes=1), {"quantity": 4}),
+    ]
+    assert len(calls) > before
+    assert calls[before][1] == [0, 1]
+    before = len(calls)
+    assert read([a]) == [
+        (a, STAMP, {"quantity": 1}),
+        (a, STAMP + timedelta(minutes=1), {"quantity": 3}),
+    ]
+    assert len(calls) == before
+    assert read([a], ("annotation",)) == [
+        (a, STAMP, {"annotation": "unused"}),
+        (a, STAMP + timedelta(minutes=1), {"annotation": "unused"}),
+    ]
+    assert len(calls) > before
+
+
+def test_full_group_reuse_preserves_declared_empty_cell(tmp_path, monkeypatch):
+    root = tmp_path / "revision"
+    record = publish_revision(
+        partitioned.PartitionedExport(
+            "fixture",
+            "1",
+            SCHEMA,
+            [_batch((JAN_31, "A", STAMP, 1))],
+            covered_empty=[(JAN_31, "B")],
+        ),
+        "bars",
+        Window(start=JAN_31, end=FEB_1),
+        root,
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(root, "receipt.json", record)
+    a, b = (CoverageCell("bars", JAN_31, symbol) for symbol in ("A", "B"))
+    calls = []
+    original = partitioned._row_groups
+
+    def track(file, cells):
+        calls.append(cells)
+        return original(file, cells)
+
+    monkeypatch.setattr(partitioned, "_row_groups", track)
+    assert list(
+        partitioned.iter_partitioned_rows(revision, cells=frozenset({a}), columns=("quantity",))
+    ) == [(a, STAMP, {"quantity": 1})]
+    assert (
+        list(
+            partitioned.iter_partitioned_rows(revision, cells=frozenset({b}), columns=("quantity",))
+        )
+        == []
+    )
+    assert len(calls) == 1

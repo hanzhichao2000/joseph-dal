@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import stat
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date, datetime
 from itertools import groupby
 from pathlib import Path, PurePosixPath
 from threading import Lock
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from joseph_api import RevisionFile, RevisionRecord
+from joseph_api.env import Declaration, Registry, config_path, read_shared_file
 
 from joseph_dal.exceptions import DalHostError, RevisionVerificationError
 
@@ -28,6 +32,14 @@ if TYPE_CHECKING:
 # modification time, change time, inode and device.
 FileIdentity = tuple[int, int, int, int, int]
 _FULL_VERIFICATION = "JOSEPH_DAL_FULL_VERIFICATION"
+_PERSONAL_RESEARCH = "JOSEPH_DAL_PERSONAL_RESEARCH"
+_VERIFY_CACHE = "JOSEPH_DAL_VERIFY_CACHE"
+VERIFICATION_DECLARATIONS = (
+    Declaration("dal", _FULL_VERIFICATION),
+    Declaration("dal", _PERSONAL_RESEARCH),
+    Declaration("dal", _VERIFY_CACHE, sensitive=True),
+)
+
 _REPLAY_VERIFICATION: ContextVar[_ReplayVerification | None] = ContextVar(
     "replay_verification", default=None
 )
@@ -76,19 +88,79 @@ def _local_date() -> date:
     return datetime.now().date()
 
 
-def _full_verification() -> bool:
-    """Whether every admission must hash in full, whatever the process or daily evidence.
+@dataclass(frozen=True)
+class VerificationSettings:
+    """One host's validated verification policy and private cache location."""
 
-    `JOSEPH_DAL_FULL_VERIFICATION=1` turns the mode on for formal acceptance.
-    An unset or empty variable or `0` keeps the once-per-day rule; any other value
-    is refused so that a mistyped switch never silently weakens verification.
-    """
-    value = os.environ.get(_FULL_VERIFICATION)
-    if not value or value == "0":
-        return False
-    if value == "1":
-        return True
-    raise DalHostError(f"{_FULL_VERIFICATION} must be 0 or 1")
+    full: bool
+    personal: bool
+    cache_dir: Path
+
+
+_VERIFICATION: ContextVar[VerificationSettings | None] = ContextVar("verification", default=None)
+
+
+def parse_verification(values: Mapping[str, str]) -> VerificationSettings:
+    """Validate values already resolved by the host's joseph_api.env registry."""
+
+    def enabled(name: str) -> bool:
+        value = values.get(name, "")
+        if value not in ("", "0", "1"):
+            raise ValueError(f"{name} must be 0 or 1")
+        return value == "1"
+
+    full = enabled(_FULL_VERIFICATION)
+    personal = enabled(_PERSONAL_RESEARCH)
+    raw = values.get(_VERIFY_CACHE, "") or "~/.cache/joseph-dal/verify"
+    if not raw.strip() or "\0" in raw:
+        raise ValueError(f"invalid {_VERIFY_CACHE} directory")
+    try:
+        directory = Path(raw).expanduser().absolute()
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError(f"invalid {_VERIFY_CACHE} directory") from None
+    return VerificationSettings(full, personal and not full, directory)
+
+
+def _standalone_verification(*, controlled: bool = False) -> VerificationSettings:
+    """Standalone DAL has no enclosing runtime to resolve these declarations."""
+    registry = Registry()
+    for declaration in VERIFICATION_DECLARATIONS:
+        registry.register(declaration)
+    registry.finalize()
+    try:
+        path = config_path(os.environ.get("XDG_CONFIG_HOME"), Path.home())
+        file = read_shared_file(path, controlled=controlled)
+        values, diagnostics = registry.resolve_sources(file, os.environ, controlled=controlled)
+        for diagnostic in diagnostics:
+            logging.getLogger("joseph_dal").warning("configuration: %s", " ".join(diagnostic))
+        return parse_verification(values)
+    except ValueError as exc:
+        raise DalHostError(str(exc)) from None
+
+
+@contextmanager
+def verification_scope(
+    settings: VerificationSettings | None = None, *, controlled: bool = False
+) -> Iterator[None]:
+    """Bind one frozen host policy, or explicitly bootstrap standalone DAL once."""
+    if settings is None:
+        if _VERIFICATION.get() is not None and not controlled:
+            yield
+            return
+        settings = _standalone_verification(controlled=controlled)
+    token = _VERIFICATION.set(settings)
+    try:
+        yield
+    finally:
+        _VERIFICATION.reset(token)
+
+
+def verification_settings() -> VerificationSettings:
+    return _VERIFICATION.get() or _standalone_verification()
+
+
+def _full_verification() -> bool:
+    return verification_settings().full
 
 
 _TRUSTED_LOCK = Lock()
@@ -333,7 +405,7 @@ def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def admit_revision(root: Path, receipt: str, pin: RevisionRecord) -> AdmittedRevision:
-    with _root_fd(root) as fd:
+    with verification_scope(), _root_fd(root) as fd:
         return _admit_revision(root, fd, receipt, pin)
 
 
@@ -354,6 +426,27 @@ def _checked_record(receipt: str, pin: RevisionRecord) -> RevisionRecord:
     return record
 
 
+_SOURCES: ContextVar[Mapping[Path, RevisionRecord]] = ContextVar(
+    "snapshot_sources", default=MappingProxyType({})
+)
+
+
+@contextmanager
+def _personal_sources(sources: Mapping[Path, RevisionRecord]) -> Iterator[None]:
+    """Bound only around reads from previously verified snapshot slices."""
+    token = _SOURCES.set(sources)
+    try:
+        yield
+    finally:
+        _SOURCES.reset(token)
+
+
+def _personal_revision(root: Path, fd: int, record: RevisionRecord) -> AdmittedRevision:
+    revision = _PersonalRevision(root, record, {}, _identity(fd))
+    _admit_partition_evidence(revision)
+    return revision
+
+
 def _admit_revision(
     root: Path, root_fd: int, receipt: str, pin: RevisionRecord
 ) -> AdmittedRevision:
@@ -361,6 +454,8 @@ def _admit_revision(
     if counter is not None:
         counter[0] += 1
     record = _checked_record(receipt, pin)
+    if _SOURCES.get().get(root) == record and not _full_verification():
+        return _personal_revision(root, root_fd, record)
     signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
     identities: dict[str, tuple[int, int]] = {}
     for entry in record.files:
@@ -477,8 +572,13 @@ def admit_receipt_file(
     return _admit_receipt_file(root, name, pin, None)
 
 
+@verification_scope()
 def _admit_receipt_file(
-    root: Path, name: str, pin: RevisionRecord | None, memo: _AdmissionMemo | None
+    root: Path,
+    name: str,
+    pin: RevisionRecord | None,
+    memo: _AdmissionMemo | None,
+    initial: AdmittedRevision | None = None,
 ) -> AdmittedRevision:
     if not _safe_path(name):
         raise RevisionVerificationError("unsafe revision receipt path")
@@ -503,8 +603,29 @@ def _admit_receipt_file(
                 pin = RevisionRecord.model_validate_json(text, strict=True)
             except ValueError as exc:
                 raise RevisionVerificationError(f"invalid revision receipt: {exc}") from exc
-        if memo is None or _full_verification():
-            reader = _admit_revision(root, root_fd, text, pin)
+
+        def admit_full() -> AdmittedRevision:
+            if initial is not None:
+                record = _checked_record(text, pin)
+                if (
+                    record == initial.record
+                    and initial._verified_on == _local_date()
+                    and _unchanged(root_fd, initial)
+                ):
+                    reader = AdmittedRevision(
+                        root,
+                        initial.record,
+                        initial._identities,
+                        initial._root_identity,
+                        initial._signatures,
+                        initial._verified_on,
+                    )
+                    reader._partition_manifest = initial._partition_manifest
+                    return reader
+            return _admit_revision(root, root_fd, text, pin)
+
+        if memo is None or root in _SOURCES.get() or _full_verification():
+            reader = admit_full()
             if reader.record != pin:
                 raise RevisionVerificationError("revision receipt differs from expected record")
             return reader
@@ -519,7 +640,7 @@ def _admit_receipt_file(
             if cached is None:
                 revision = _admit_day(root, root_fd, name, receipt, text, pin, today)
                 if revision is None:
-                    revision = _admit_revision(root, root_fd, text, pin)
+                    revision = admit_full()
                     _record_verification(root_fd, name, revision, digest, today)
                 cached = (revision, today)
                 memo.entries[key] = cached
@@ -727,6 +848,34 @@ class AdmittedRevision:
         if identity != self._identities[path]:
             raise RevisionVerificationError(f"revision file {path!r} replaced")
         return data
+
+
+class _PersonalRevision(AdmittedRevision):
+    """A short-lived, source-only reader. Never populate the ordinary admission memo."""
+
+    def _require_source(self) -> None:
+        if _full_verification() or _SOURCES.get().get(self._root) != self.record:
+            raise RevisionVerificationError("personal snapshot reader outside its verified slice")
+
+    def verify_file(self, path: str) -> None:
+        self._require_source()
+        if path not in self._files:
+            raise RevisionVerificationError(f"file {path!r} is not in admitted revision")
+
+    def _verify_receipt(self) -> None:
+        self._require_source()
+
+    @contextmanager
+    def open_verified(self, path: str) -> Iterator[BinaryIO]:
+        self.verify_file(path)
+        with _root_fd(self._root) as fd, os.fdopen(_open_entry(fd, path), "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise RevisionVerificationError("expected a regular file")
+            yield file
+
+    def read_bytes(self, path: str) -> bytes:
+        with self.open_verified(path) as file:
+            return file.read()
 
 
 class _ReplayVerification:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -159,6 +159,48 @@ def validate_member_request(request: Any) -> None:
         raise AdmissionError("physical member cutoff cannot exceed admission cutoff")
 
 
+def _catalog_days(
+    request: Any, role: Any, provider: Any, revisions: list[Any]
+) -> dict[PhysicalMemberDemand, date]:
+    """Use only the adjacent session's still-effective facts before current publication."""
+    from joseph_dal.admission import _context_for
+    from joseph_dal.row_store import verify_research_catalog_integrity
+
+    days = {d: d.day for d in request.physical_member_demands}
+    if not role.research_catalog or request.research_catalog_cutoff is None:
+        return days
+    previous = _context_for(request, _CATALOG).previous_session
+    terms_previous = _context_for(request, "execution-terms").previous_session
+    if previous != terms_previous:
+        raise ValueError("conflicting capability previous_session values")
+    if previous is None:
+        return days
+    clocks = {}
+    for revision, _, scope in revisions:
+        coverage = verify_research_catalog_integrity(revision, spec=provider.row_spec)
+        for item in coverage.catalog_completeness:
+            if item.cell in scope:
+                if item.cell in clocks:
+                    raise ValueError("ambiguous research catalog completeness")
+                clocks[item.cell] = item.known_at
+    for demand in days:
+        cell = CoverageCell(_CATALOG, demand.day, demand.product)
+        if cell not in clocks or clocks[cell] <= demand.cutoff:
+            continue
+        latest = max(
+            (
+                c.day
+                for c in role.covered
+                if c.symbol == demand.product and c.day is not None and c.day < demand.day
+            ),
+            default=None,
+        )
+        if latest != previous:
+            raise ValueError(f"missing adjacent catalog for {demand.symbol} on {demand.day}")
+        days[demand] = previous
+    return days
+
+
 def verify_physical_members(
     request: Any, bundle: Any, sources: Mapping[str, tuple[str, ...]]
 ) -> tuple[dict[tuple[date, str, str, datetime], PhysicalMemberProof], ContractBinding]:
@@ -191,6 +233,7 @@ def verify_physical_members(
     needed = frozenset(CoverageCell(_CATALOG, d.day, d.product) for d in demands)
     if not needed <= role.covered:
         raise AdmissionError("physical member catalog cell outside manifest scope")
+    days = {d: d.day for d in demands}
     rows: list[tuple[Any, str, str, datetime | None]] = []
     try:
         with contract_binding_scope(None):
@@ -223,17 +266,23 @@ def verify_physical_members(
             else:
                 registration = request.providers[sources[_CATALOG][0]]
                 receipt_name = getattr(registration.provider, "receipt_name", "receipt.json")
+                revisions = []
                 for root, record_json, scope in role.entries:
                     record = RevisionRecord.model_validate(record_json)
                     revision = admit_receipt_file(Path(root), receipt_name, record)
                     revision._verify_files()
-                    from joseph_dal.row_registration import is_research_catalog_provider
+                    revisions.append((revision, record, scope))
+                from joseph_dal.row_registration import is_research_catalog_provider
 
-                    if is_research_catalog_provider(registration.provider):
+                research_catalog = is_research_catalog_provider(registration.provider)
+                if research_catalog:
+                    days = _catalog_days(request, role, registration.provider, revisions)
+                for revision, record, scope in revisions:
+                    if research_catalog:
                         for cutoff in {d.cutoff for d in demands}:
                             wanted = (
                                 frozenset(
-                                    CoverageCell(_CATALOG, d.day, d.product)
+                                    CoverageCell(_CATALOG, days[d], d.product)
                                     for d in demands
                                     if d.cutoff == cutoff
                                 )
@@ -266,7 +315,7 @@ def verify_physical_members(
                     continue
                 if not isinstance(row, Mapping) or row.get("product") != demand.product:
                     continue
-                if _date(row.get("day")) != demand.day:
+                if _date(row.get("day")) != days[demand]:
                     continue
                 symbol = row.get("symbol")
                 if (
@@ -279,7 +328,28 @@ def verify_physical_members(
                     f"physical member {demand.symbol} on {demand.day} missing or duplicated"
                 )
             row, revision_id, digest, research = candidates[0]
-            proofs[key] = _proof(demand, row, role.source, revision_id, digest, research=research)
+            evidence_day = days[demand]
+            proof = _proof(
+                replace(demand, day=evidence_day),
+                row,
+                role.source,
+                revision_id,
+                digest,
+                research=research,
+            )
+            if evidence_day != demand.day:
+                if (
+                    not research
+                    or proof.listing_date is None
+                    or not proof.listing_date <= demand.day <= proof.maturity_date
+                ):
+                    raise ValueError(
+                        f"no valid membership interval for {demand.symbol} on {demand.day}"
+                    )
+                # Keep the source revision and its actual clocks. Only the proven
+                # execution date changes, never the catalog observation itself.
+                proof = replace(proof, day=demand.day)
+            proofs[key] = proof
             binding.setdefault((demand.product, demand.day), []).append(demand.symbol)
         return proofs, ContractBinding({k: tuple(dict.fromkeys(v)) for k, v in binding.items()})
     except (DalHostError, ValueError, TypeError, KeyError, OSError) as exc:
@@ -294,10 +364,32 @@ def prepare_member_proofs(
     return verify_physical_members(request, bundle, sources)
 
 
+def _research_terms(
+    request: Any,
+    bundle: Any,
+    capability: str,
+    proofs: Mapping[Any, PhysicalMemberProof],
+    context: Any,
+) -> bool:
+    return bool(
+        capability == "execution-terms"
+        and bundle is not None
+        and capability in bundle.roles
+        and bundle.roles[capability].kind == "receipt"
+        and request.read_policy == "strict_local"
+        and request.research_catalog_cutoff is not None
+        and context.instrument_kind == "futures"
+        and context.cutoff is not None
+        and proofs
+        and all(proof.research_membership for proof in proofs.values())
+    )
+
+
 def verify_member_terms(window: Any, demands: tuple[PhysicalMemberDemand, ...]) -> None:
     """Require usable terms for every proved member at its own cutoff."""
     if not demands:
         return
+    from joseph_dal._member_terms import _ResearchTermsWindow
     from joseph_dal.admission import AdmissionError
     from joseph_dal.schemas import EXECUTION_TERMS
 
@@ -307,6 +399,10 @@ def verify_member_terms(window: Any, demands: tuple[PhysicalMemberDemand, ...]) 
         if term_days != member_days:
             raise ValueError("execution-terms days must match proved physical member days")
         rows = list(window.events())
+        if isinstance(window, _ResearchTermsWindow):
+            # The member projection already requires exactly one applicable row per leg
+            # and checks the original clocks at its recorded event, not at the trade.
+            return
         for demand in demands:
             matches = [
                 row

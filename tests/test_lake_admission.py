@@ -1089,3 +1089,93 @@ def test_snapshot_rejects_non_dict_decoded_row_and_earlier_known_at(tmp_path, mo
             admit_capabilities(
                 replace(req, cache_dir=tmp_path / f"{label}-cache", work_dir=tmp_path / label)
             )
+
+
+@pytest.mark.parametrize("damage", ["clocks", "scope"])
+def test_full_role_proof_requires_current_coverage(tmp_path, monkeypatch, damage):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from joseph_dal import AdmissionError, lake_snapshot, manifest_replay
+    from joseph_dal.coverage import CoverageCell
+
+    cap = "future-contract-catalog" if damage == "clocks" else "trading-calendar"
+    cell = CoverageCell(cap, date(2025, 1, 2), "CFFEX.IF")
+    scope = frozenset({cell})
+    pin = SimpleNamespace(root=tmp_path, digest="a" * 64, scope=scope)
+    lake = SimpleNamespace(pins={cap: pin}, seen={cap: set()})
+    role = SimpleNamespace(kind="snapshot", covered=scope)
+    bundle = SimpleNamespace(roles={cap: role})
+    entry = SimpleNamespace(
+        scope=scope,
+        receipts=(object(),) if damage == "clocks" else (),
+        clocks={cell: object()},
+        empty=frozenset(),
+    )
+    monkeypatch.setattr(lake_snapshot, "_cached_snapshot", lambda key: entry)
+    assert manifest_replay._reuse_role_scopes(bundle, lake)
+    assert lake.seen[cap] == scope
+    lake.seen[cap] = set()
+    if damage == "clocks":
+        entry.clocks.clear()
+    else:
+        entry.scope = frozenset()
+    assert not manifest_replay._reuse_role_scopes(bundle, lake)
+    assert not lake.seen[cap]
+    with pytest.raises(AdmissionError, match="lacks complete catalog clocks|outside scope"):
+        manifest_replay.verify_snapshot_role_scopes(None, bundle, lake, {})
+    lake.seen[cap].add(CoverageCell(cap, date(2025, 1, 3), "CFFEX.IF"))
+    with pytest.raises(AdmissionError, match="outside fixed scope"):
+        manifest_replay.verify_snapshot_role_scopes(None, bundle, lake, {})
+
+
+@pytest.mark.parametrize("catalog", [True, False])
+def test_prepared_scope_reuses_only_immutable_comparison(tmp_path, monkeypatch, catalog):
+    import os
+    from datetime import date
+    from types import MappingProxyType, SimpleNamespace
+
+    from joseph_dal import lake_snapshot
+    from joseph_dal import manifest_replay as replay
+    from joseph_dal.coverage import CoverageCell
+
+    cap = "future-contract-catalog" if catalog else "trading-calendar"
+    cell = CoverageCell(cap, date(2025, 1, 2), "CFFEX.IF" if catalog else None)
+    scope = frozenset({cell})
+    pin = LakePin(tmp_path, "a" * 64, scope)
+    role = replay.BundleRole(cap, "source", "v1", (), scope, "snapshot", pin)
+    plan = replay.BundleManifestPlan(MappingProxyType({cap: role}))
+    prepared = replay._PreparedBundle(os.getpid(), tmp_path, "b" * 64, (tmp_path,), plan)
+    monkeypatch.setattr(replay, "_prepared_bundle", prepared)
+    lake = SimpleNamespace(pins={cap: pin}, seen={cap: set()})
+    entry = SimpleNamespace(
+        scope=frozenset({cell}), clocks={cell: object()}, receipts=(object(),) if catalog else ()
+    )
+    checked = []
+
+    def snapshot(key):
+        checked.append(key)
+        return entry
+
+    monkeypatch.setattr(lake_snapshot, "_cached_snapshot", snapshot)
+    assert replay._reuse_role_scopes(plan, lake)
+    assert prepared.compared[cap]() is entry.scope
+    lake.seen[cap] = set()
+    assert replay._reuse_role_scopes(plan, lake)
+    assert len(checked) == 2
+    lake.seen[cap] = {CoverageCell(cap, date(2025, 1, 3), cell.symbol)}
+    with pytest.raises(AdmissionError, match="outside fixed scope"):
+        replay._reuse_role_scopes(plan, lake)
+    lake.seen[cap] = set()
+    if catalog:
+        entry.clocks.clear()
+        assert not replay._reuse_role_scopes(plan, lake)
+        entry.clocks[cell] = object()
+    entry.scope = frozenset()
+    assert not replay._reuse_role_scopes(plan, lake)
+    entry.scope = {cell}
+    assert replay._reuse_role_scopes(plan, lake)
+    entry.scope.clear()
+    lake.seen[cap] = set()
+    assert not replay._reuse_role_scopes(plan, lake)
+    assert not lake.seen[cap]

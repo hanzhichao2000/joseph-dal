@@ -1435,3 +1435,51 @@ def test_select_predicate_bad_falls_back(tmp_path, monkeypatch):
         fell_back, clocks, empty = _snapshot_inputs(root, pin, requested, predicate=predicate)
         assert (fell_back, clocks, empty) == plain
         assert decoded_rows() - before == 480
+
+
+def test_personal_fixed_bundle_reuse_is_isolated(tmp_path, monkeypatch):
+    import json
+
+    from test_manifest_replay import D1, D2, STAMP, _minute_bundle
+
+    from joseph_dal import AdmissionError, admit_capabilities, verify, verify_cache
+
+    monkeypatch.setenv("JOSEPH_DAL_VERIFY_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("JOSEPH_DAL_PERSONAL_RESEARCH", "1")
+    root, pin, scope, request = _minute_bundle(tmp_path, monkeypatch)
+    cap = scope[0].capability_id
+    _clear_snapshot_pure_cache()
+
+    def events(tag, day):
+        return list(admit_capabilities(request(tag, day)).events(cap))
+
+    cold = events("first", D1)
+    (path,) = (tmp_path / "cache/personal-v1").glob("*.json")
+    walks = track_changed_identity(monkeypatch)
+    assert events("warm", D1) == cold
+    _clear_snapshot_pure_cache()
+    later = verify._local_date() + timedelta(days=100)
+    monkeypatch.setattr(verify, "_local_date", lambda: later)
+    assert all(row["day"] == D2 for row in events("later", D2))
+    assert not walks
+    with pytest.raises(AdmissionError, match="cutoff"):
+        admit_capabilities(request("early", D1, STAMP))
+    assert verify_cache.personal_key() is None
+    key = lake_snapshot._capability_key(root, pin, cap)
+    assert lake_snapshot._cached_snapshot(key) is None
+    with verify_cache.personal_replay("b" * 64):
+        assert lake_snapshot._cached_snapshot(key) is None
+    _clear_snapshot_pure_cache()
+    path.write_text("{")
+    assert events("recover", D1) == cold
+    assert path.read_bytes() != b"{"
+
+    doc = json.loads((root / f"{pin}.json").read_bytes())
+    other = doc["batches"][-1]["manifest"]["chunks"][0]["revisions"][-1]
+    next((root / other["root"]).rglob("*.parquet")).write_bytes(b"corrupt")
+    assert events("trusted", D1) == cold
+    with pytest.raises((AdmissionError, ValueError), match="digest|verification|changed|invalid"):
+        admit_capabilities(replace(request("ordinary", D1), read_policy="local_first"))
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+    with pytest.raises((AdmissionError, ValueError), match="digest|verification|changed|invalid"):
+        events("force", D1)

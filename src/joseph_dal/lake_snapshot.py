@@ -9,6 +9,7 @@ import re
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
@@ -34,16 +35,18 @@ from joseph_dal.partitioned import (
     read_partition_manifest,
 )
 from joseph_dal.preflight import _cells
-from joseph_dal.row_store import COMPLETENESS_PATH, _pack
+from joseph_dal.row_store import COMPLETENESS_PATH, _catalog_parse_scope, _pack
 from joseph_dal.schemas import capability_descriptor, default_registry
 from joseph_dal.verify import (
     AdmittedRevision,
     FileIdentity,
     _clear_trusted_files,
     _full_verification,
+    _personal_sources,
     _signature,
     admit_receipt_file,
     trust_verified_files,
+    verification_scope,
 )
 
 if TYPE_CHECKING:
@@ -209,6 +212,34 @@ class _ResearchReceipt:
     scope: frozenset[CoverageCell]
     chosen: frozenset[CoverageCell]
 
+    @classmethod
+    def from_export(
+        cls,
+        root: Path,
+        manifest: dict[str, Any],
+        chunk: dict[str, Any],
+        rev: dict[str, Any],
+        policy: Cutover,
+    ) -> _ResearchReceipt:
+        cells = _demand_from_json(rev["scope"])
+        chosen = frozenset(
+            cell
+            for cell in cells
+            if chunk["source"]
+            == (
+                policy.history
+                if cell.day is not None and cell.day <= policy.day
+                else policy.increment
+            )
+        )
+        return cls(
+            manifest["provider"],
+            root / _object(rev["record"]),
+            RevisionRecord.model_validate(rev["record"]),
+            cells,
+            chosen,
+        )
+
     def authorize(
         self, revision: AdmittedRevision, cells: frozenset[CoverageCell], cutoff: datetime
     ) -> None:
@@ -309,22 +340,7 @@ def _rows(
                 from joseph_dal.row_store import _read_research_catalog_evidence
 
                 _, source_evidence, _ = _read_research_catalog_evidence(revision_obj)
-                receipt = _ResearchReceipt(
-                    doc["provider"],
-                    path,
-                    revision_obj.record,
-                    rev_scope,
-                    frozenset(
-                        cell
-                        for cell in rev_scope
-                        if chunk["source"]
-                        == (
-                            policy.history
-                            if cell.day is not None and cell.day <= policy.day
-                            else policy.increment
-                        )
-                    ),
-                )
+                receipt = _ResearchReceipt.from_export(root, doc, chunk, rev, policy)
                 if receipts is not None:
                     receipts.append(receipt)
                 selected = rev_scope & (research_requested or frozenset())
@@ -475,7 +491,7 @@ _MAX_INDEX_BYTES = 32 * 1024**2
 
 def _minute_index(doc: dict[str, Any], budget: int) -> _MinuteIndex | None:
     policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
-    if not policy.interval:
+    if not policy.interval and policy.capability_id != "future-contract-catalog":
         return None
     revisions: list[tuple[frozenset[CoverageCell], bytes]] = []
     by_cell: dict[CoverageCell, tuple[int, ...]] = {}
@@ -621,7 +637,7 @@ def _select(
         else:
             # Only a full prior verification can establish coverage, layout and
             # conflicts outside demand. Keep both sides of any requested cutover.
-            if scope != _verified.scope or _verified.receipts:
+            if scope != _verified.scope or (_verified.receipts and not _research_integrity_only):
                 raise ValueError("invalid verified projection scope")
             batches = _requested_batches(doc["batches"], requested)
     candidates: dict[CoverageCell, dict[str, dict[tuple[datetime, str], dict[str, Any]]]] = {}
@@ -650,29 +666,37 @@ def _select(
                     raise ValueError("research snapshot export cutoff must be timezone-aware")
             else:
                 batch_cutoff = research_catalog_cutoff
-            for cell, event, row in _rows(
-                root,
-                batch,
-                policy,
-                scope,
-                evidence,
-                empty,
-                batch_cutoff,
-                frozenset() if _research_integrity_only else requested,
-                receipts,
-                predicate_cells=predicate_cells if pushdown is not None else None,
-            ):
-                coords = candidates.setdefault(cell, {}).setdefault(source, {})
-                # A second daily publication for a symbol is not a second bar.
-                key = (event, str(row.get("symbol")))
-                if not policy.interval:
-                    daily_key = (cell, source, key[1])
-                    if daily_key in daily:
-                        raise ValueError(f"duplicate daily coordinate {cell}")
-                    daily.add(daily_key)
-                if key in coords:
-                    raise ValueError(f"duplicate coordinate {cell}")
-                coords[key] = row
+            sources_by_path = {}
+            if _verified is not None and _verified.personal:
+                sources_by_path = {
+                    root / _object(rev["record"]): RevisionRecord.model_validate(rev["record"])
+                    for chunk in chunks
+                    for rev in chunk["revisions"]
+                }
+            with _personal_sources(sources_by_path):
+                for cell, event, row in _rows(
+                    root,
+                    batch,
+                    policy,
+                    scope,
+                    evidence,
+                    empty,
+                    batch_cutoff,
+                    frozenset() if _research_integrity_only else requested,
+                    receipts,
+                    predicate_cells=predicate_cells if pushdown is not None else None,
+                ):
+                    coords = candidates.setdefault(cell, {}).setdefault(source, {})
+                    # A second daily publication for a symbol is not a second bar.
+                    key = (event, str(row.get("symbol")))
+                    if not policy.interval:
+                        daily_key = (cell, source, key[1])
+                        if daily_key in daily:
+                            raise ValueError(f"duplicate daily coordinate {cell}")
+                        daily.add(daily_key)
+                    if key in coords:
+                        raise ValueError(f"duplicate coordinate {cell}")
+                    coords[key] = row
     for empty_cell, sources in empty.items():
         for source in sources:
             candidates.setdefault(empty_cell, {}).setdefault(source, {})
@@ -722,10 +746,11 @@ def _is_research_catalog_snapshot(root: Path, pin: str, *, for_scope_check: bool
     root = root.resolve()
     key = _capability_key(root, pin, "future-contract-catalog")
     if for_scope_check and key is not None and not _full_verification():
-        # Dispatch only. Both branches immediately perform full identity checks.
+        # Dispatch only. Consumption still checks the current verification policy.
+        namespace = verify_cache.personal_namespace()
         with _PURE_CACHE_LOCK:
             entry = _PURE_CACHE.get(key)
-            if entry is not None:
+            if entry is not None and entry.personal == namespace:
                 return bool(entry.receipts)
     cached = _cached_snapshot(key)
     if cached is not None:
@@ -742,9 +767,10 @@ def _bundle_layout(root: Path, pin: str, capability_id: str) -> tuple[tuple[str,
     """Compare declarations only. Never use this lookup to authorize a read."""
     key = _capability_key(root.resolve(), pin, capability_id)
     if key is not None and not _full_verification():
+        namespace = verify_cache.personal_namespace()
         with _PURE_CACHE_LOCK:
             entry = _PURE_CACHE.get(key)
-            if entry is not None and entry.layout_version == key[3]:
+            if entry is not None and entry.personal == namespace and entry.layout_version == key[3]:
                 return entry.layout
     return snapshot_layout(root, pin, capability_id)
 
@@ -822,6 +848,7 @@ class _PureSnapshot:
     receipts: tuple[_ResearchReceipt, ...] = ()
     row_scope: frozenset[CoverageCell] = frozenset()
     minute_index: _MinuteIndex | None = None
+    personal: tuple[Path, str] | None = None
 
     def window(self, requested: frozenset[CoverageCell]) -> frozenset[CoverageCell]:
         if self.minute_index is not None:
@@ -860,18 +887,19 @@ class _PureSnapshot:
             cells = requested & receipt.scope
             if not cells:
                 continue
-            revision = admit_receipt_file(receipt.path, "receipt.json", receipt.record)
-            receipt.authorize(revision, cells, cutoff)
-            verified.update(cells)
-            if evidence is not None and (chosen := cells & receipt.chosen):
-                _, source, _ = _read_research_catalog_evidence(revision)
-                for cell in chosen:
-                    if cell in result or cell not in source:
-                        raise ValueError("ambiguous research snapshot source evidence")
-                    result[cell] = source[cell]
+            with _personal_sources({receipt.path: receipt.record} if self.personal else {}):
+                revision = admit_receipt_file(receipt.path, "receipt.json", receipt.record)
+                receipt.authorize(revision, cells, cutoff)
+                verified.update(cells)
+                if evidence is not None and (chosen := cells & receipt.chosen):
+                    _, source, _ = _read_research_catalog_evidence(revision)
+                    for cell in chosen:
+                        if cell in result or cell not in source:
+                            raise ValueError("ambiguous research snapshot source evidence")
+                        result[cell] = source[cell]
         if verified != requested or (evidence is not None and result.keys() != requested):
             raise ValueError("research snapshot source evidence is incomplete")
-        if changed := _changed_identity(self.identities):
+        if not self.personal and (changed := _changed_identity(self.identities)):
             raise ValueError(f"snapshot file changed during authorization: {changed}")
         if evidence is not None:
             evidence.update(result)
@@ -1014,14 +1042,105 @@ def recheck_identity(root: Path, digest: str) -> None:
         raise ValueError(f"snapshot file changed since verification: {changed}")
 
 
+def _personal_hit(entry: _PureSnapshot) -> _PureSnapshot:
+    return entry
+
+
+def _personal_path(key: tuple[Path, str, str, str], bundle: str) -> tuple[Path, list[str]]:
+    binding = ["personal-v1", bundle, str(key[0]), *key[1:]]
+    return verify_cache.cache_dir() / binding[0] / f"{_digest(_json(binding))}.json", binding
+
+
+def _save_personal(
+    key: tuple[Path, str, str, str], entry: _PureSnapshot, bundle: str
+) -> _PureSnapshot:
+    # Persist coverage only. Replay the original rows to retain named zones and field order.
+    path, binding = _personal_path(key, bundle)
+    try:
+        verify_cache._write(
+            path,
+            {
+                "binding": binding,
+                "fields": entry.layout[0],
+                "bytes": entry.input_bytes,
+                "empty": _cells(entry.empty),
+                "clocks": [
+                    [_cells([cell])[0], stamp.isoformat()] for cell, stamp in entry.clocks.items()
+                ],
+            },
+        )
+    except (OSError, DalHostError, ValueError, TypeError):
+        pass  # Disk caching is optional, even in personal mode.
+    return replace(entry, personal=(verify_cache.cache_dir(), bundle))
+
+
+def _restore_personal(key: tuple[Path, str, str, str], bundle: str) -> _PureSnapshot | None:
+    path, binding = _personal_path(key, bundle)
+    root, pin, cap, version = key
+    try:
+        value = json.loads(path.read_bytes())
+        if value["binding"] != binding:
+            return None
+        doc = _load(root, pin)
+        scope = _demand_from_json(doc["scope"])
+        fields = tuple(value["fields"])
+        size = value["bytes"]
+        if (
+            not fields
+            or not all(isinstance(f, str) for f in fields)
+            or type(size) is not int
+            or size < 0
+            or doc["cutover"]["capability_id"] != cap
+        ):
+            return None
+        clocks = {
+            next(iter(_demand_from_json([cell]))): datetime.fromisoformat(stamp)
+            for cell, stamp in value["clocks"]
+        }
+        empty = _demand_from_json(value["empty"])
+        if not empty <= scope or (cap == "future-contract-catalog" and clocks.keys() != scope):
+            return None
+        receipts = []
+        if cap == "future-contract-catalog":
+            policy = Cutover(**{**doc["cutover"], "day": date.fromisoformat(doc["cutover"]["day"])})
+            receipts = [
+                _ResearchReceipt.from_export(root, batch["manifest"], chunk, rev, policy)
+                for batch in doc["batches"]
+                if batch["manifest"].get("research_catalog_cutoff") is not None
+                for chunk in batch["manifest"]["chunks"]
+                for rev in chunk["revisions"]
+            ]
+        entry = _index_snapshot(cap, None, clocks, empty, scope, (), tuple(receipts), doc, fields)
+        if entry.layout_version != version:
+            return None
+        index = _minute_index(doc, _PURE_CACHE_MAX_INPUT_BYTES)
+        return replace(
+            entry,
+            personal=(verify_cache.cache_dir(), bundle),
+            input_bytes=max(size, entry.input_bytes + (index.size if index else 0)),
+            minute_index=index,
+        )
+    except (OSError, DalHostError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
 def _cached_snapshot(key: tuple[Path, str, str, str] | None) -> _PureSnapshot | None:
     if key is None or _full_verification():
         return None
     with _PURE_CACHE_LOCK:
         entry = _PURE_CACHE.get(key)
-        if entry is None:
-            return None
-        _PURE_CACHE.move_to_end(key)
+        if entry is not None:
+            _PURE_CACHE.move_to_end(key)
+    personal = verify_cache.personal_key()
+    if personal:
+        if entry is not None and entry.personal == (verify_cache.cache_dir(), personal):
+            return _personal_hit(entry)
+        restored = _restore_personal(key, personal)
+        if restored is not None:
+            _cache_snapshot(key, restored)
+        return restored
+    if entry is None or entry.personal:
+        return None
     changed = _changed_identity(entry.identities)
     if changed is None:
         return entry
@@ -1258,16 +1377,22 @@ def _snapshot_inputs(
 ) -> tuple[list[dict[str, Any]], dict[CoverageCell, datetime], frozenset[CoverageCell]]:
     requested = frozenset(demand)
     daily = any(cell.capability_id == "future-bar" for cell in requested)
-    result = _snapshot_inputs_unchecked(
-        root,
-        pin,
-        requested,
-        scope_only=scope_only,
-        populate_cache=populate_cache,
-        research_evidence=research_evidence,
-        research_catalog_cutoff=research_catalog_cutoff,
-        predicate=predicate,
-    )
+    with (
+        verification_scope(),
+        _catalog_parse_scope()
+        if research_catalog_cutoff is not None and not _full_verification()
+        else nullcontext(),
+    ):
+        result = _snapshot_inputs_unchecked(
+            root,
+            pin,
+            requested,
+            scope_only=scope_only,
+            populate_cache=populate_cache,
+            research_evidence=research_evidence,
+            research_catalog_cutoff=research_catalog_cutoff,
+            predicate=predicate,
+        )
     if scope_only or not daily:
         return result
     from joseph_dal.research_read_guard import guard_rows
@@ -1297,6 +1422,7 @@ def _snapshot_inputs_unchecked(
             cached is None
             and key is not None
             and _disk_cacheable(key)
+            and not verify_cache.personal_key()
             and research_catalog_cutoff is None
         ):
             cached = _disk_cached_snapshot(root, pin, key, requested)
@@ -1308,12 +1434,16 @@ def _snapshot_inputs_unchecked(
                 if populate_cache:
                     _cache_snapshot(key, cached)
                 return cached.project(requested, scope_only)
-            if not cached.receipts:
+            if not cached.receipts or cached.personal:
                 cached.authorize(requested, research_catalog_cutoff, research_evidence)
                 window = cached.window(requested)
                 doc = _load(root, pin) if cached.minute_index is None else None
                 compared = window
-                if predicate is not None and window == requested:
+                if cached.receipts:
+                    rows, clocks, empty, _ = _select(
+                        root, doc, window, _verified=cached, _research_integrity_only=True
+                    )
+                elif predicate is not None and window == requested:
                     compared = requested
                     rows, clocks, empty, _ = _select(
                         root,
@@ -1326,7 +1456,7 @@ def _snapshot_inputs_unchecked(
                 else:
                     rows, clocks, empty, _ = _select(root, doc, window, _verified=cached)
                 assert rows is not None
-                if changed := _changed_identity(cached.identities):
+                if not cached.personal and (changed := _changed_identity(cached.identities)):
                     raise ValueError(f"snapshot file changed during projection: {changed}")
                 if ([], clocks, empty) != cached.project(compared, scope_only=True):
                     raise ValueError("projected snapshot evidence mismatch")
@@ -1385,7 +1515,9 @@ def _snapshot_inputs_unchecked(
                 entry = replace(
                     entry, minute_index=index, input_bytes=entry.input_bytes + index.size
                 )
-        if _disk_cacheable(key):
+        if personal := verify_cache.personal_key():
+            entry = _save_personal(key, entry, personal)
+        elif _disk_cacheable(key):
             _save_verification(root, pin, identities, entry.minute_index)
         if entry.rows is None and not scope_only:
             assert rows is not None
@@ -1429,6 +1561,8 @@ def _verify_research_snapshot_scope(
             entry = _index_snapshot(
                 key[2], rows, clocks, empty, scope, before, tuple(receipts), doc, fields
             )
+            if personal := verify_cache.personal_key():
+                entry = _save_personal(key, entry, personal)
             _cache_snapshot(key, entry)
             return clocks.copy(), empty
         return clocks, empty

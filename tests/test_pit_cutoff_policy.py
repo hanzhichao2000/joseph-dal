@@ -240,3 +240,173 @@ def test_fixed_unrequested_contract_still_requires_valid_clock(tmp_path, bad_clo
     )
     with pytest.raises(AdmissionError, match="point-in-time validation failed"):
         admit_capabilities(request)
+
+
+def _admitted_index_window(tmp_path, monkeypatch):
+    import joseph_dal
+
+    captured = []
+    original = joseph_dal.admit_capabilities
+
+    def capture(request):
+        admitted = original(request)
+        captured.append(admitted)
+        return admitted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(joseph_dal, "admit_capabilities", capture)
+        test_index_context_enforces_clock_without_row_asset_type(tmp_path, "valid")
+    return captured[0].window("spot-bar-minute")
+
+
+def test_index_stream_prechecks_once_and_direct_iteration_prechecks(tmp_path, monkeypatch):
+    from joseph_dal import streaming
+
+    window = _admitted_index_window(tmp_path, monkeypatch)
+    calls = []
+    original = streaming._decode_scoped
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(streaming, "_decode_scoped", counted)
+    stream = window.open_stream()
+    assert len(calls) == 1
+    assert stream.peek() == STAMP
+    assert len(calls) == 2
+    stream.close()
+    calls.clear()
+    assert len(list(window.iter_events())) == 1
+    assert len(calls) == 2
+
+
+def test_index_stream_rechecks_changed_file_at_first_read(tmp_path, monkeypatch):
+    window = _admitted_index_window(tmp_path, monkeypatch)
+    stream = window.open_stream()
+    (tmp_path / "revision" / "data").write_text("changed")
+    from joseph_dal.exceptions import DalHostError
+
+    with pytest.raises(DalHostError, match="failed revision decoding") as error:
+        stream.peek()
+    assert type(error.value) is DalHostError
+    assert str(error.value) == "provider 'idx' failed revision decoding (RevisionVerificationError)"
+    stream.close()
+
+
+def test_index_stream_checks_earlier_cutoff_at_open(tmp_path, monkeypatch):
+    window = _admitted_index_window(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="unavailable|no row available"):
+        window.open_stream(cutoff=STAMP - timedelta(seconds=1))
+    with pytest.raises(ValueError, match="unavailable|no row available"):
+        list(window.iter_events(cutoff=STAMP - timedelta(seconds=1)))
+
+
+def test_index_stream_uses_binding_at_first_read(tmp_path, monkeypatch):
+    from joseph_dal import streaming
+
+    window = _admitted_index_window(tmp_path, monkeypatch)
+    stream = window.open_stream()
+
+    class EmptyBinding:
+        def for_cell(self, cell):
+            return ()
+
+    monkeypatch.setattr(streaming, "current_contract_binding", lambda: EmptyBinding())
+    assert stream.peek() is None
+    stream.close()
+
+
+def test_index_stream_checks_field_clock_and_closes_on_read_error(tmp_path, monkeypatch):
+    from joseph_dal import streaming
+
+    window = _admitted_index_window(tmp_path, monkeypatch)
+    original = streaming._decode_scoped
+    stream = window.open_stream()
+    closed = []
+
+    def bad_clock(*args, **kwargs):
+        try:
+            for cell, stamp, row in original(*args, **kwargs):
+                yield cell, stamp, {k: v for k, v in row.items() if k != "known_at"}
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(streaming, "_decode_scoped", bad_clock)
+    with pytest.raises(ValueError, match="explicit"):
+        stream.peek()
+    assert closed == [True]
+    stream.close()
+
+
+def test_index_all_late_is_rejected_at_open(tmp_path, monkeypatch):
+    from joseph_dal import streaming
+
+    window = _admitted_index_window(tmp_path, monkeypatch)
+    original = streaming._decode_scoped
+
+    def late(*args, **kwargs):
+        for cell, stamp, row in original(*args, **kwargs):
+            yield cell, stamp + timedelta(hours=1), row
+
+    monkeypatch.setattr(streaming, "_decode_scoped", late)
+    with pytest.raises(ValueError, match="no row available"):
+        window.open_stream()
+    with pytest.raises(ValueError, match="no row available"):
+        list(window.iter_events())
+
+
+def test_index_stream_rechecks_if_binding_changes_before_first_read(tmp_path, monkeypatch):
+    from joseph_dal import ContractBinding, streaming
+    from joseph_dal.contract_binding import contract_binding_scope, current_contract_binding
+
+    window = _admitted_index_window(tmp_path, monkeypatch)
+    original = streaming._decode_scoped
+    binding = ContractBinding(by_day={STAMP.date(): ()})
+    calls = []
+
+    def dependent(*args, **kwargs):
+        calls.append(current_contract_binding())
+        for cell, stamp, row in original(*args, **kwargs):
+            if current_contract_binding() is binding:
+                stamp += timedelta(hours=1)
+            yield cell, stamp, row
+
+    monkeypatch.setattr(streaming, "_decode_scoped", dependent)
+    stream = window.open_stream()
+    with contract_binding_scope(binding), pytest.raises(ValueError, match="no row available"):
+        stream.peek()
+    assert calls == [None, binding]
+    stream.close()
+
+
+def test_index_stream_later_verification_failure_is_not_rechecked(tmp_path, monkeypatch):
+    from joseph_dal import manifest_replay
+    from joseph_dal.exceptions import RevisionVerificationError
+
+    window = _admitted_index_window(tmp_path, monkeypatch)
+    stream = window.open_stream()
+    closed = []
+
+    class FailingStream:
+        def __init__(self):
+            self.first = True
+
+        def peek(self):
+            if self.first:
+                return STAMP
+            raise RevisionVerificationError("later")
+
+        def next(self):
+            self.first = False
+            return {"close": 2.0, "known_at": STAMP.isoformat()}
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(manifest_replay, "window_stream_for", lambda *args: FailingStream())
+    assert stream.next()["close"] == 2.0
+    with pytest.raises(RevisionVerificationError, match="later"):
+        stream.peek()
+    assert closed == [True]
+    stream.close()
