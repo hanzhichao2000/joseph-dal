@@ -5,9 +5,11 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import zipfile
 from dataclasses import replace
 from datetime import date
+from pathlib import Path
 
 import pytest
 from joseph_dal_binance_vision.archive import VerifiedArchive
@@ -25,7 +27,12 @@ from joseph_dal_binance_vision.perpetual import (
 
 from joseph_dal import AdmissionError, AdmissionRequest, admit_capabilities
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.crypto_history import decode_crypto_row, validate_crypto_history
+from joseph_dal.crypto_history import (
+    FUNDING_ZERO_DAYS_PATH,
+    FundingZeroEventDay,
+    decode_crypto_row,
+    validate_crypto_history,
+)
 from joseph_dal.row_registration import register_row_provider
 from joseph_dal.schemas import default_registry
 
@@ -89,6 +96,182 @@ def archive_fetch(archives: list[VerifiedArchive]):
         return urls[url]
 
     return fetch, calls
+
+
+def zero_day_proof(archive, fetch, symbol, day, **changes):
+    start_us = _day_ms(day) * 1000
+    receipt = json.dumps(
+        {
+            "source": "https://fapi.binance.com/fapi/v1/fundingRate",
+            "product": symbol,
+            "start_us": start_us,
+            "end_us": start_us + 86_400_000_000,
+            "event_times_us": [],
+            "coverage_sha256": hashlib.sha256(b"synthetic independent raw pages").hexdigest(),
+            **changes,
+        }
+    )
+    partition = archive.partition.relative_path
+    return FundingZeroEventDay(
+        "binance-vision",
+        "fundingRate",
+        partition,
+        hashlib.sha256(fetch("https://data.binance.vision/data/" + partition)).hexdigest(),
+        receipt,
+        hashlib.sha256(receipt.encode()).hexdigest(),
+    )
+
+
+@pytest.mark.usefixtures("crypto_models")
+@pytest.mark.parametrize("mixed", [False, True])
+def test_funding_zero_day_admission_and_disconnected_replay(mixed, tmp_path, monkeypatch):
+    next_day = date(2025, 1, 2)
+    eth = "BINANCE.LINEAR_PERP:ETHUSDT:USDT"
+    btc_archive = funding_archive()
+    eth_archive = replace(btc_archive, partition=_partition("ETHUSDT", DAY, "funding"))
+    fetch, calls = archive_fetch([btc_archive, eth_archive])
+    inventory = {(SYMBOL, next_day): zero_day_proof(btc_archive, fetch, SYMBOL, next_day)}
+    if mixed:
+        inventory[eth, next_day] = zero_day_proof(eth_archive, fetch, eth, next_day)
+        inventory[SYMBOL, DAY] = JAN1_SCHEDULE
+        inventory[eth, DAY] = JAN1_SCHEDULE
+    calls.clear()
+    spec = perpetual_funding(fetch=fetch, event_inventory=inventory)
+    cap = spec.capability_id
+    demand = frozenset(CoverageCell(cap, day, symbol) for symbol, day in inventory)
+    registration = register_row_provider(spec, registry=default_registry())
+    request = AdmissionRequest(
+        demands={cap: demand},
+        sources={cap: [spec.provider_id]},
+        providers={spec.provider_id: registration},
+        work_dir=tmp_path / "live-work",
+        cache_dir=tmp_path / "live-cache",
+    )
+    first = admit_capabilities(request).capability(cap)
+    assert len(calls) == (4 if mixed else 2)
+    assert first.scope == demand
+    rows = list(first.iter_events())
+    assert len(rows) == (4 if mixed else 0)
+    if mixed:
+        assert [row["evidence"]["expected_interval_hours"] for _, row in rows] == [8, 8, 4, 4]
+        assert [row["evidence"]["source_rate_text"] for _, row in rows] == [
+            "9.8E-7",
+            "9.8E-7",
+            "-0.0000",
+            "-0.0000",
+        ]
+    (scoped,) = first.result.revisions
+    pin = scoped.revision.record
+    root = Path(first.result.manifest["revisions"][0]["root"])
+    expected = tmp_path / "expected.json"
+    expected.write_text(pin.to_json())
+    assert (root / FUNDING_ZERO_DAYS_PATH).is_file()
+
+    revision_options = {"revisions": {cap: [root]}, "expected_records": {cap: expected}}
+    if not mixed:
+        # Change the source archive outside the zero day and separately confirm that day.
+        corrected_archive = replace(
+            btc_archive, payload=btc_archive.payload.replace(b"9.8E-7", b"9.9E-7")
+        )
+        fetch, _ = archive_fetch([corrected_archive])
+        revised_spec = perpetual_funding(
+            fetch=fetch,
+            event_inventory={
+                (SYMBOL, next_day): zero_day_proof(corrected_archive, fetch, SYMBOL, next_day)
+            },
+        )
+        revised = admit_capabilities(
+            replace(
+                request,
+                providers={
+                    spec.provider_id: register_row_provider(
+                        revised_spec, registry=default_registry()
+                    )
+                },
+                work_dir=tmp_path / "revised",
+            )
+        ).capability(cap)
+        (revised_scope,) = revised.result.revisions
+        assert revised_scope.revision.record.revision_id != pin.revision_id
+        revised_root = Path(revised.result.manifest["revisions"][0]["root"])
+        assert list(revised.iter_events()) == []
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("strict local funding replay attempted acquisition")
+
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    offline = register_row_provider(perpetual_funding(fetch=forbidden), registry=default_registry())
+    for name in ("first", "second"):
+        pinned = replace(
+            request,
+            providers={spec.provider_id: offline},
+            work_dir=tmp_path / name,
+            cache_dir=None,
+            read_policy="strict_local",
+            **revision_options,
+        )
+        replay = admit_capabilities(pinned).capability(cap)
+        assert replay.scope == demand
+        assert list(replay.iter_events()) == rows
+
+    if not mixed:
+        with pytest.raises(AdmissionError, match="revision pin mismatch"):
+            admit_capabilities(replace(pinned, revisions={cap: [revised_root]}))
+        sidecar = root / FUNDING_ZERO_DAYS_PATH
+        sidecar.write_bytes(sidecar.read_bytes().replace(b"2025-01-02", b"2025-01-03"))
+        with pytest.raises(AdmissionError, match="digest|checksum"):
+            admit_capabilities(pinned)
+
+
+@pytest.mark.usefixtures("crypto_models")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing",
+        "empty",
+        "timestamp",
+        "asset",
+        "archive-origin",
+        "archive-digest",
+        "receipt-digest",
+        "coverage-digest",
+        "nonempty-inventory",
+        "actual-event",
+    ],
+)
+def test_rejects_unproven_or_contradicted_zero_day(failure, tmp_path):
+    day = DAY if failure == "actual-event" else date(2025, 1, 2)
+    archive = funding_archive()
+    fetch, calls = archive_fetch([archive])
+    changes = {
+        "timestamp": {"end_us": JAN2_MS * 1000 + 10},
+        "asset": {"product": "BINANCE.LINEAR_PERP:ETHUSDT:USDT"},
+        "archive-origin": {"source": "https://data.binance.vision/data/"},
+        "nonempty-inventory": {"event_times_us": [JAN1_EVENTS_US[0]]},
+    }.get(failure, {})
+    proof = zero_day_proof(archive, fetch, SYMBOL, day, **changes)
+    if failure == "archive-digest":
+        proof = replace(proof, archive_sha256="a" * 64)
+    if failure == "receipt-digest":
+        proof = replace(proof, inventory_sha256="b" * 64)
+    if failure == "coverage-digest":
+        proof = zero_day_proof(archive, fetch, SYMBOL, day, coverage_sha256=proof.archive_sha256)
+    inventory = {(SYMBOL, day): {} if failure == "empty" else proof}
+    calls.clear()
+    spec = perpetual_funding(fetch=fetch, event_inventory={} if failure == "missing" else inventory)
+    demand = frozenset({CoverageCell(spec.capability_id, day, SYMBOL)})
+    provider = register_row_provider(spec, registry=default_registry()).provider()
+    reason = (
+        "inventory mismatch"
+        if failure in {"archive-digest", "actual-event"}
+        else "inventory missing"
+        if failure == "missing"
+        else "invalid funding inventory"
+    )
+    with pytest.raises(ValueError, match=reason):
+        list(provider.acquire(demand, target_dir=tmp_path))
+    assert len(calls) == (2 if failure in {"archive-digest", "actual-event"} else 0)
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("role", ["trade", "mark", "index"])

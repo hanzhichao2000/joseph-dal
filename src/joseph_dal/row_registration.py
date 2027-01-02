@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from joseph_api import RevisionRecord
 
@@ -51,6 +51,9 @@ from joseph_dal.row_store import (
 from joseph_dal.schemas import _row_policy
 from joseph_dal.verify import AdmittedRevision
 
+if TYPE_CHECKING:
+    from joseph_dal.crypto_history import FundingZeroEventDay
+
 
 def _week() -> date:
     today = datetime.now(UTC).date()
@@ -69,12 +72,14 @@ class _Export:
         completeness: Mapping[CoverageCell, datetime] | None = None,
         catalog_members: Mapping[CoverageCell, tuple[str, ...]] | None = None,
         catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] | None = None,
+        funding_zero_days: bytes | None = None,
     ) -> None:
         self.conditional_fields = conditional_fields
         self.empty = empty
         self.completeness = completeness or {}
         self.catalog_members = catalog_members or {}
         self.catalog_evidence = catalog_evidence or {}
+        self.funding_zero_days = funding_zero_days
         self.spec, self.schema_version, self.pairs, self.boundary = (
             spec,
             schema_version,
@@ -94,6 +99,7 @@ class _Export:
             completeness=self.completeness,
             catalog_members=self.catalog_members,
             catalog_evidence=self.catalog_evidence,
+            funding_zero_days=self.funding_zero_days,
         )
 
 
@@ -124,6 +130,7 @@ def _fetch(
     schema_pit_fields: tuple[str, ...] = (),
     research_members_out: dict[CoverageCell, tuple[str, ...]] | None = None,
     research_evidence_out: dict[CoverageCell, Mapping[str, Any]] | None = None,
+    funding_zero_days_out: dict[CoverageCell, FundingZeroEventDay] | None = None,
 ) -> tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell], dict[CoverageCell, datetime]]:
     validate_intervals(spec, demand)
     policy = _row_policy(spec.capability_id)
@@ -135,17 +142,25 @@ def _fetch(
     completeness: dict[CoverageCell, datetime] = {}
     catalog_members: Mapping[CoverageCell, tuple[str, ...]] = {}
     catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] = {}
+    funding_zero_days: Mapping[CoverageCell, FundingZeroEventDay] = {}
     if isinstance(result, RowFetchResult):
         rows, empty = result.rows, frozenset(result.covered_empty)
         completeness = dict(result.completeness)
         catalog_members = result.catalog_members
         catalog_evidence = result.catalog_evidence
+        funding_zero_days = dict(result.funding_zero_days)
         if bool(catalog_members) != (result.research_mode is True):
             raise RowProviderError("catalog members require explicit research mode")
     else:
         rows, empty = result, frozenset()
     if policy.exact_archive_replay:
-        if empty or attestation is not None or completeness or catalog_members or catalog_evidence:
+        if (
+            attestation is not None
+            or completeness
+            or catalog_members
+            or catalog_evidence
+            or set(funding_zero_days) != empty
+        ):
             raise RowProviderError(f"{spec.capability_id} requires explicit archive records")
         # Reuse demand cells throughout packaging. A raw trade day can carry millions of rows.
         requested_cells = {cell: cell for cell in demand}
@@ -153,10 +168,19 @@ def _fetch(
         if spec.capability_id in CRYPTO_HISTORY_IDS:
             from joseph_dal.crypto_history import validate_crypto_history
 
-            validate_crypto_history(demand, pairs, archive_binding=spec.archive_binding)
+            validate_crypto_history(
+                demand,
+                pairs,
+                archive_binding=spec.archive_binding,
+                funding_zero_days=funding_zero_days,
+            )
         elif {cell for cell, _ in pairs} != demand:
             raise RowProviderError("archive rows must cover exactly the requested cells")
-        return pairs, frozenset(), {}
+        if funding_zero_days_out is not None:
+            funding_zero_days_out.update(funding_zero_days)
+        return pairs, empty, {}
+    if funding_zero_days:
+        raise RowProviderError("funding zero-day evidence requires an exact archive")
 
     pairs = list(iter_cells(spec, rows))
     from joseph_dal.schemas import (
@@ -580,8 +604,11 @@ def register_row_provider(
                     )
                 ):
                     raise RowProviderError("archive revision pair source identity mismatch")
-            if policy.exact_archive_replay and manifest.empty_cells:
-                raise RowProviderError("archive revisions cannot declare empty cells")
+            funding_zero_days = {}
+            if policy.exact_archive_replay:
+                from joseph_dal.crypto_history import _read_funding_zero_days
+
+                funding_zero_days = _read_funding_zero_days(revision, manifest.empty_cells)
             if spec.capability_id in CRYPTO_HISTORY_IDS:
                 from joseph_dal.crypto_history import validate_crypto_history
 
@@ -590,6 +617,7 @@ def register_row_provider(
                     ((cell, row) for cell, _, row in iter_rows(revision, spec=spec)),
                     archive_binding=spec.archive_binding,
                     revision=revision,
+                    funding_zero_days=funding_zero_days,
                 )
             return coverage_from_manifest(
                 manifest,
@@ -605,7 +633,13 @@ def register_row_provider(
             declared = {f.path for f in revision.record.files}
             if "partitions.json" not in declared and "row-format.json" not in declared:
                 return frozenset()
-            return read_partition_manifest(revision).empty_cells
+            empty = read_partition_manifest(revision).empty_cells
+            if policy.exact_archive_replay:
+                from joseph_dal.crypto_history import _read_funding_zero_days
+
+                for cell, proof in _read_funding_zero_days(revision, empty).items():
+                    proof.validate(cell, spec.archive_binding)
+            return empty
 
         @staticmethod
         def iter_events(
@@ -641,6 +675,7 @@ def register_row_provider(
         def acquire(self, gaps: frozenset[CoverageCell], *, target_dir: Path) -> Iterator[Path]:
             catalog_members: dict[CoverageCell, tuple[str, ...]] = {}
             catalog_evidence: dict[CoverageCell, Mapping[str, Any]] = {}
+            funding_zero_days: dict[CoverageCell, FundingZeroEventDay] = {}
             pairs, empty, completeness = _fetch(
                 spec,
                 gaps,
@@ -650,9 +685,15 @@ def register_row_provider(
                 schema_pit_fields=schema.pit_fields,
                 research_members_out=catalog_members,
                 research_evidence_out=catalog_evidence,
+                funding_zero_days_out=funding_zero_days,
             )
             if not pairs and not empty:
                 return
+            funding_zero_payload = None
+            if funding_zero_days:
+                from joseph_dal.crypto_history import _encode_funding_zero_days
+
+                funding_zero_payload = _encode_funding_zero_days(funding_zero_days)
             boundary = date.max if self.single_revision else week()
             row_identity: Any = None
             if self.single_revision:
@@ -749,6 +790,11 @@ def register_row_provider(
                             if catalog_evidence
                             else {}
                         ),
+                        **(
+                            {"funding_zero_days": hashlib.sha256(funding_zero_payload).hexdigest()}
+                            if funding_zero_payload is not None
+                            else {}
+                        ),
                         "rows": row_identity,
                     }
                 ),
@@ -768,6 +814,7 @@ def register_row_provider(
                     completeness,
                     catalog_members,
                     catalog_evidence,
+                    funding_zero_payload,
                 ),
                 spec.capability_id,
                 None,

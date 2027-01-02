@@ -45,10 +45,33 @@ provider = perpetual_funding(event_inventory={(symbol, day): schedule})
 Keep the schedule independent of the archive being checked. An effective exchange schedule
 or independently verified event records can supply the intervals. Elapsed time between rows
 alone cannot establish the interval at a frequency change or on a day with one event.
-Missing schedules, empty schedules and the previous time-only tuples fail before download.
+Missing schedules, empty mappings and time-only tuples fail before download.
 After checking the month for malformed rows and invalid or unordered event times, the provider
 compares each requested day's exact ordered times and hours against its schedule. Any mismatch
 leaves coverage unresolved. No missing event is filled with zero.
+
+For a verified zero-event day, supply a `joseph_dal.crypto_history.FundingZeroEventDay`
+as that cell's `event_inventory` value. Its archive fields are `archive_source`
+(`binance-vision`), `archive_dataset` (`fundingRate`), `archive_partition` (path
+relative to `data/`), and `archive_sha256` (digest of the matching monthly ZIP).
+`inventory_receipt` is the exact UTF-8 JSON text of a separately verified coverage
+receipt, and `inventory_sha256` is its lowercase SHA-256. The receipt uses the fields below.
+
+| Field | Required value |
+| --- | --- |
+| `source` | `https://fapi.binance.com/fapi/v1/fundingRate` |
+| `product` | Qualified symbol for this cell |
+| `start_us`, `end_us` | Integer UTC epoch microseconds for midnight and the next midnight, with the end exclusive |
+| `event_times_us` | Empty array for a whole UTC day verified to contain no settled events |
+| `coverage_sha256` | Lowercase SHA-256 of the independently verified coverage artifact |
+
+Verify the original request scope, successful response pages, pagination exhaustion
+and day boundaries before constructing the receipt. Keep those artifacts alongside
+the independent revision expectation. A bare empty HTTP response, failed query or
+month slice is insufficient. The plugin verifies the expected ZIP digest, parses
+the full archive and rejects a declared zero-event day if any event falls in it.
+An explicit zero rate in a real event remains a row and requires its own verified
+event time and interval.
 
 Archive event times do not establish when values became known. Records without independent
 first-known evidence cannot satisfy point-in-time requests. DAL publishes and verifies each

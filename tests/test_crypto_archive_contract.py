@@ -2,7 +2,9 @@
 
 import json
 from contextlib import closing
+from dataclasses import replace
 from datetime import date, timedelta
+from hashlib import sha256
 from itertools import chain
 
 import pytest
@@ -27,10 +29,17 @@ from joseph_dal.capability_ids import (
     CRYPTO_SPOT_TRADE as TRADE,
 )
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.crypto_history import acquire_crypto_spot_pair, decode_crypto_row, encode_crypto_row
+from joseph_dal.crypto_history import (
+    FundingZeroEventDay,
+    _encode_funding_zero_days,
+    acquire_crypto_spot_pair,
+    decode_crypto_row,
+    encode_crypto_row,
+)
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import SourceSpec, preflight
 from joseph_dal.publish import publish_revision
+from joseph_dal.row_provider import RowFetchResult
 from joseph_dal.row_registration import _Export, register_row_provider
 from joseph_dal.schemas import default_registry
 from joseph_dal.verify import admit_receipt_file
@@ -230,6 +239,67 @@ def test_funding_accepts_other_partitions_and_independent_corrections(api, tmp_p
         )
         assert result.revisions[0].scope == demand
         assert result.revisions[0].revision.record == expected
+
+
+@pytest.mark.parametrize("with_proof", [False, True])
+def test_host_rejects_unbacked_empty_or_conflicting_month_revision(api, tmp_path, with_proof):
+    from joseph_dal_binance_vision.perpetual import perpetual_funding
+
+    spec = perpetual_funding()
+    first, empty = _cell(FUNDING), _cell(FUNDING, day=NEXT_DAY)
+    rows = [_funding_row(api, spec, first, "a" * 64, "a" * 64)]
+    binding = spec.archive_binding
+    receipt = json.dumps(
+        {
+            "source": binding.funding_inventory_sources[0],
+            "product": empty.symbol,
+            "start_us": 1735776000000000,
+            "end_us": 1735862400000000,
+            "event_times_us": [],
+            "coverage_sha256": "c" * 64,
+        }
+    )
+    proof = FundingZeroEventDay(
+        binding.source,
+        binding.dataset,
+        binding.partition(empty),
+        "b" * 64,
+        receipt,
+        sha256(receipt.encode()).hexdigest(),
+    )
+    demand = frozenset({first, empty})
+    proofs = {empty: proof} if with_proof else {}
+    result = RowFetchResult(rows, covered_empty=frozenset({empty}), funding_zero_days=proofs)
+    registration = register_row_provider(
+        replace(spec, fetch=lambda _: result), registry=default_registry()
+    )
+    acquire_reason = "multiple versions" if with_proof else "explicit archive records"
+    with pytest.raises(ValueError, match=acquire_reason):
+        list(registration.provider().acquire(demand, target_dir=tmp_path))
+    assert not list(tmp_path.iterdir())
+
+    root = tmp_path / "forged"
+    publish_revision(
+        _Export(
+            spec,
+            "1",
+            [(first, rows[0])],
+            date.max,
+            (),
+            frozenset({empty}),
+            funding_zero_days=_encode_funding_zero_days(proofs) if with_proof else None,
+        ),
+        FUNDING,
+        None,
+        root,
+        receipt_name="receipt.json",
+    )
+    pin = admit_receipt_file(root, "receipt.json").record
+    replay_reason = "multiple versions" if with_proof else "matching funding zero-day evidence"
+    with pytest.raises(ValueError, match=replay_reason):
+        preflight(
+            {first}, SourceSpec(registration.provider, revisions=(root,)), expected_record=pin
+        )
 
 
 def test_missing_funding_inventory_has_safe_scoped_manifest_reason(api, tmp_path):

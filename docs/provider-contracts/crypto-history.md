@@ -88,6 +88,17 @@ Older verified pins with no interval evidence anywhere in the revision remain
 readable. These pins cannot establish independent interval verification. New
 publications always require this evidence, even when republishing old rows.
 
+Funding providers may use `RowFetchResult.funding_zero_days` with matching
+`covered_empty` cells and a declared independent inventory source. Each
+`FundingZeroEventDay` carries an independently verified whole-UTC-day inventory
+receipt and its digest, plus the source, dataset, partition and ZIP digest it
+corroborates. DAL checks the receipt and cell binding before publication and on
+replay. Empty cells carry no rows. Their proofs are stored in
+`funding-zero-days.json` as part of the pinned revision, including for a wholly
+empty demand. The acquisition caller verifies and retains the raw independent
+coverage artifacts outside the revision. A content digest identifies those
+artifacts but cannot establish their origin or completeness on its own.
+
 Archive digests stay
 separate from the DAL revision digest. Perpetual archive failures such as a missing
 file, checksum mismatch, wrong timestamp unit, incomplete minutes, or an invalid
@@ -135,6 +146,10 @@ for _, row in session.capability(capability).iter_events():
 
 Pinned replay verifies identity, digests and coverage before reading the selected
 capability. A missing cell, altered pin or wrong role fails without a transport call.
+A verified zero-event day appears in `session.capability(capability).scope` and
+contributes no events to `iter_events()`. An explicit zero rate is returned as an
+ordinary event with its original time and interval. Use admitted scope to distinguish
+zero-event days from gaps. This coverage proof supports historical inspection.
 In generic admission, each `expected_records` entry requires exactly one explicit
 `revisions` root. A per-capability `replay_manifests` entry cannot supply that root.
 An ordinary manifest alone lacks independent evidence for these exact archives.

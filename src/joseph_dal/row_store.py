@@ -196,6 +196,7 @@ def write_rows(
     completeness: Mapping[CoverageCell, datetime] | None = None,
     catalog_members: Mapping[CoverageCell, tuple[str, ...]] | None = None,
     catalog_evidence: Mapping[CoverageCell, Mapping[str, Any]] | None = None,
+    funding_zero_days: bytes | None = None,
 ) -> RevisionRecord:
     """Write ``(cell, row)`` pairs as one partitioned revision and return its record."""
     pairs = list(pairs)
@@ -470,6 +471,18 @@ def write_rows(
         (out_dir / PAIR_SOURCE_PATH).write_bytes(data)
         files.append(RevisionFile(path=PAIR_SOURCE_PATH, size=len(data), digest=_digest(data)))
         auxiliary.append(PAIR_SOURCE_PATH)
+    if funding_zero_days is not None:
+        from joseph_dal.crypto_history import FUNDING_ZERO_DAYS_PATH
+
+        (out_dir / FUNDING_ZERO_DAYS_PATH).write_bytes(funding_zero_days)
+        files.append(
+            RevisionFile(
+                path=FUNDING_ZERO_DAYS_PATH,
+                size=len(funding_zero_days),
+                digest=_digest(funding_zero_days),
+            )
+        )
+        auxiliary.append(FUNDING_ZERO_DAYS_PATH)
     manifest = json.dumps(
         {
             "format_version": _FORMAT_VERSION,
