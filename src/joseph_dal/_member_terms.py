@@ -11,7 +11,7 @@ from typing import Any
 from joseph_dal.admission import AdmissionError, AdmittedWindow, _MemoryEventStream
 from joseph_dal.contract_binding import contract_binding_scope
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.futures_schema import validate_trading_row
+from joseph_dal.futures_schema import _canonical_contract_symbol, validate_trading_row
 from joseph_dal.physical_member import PhysicalMemberDemand, _date
 from joseph_dal.row_provider import _clocked_fields, missing_required_fields
 from joseph_dal.schemas import EXECUTION_TERMS
@@ -30,8 +30,10 @@ class _ResearchTermsWindow(AdmittedWindow):
         requested = self.scope if cells is None else self._check_requested(cells)
         ceiling = self._effective_cutoff(cutoff)
         needed: dict[tuple[date, str], datetime] = {}
+        products: dict[date, set[str]] = {}
         for m in self.members:
             if CoverageCell(self.capability_id, m.day, None) in requested:
+                products.setdefault(m.day, set()).add(m.product)
                 key = (m.day, m.symbol)
                 needed[key] = min(m.cutoff, needed.get(key, m.cutoff))
         if ceiling is None or any(value > ceiling for value in needed.values()):
@@ -52,9 +54,23 @@ class _ResearchTermsWindow(AdmittedWindow):
                         or _date(row.get("day")) != cell.day
                     ):
                         raise ValueError("execution-terms row outside its dated cell")
-                    key = (cell.day, row.get("symbol", ""))
-                    if key not in needed:
+                    symbol = row.get("symbol")
+                    if not isinstance(symbol, str):
                         continue
+                    matched = next(
+                        (
+                            candidate
+                            for product in products.get(cell.day, ())
+                            if (
+                                candidate := (cell.day, _canonical_contract_symbol(symbol, product))
+                            )
+                            in needed
+                        ),
+                        None,
+                    )
+                    if matched is None:
+                        continue
+                    key = matched
                     if key in found:
                         raise ValueError("ambiguous execution-terms for proved member")
                     missing_fields = missing_required_fields(EXECUTION_TERMS, dict(row))

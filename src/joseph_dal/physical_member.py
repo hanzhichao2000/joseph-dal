@@ -163,11 +163,17 @@ def _catalog_days(
     request: Any, role: Any, provider: Any, revisions: list[Any]
 ) -> dict[PhysicalMemberDemand, date]:
     """Use only the adjacent session's still-effective facts before current publication."""
+    from joseph_dal.admission import _context_for
     from joseph_dal.row_store import verify_research_catalog_integrity
 
-    previous = request.context.previous_session
     days = {d: d.day for d in request.physical_member_demands}
-    if previous is None or not role.research_catalog or request.research_catalog_cutoff is None:
+    if not role.research_catalog or request.research_catalog_cutoff is None:
+        return days
+    previous = _context_for(request, _CATALOG).previous_session
+    terms_previous = _context_for(request, "execution-terms").previous_session
+    if previous != terms_previous:
+        raise ValueError("conflicting capability previous_session values")
+    if previous is None:
         return days
     clocks = {}
     for revision, _, scope in revisions:

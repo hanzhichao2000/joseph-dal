@@ -1369,6 +1369,8 @@ Ordinary requests and snapshot verification retain their point-in-time checks.
 
 Before publication of a session's research receipt, an explicit previous session
 can support a positive contract proof only from the adjacent covered catalog.
+The effective previous session must agree for the catalog and execution terms;
+capability-specific values override the global value and conflicts fail.
 The listing and maturity dates must cover the execution day and all source
 clocks must be visible at the requested cutoff. This does not grant access to
 the unpublished roster or override a visible exclusion.

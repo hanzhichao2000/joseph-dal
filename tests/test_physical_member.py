@@ -589,7 +589,7 @@ def test_non_demand_catalog_snapshot_role_gets_direct_full_scope_read(tmp_path, 
     assert catalog not in result.windows
 
 
-def _proved_terms_window(*, reverse=False, patch=None, duplicate=False):
+def _proved_terms_window(*, reverse=False, patch=None, duplicate=False, extra=None):
     from types import SimpleNamespace
 
     from joseph_dal._member_terms import _ResearchTermsWindow
@@ -612,6 +612,8 @@ def _proved_terms_window(*, reverse=False, patch=None, duplicate=False):
         yield cell, observed, row
         if duplicate:
             yield cell, observed, row
+        if extra is not None:
+            yield cell, observed, dict(row, **extra)
 
     revision = SimpleNamespace(_verify_files=lambda: None)
     reader = SimpleNamespace(iter_events_scoped=events)
@@ -667,6 +669,32 @@ def test_research_terms_do_not_hide_invalid_economics(patch):
 def test_research_terms_reject_ambiguous_schedule():
     with pytest.warns(UserWarning), pytest.raises(ValueError, match="ambiguous"):
         list(_proved_terms_window(duplicate=True).events())
+
+
+def test_research_terms_accept_single_alias_and_preserve_source():
+    symbol = "IF2401.CFE"
+    window = _proved_terms_window(patch={"symbol": symbol})
+    with pytest.warns(UserWarning, match="research_execution_terms_clock_assumed"):
+        [(stamp, row)] = window.iter_events()
+    assert row["symbol"] == symbol
+    assert stamp == row["known_at"] == STAMP + timedelta(hours=3)
+    assert row["rate"] == 0.12
+
+
+@pytest.mark.parametrize("rate", [0.12, 0.6])
+def test_research_terms_reject_alias_duplicates_and_conflicts(rate):
+    window = _proved_terms_window(extra={"symbol": "IF2401.CFE", "rate": rate})
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match="ambiguous"):
+        list(window.events())
+
+
+def test_research_terms_ignore_unrelated_contract_alias():
+    window = _proved_terms_window(extra={"symbol": "IF2403.CFE", "rate": 0.6})
+    with pytest.warns(UserWarning):
+        [(stamp, row)] = window.iter_events()
+    assert row["symbol"] == "CFFEX.IF2401"
+    assert stamp == row["known_at"] == STAMP + timedelta(hours=3)
+    assert row["rate"] == 0.12
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -785,6 +813,37 @@ def test_overnight_receipts_use_adjacent_proof_with_original_clocks(tmp_path, ex
         return
     with pytest.warns(UserWarning, match="research_execution_terms_clock_assumed"):
         result = admit_capabilities(request)
+    # Both capabilities must agree after applying capability overrides and fallback.
+    wrong = prior - timedelta(days=1)
+    for global_previous, catalog_previous, terms_previous in (
+        (None, prior, prior),
+        (prior, None, None),
+        (wrong, prior, prior),
+    ):
+        adjusted = replace(
+            request,
+            context=replace(request.context, previous_session=global_previous),
+            capability_contexts={
+                catalog: AdmissionContext(previous_session=catalog_previous),
+                terms: AdmissionContext(previous_session=terms_previous),
+            },
+        )
+        with pytest.warns(UserWarning, match="research_execution_terms_clock_assumed"):
+            admitted = admit_capabilities(adjusted)
+        assert admitted.physical_member_proofs[(DAY, product, symbol, cutoff)].known_at == (
+            STAMP - timedelta(days=1)
+        )
+    for catalog_previous, terms_previous in ((wrong, wrong), (prior, wrong), (None, prior)):
+        adjusted = replace(
+            request,
+            context=replace(request.context, previous_session=None),
+            capability_contexts={
+                catalog: AdmissionContext(previous_session=catalog_previous),
+                terms: AdmissionContext(previous_session=terms_previous),
+            },
+        )
+        with pytest.raises(AdmissionError, match="adjacent catalog|previous.session"):
+            admit_capabilities(adjusted)
     proof = result.physical_member_proofs[(DAY, product, symbol, cutoff)]
     assert proof.known_at == STAMP - timedelta(days=1) and proof.day == DAY
     with pytest.warns(UserWarning, match="research_execution_terms_clock_assumed"):
