@@ -1465,7 +1465,7 @@ entry alongside other enabled datasets in the installation's
 `etc/joseph-dal/datasets.json`:
 
 ```json
-{"etf-local":{"entry":"joseph_dal_lake.etf_sync:Driver","distribution":"joseph-dal-lake","version":"0.1.13"}}
+{"etf-local":{"entry":"joseph_dal_lake.etf_sync:Driver","distribution":"joseph-dal-lake","version":"0.1.14"}}
 ```
 
 To enable short sync commands, install a separate
