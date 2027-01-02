@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-dal-binance-vision"
-version = "0.1.0"
+version = "0.1.1"
 description = "Verified public historical archive provider for Joseph DAL"
 requires-python = ">=3.11"
 dependencies = ["joseph-dal[parquet]", "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.4"]
