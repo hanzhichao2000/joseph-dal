@@ -507,6 +507,12 @@ Supply Arrow record batches in nondecreasing calendar-month order. After admissi
 `iter_partitioned_rows(revision, cells=..., columns=...)` reads only the requested cells and
 projects the requested columns. The layout version is separate from the provider's schema version.
 
+Pinned Lake `trading-calendar` rows use the civil day for monthly placement. If a later
+month's earliest observation precedes the previous nonempty month's latest observation,
+DAL starts a new revision at that month. Equality at the boundary needs no split. The stream merges revisions
+by UTC event time, preserving the original clocks and cutoff checks. Use `day` to
+reconstruct the calendar in civil order.
+
 An exporter can pass `covered_empty` as `(day, symbol)` pairs for cells known to have no rows.
 They appear in coverage, including in otherwise empty months, and are recorded separately in the
 receipt-hashed manifest as `read_partition_manifest(revision).empty_cells`. A row in an explicitly

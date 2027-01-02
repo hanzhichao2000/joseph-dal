@@ -1028,3 +1028,107 @@ def test_snapshot_revision_keeps_personal_proofs_separate(tmp_path, monkeypatch)
             (dest,) = provider.acquire(frozenset({cell}), target_dir=tmp_path)
             assert dest.is_dir()
     assert len(calls) == 3
+
+
+def test_pinned_calendar_months_preserve_empty_cells_and_identity(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from test_export import calendar_provider
+    from test_lake_snapshot import D, E
+
+    from joseph_dal.lake_admission import LakeRows
+    from joseph_dal.row_provider import RowFetchResult
+    from joseph_dal.schemas import default_registry
+    from joseph_dal.verify import admit_receipt_file
+
+    cap = "trading-calendar"
+    jan, feb, mar, blank = (
+        CoverageCell(cap, day, None)
+        for day in (D, E, E.replace(month=3), E.replace(month=3, day=2))
+    )
+    cells = frozenset({jan, feb, mar, blank})
+
+    def row(cell, hour):
+        stamp = f"2025-01-01T{hour:02}:00:00Z"
+        return {
+            "day": str(cell.day),
+            "symbol": None,
+            "is_trading": True,
+            "timestamp": stamp,
+            "known_at": stamp,
+        }
+
+    calls = []
+    rows = [row(mar, 1), row(jan, 3), row(jan, 0)]
+    empty = {feb, blank}
+
+    def fetch(demand):
+        calls.append(demand)
+        return RowFetchResult(rows, covered_empty=frozenset(empty))
+
+    monkeypatch.setattr(LakeRows, "__call__", lambda self, demand: fetch(demand))
+    spec = replace(
+        calendar_provider().registration.provider.row_spec,
+        evidence_type="snapshot",
+        transports=("file",),
+        fetch=LakeRows(tmp_path, "a" * 64),
+    )
+
+    def provider(spec):
+        return register_row_provider(spec, registry=default_registry(), week=lambda: D).provider()
+
+    pinned = provider(spec)
+    ordinary = provider(replace(spec, fetch=fetch))
+
+    def acquire(source=pinned):
+        return list(source.acquire(cells, target_dir=tmp_path))
+
+    left, right = acquire()
+    assert calls == [cells]
+    for path, scope, blanks, count in (
+        (left, {jan, feb}, {feb}, 2),
+        (right, {mar, blank}, {blank}, 1),
+    ):
+        revision = admit_receipt_file(path, "receipt.json")
+        assert set(pinned.coverage(revision).cells) == scope
+        assert pinned.covered_empty(revision) == blanks
+        assert len(list(pinned.iter_events(revision, cap))) == count
+    with pytest.raises(RowProviderError, match="row timestamps overlap partition order"):
+        acquire(ordinary)
+
+    # Even with reverse fetch order, an equal boundary keeps the original destination.
+    rows[0] = row(mar, 3)
+    (unsplit,) = acquire()
+    assert acquire(ordinary) == [unsplit]
+    rows[0]["timestamp"] = "2025-01-01"
+    with pytest.raises(RowProviderError, match="timezone-aware"):
+        acquire()
+    empty.add(mar)
+    with pytest.raises(RowProviderError, match="invalid covered empty"):
+        acquire()
+    rows.clear()
+    empty.add(jan)
+    (all_empty,) = acquire()
+    assert pinned.covered_empty(admit_receipt_file(all_empty, "receipt.json")) == cells
+    empty.clear()
+    assert acquire() == []
+
+
+def test_other_lake_rows_still_reject_month_overlap(tmp_path, monkeypatch):
+    from joseph_dal.lake_admission import LakeRows
+
+    cells = frozenset({CELL_A, CoverageCell("spot-bar", date(2024, 2, 1), "AAA")})
+
+    def fetch(self, demand):
+        rows = rows_for(demand)
+        for row, stamp in zip(rows, ("2024-03-02", "2024-03-01"), strict=True):
+            row["timestamp"] = stamp + "T00:00:00Z"
+        return rows
+
+    monkeypatch.setattr(LakeRows, "__call__", fetch)
+    spec, _ = make_spec(
+        fetch=LakeRows(tmp_path, "a" * 64), evidence_type="snapshot", transports=("file",)
+    )
+    with pytest.raises(RowProviderError, match="row timestamps overlap partition order"):
+        provider = register_row_provider(spec, registry=registry()).provider()
+        list(provider.acquire(cells, target_dir=tmp_path))

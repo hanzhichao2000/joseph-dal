@@ -1179,3 +1179,98 @@ def test_prepared_scope_reuses_only_immutable_comparison(tmp_path, monkeypatch, 
     lake.seen[cap] = set()
     assert not replay._reuse_role_scopes(plan, lake)
     assert not lake.seen[cap]
+
+
+@pytest.mark.parametrize(
+    "offsets, expected_revisions",
+    [
+        ((3, 0, 1, 2), 2),  # Month-end alone misses the first month's maximum.
+        ((1, 0, 1, 2), 1),  # Equality across months is allowed.
+        ((1, 0, 2, 2), 1),
+        ((5, 0, 4, 2, 1, 3), 3),  # Three interleaved months.
+    ],
+)
+def test_calendar_snapshot_merges_observation_clocks(
+    tmp_path, monkeypatch, offsets, expected_revisions
+):
+    from test_export import calendar_provider, providers_map
+    from test_lake_snapshot import FETCH, D, E
+
+    from joseph_dal import CoverageCell, write_bundle_manifest
+    from joseph_dal.export import export_window
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+    from joseph_dal.preflight import _cells
+    from joseph_dal.row_provider import RowProviderError
+    from joseph_dal.streaming import _plan_segments
+
+    cap = "trading-calendar"
+    root = tmp_path / "lake"
+    days = [D - timedelta(days=1), D, E, E + timedelta(days=1)]
+    windows = [(days[0], D), (E, days[-1])]
+    if len(offsets) == 6:
+        windows.append((E.replace(month=3), E.replace(month=3, day=2)))
+        days.extend(windows[-1])
+    stamps = {day: FETCH + timedelta(seconds=n) for day, n in zip(days, offsets, strict=True)}
+    cells = frozenset(CoverageCell(cap, day, None) for day in days)
+
+    def fetch(demand):
+        return [
+            {
+                "day": cell.day.isoformat(),
+                "symbol": None,
+                "is_trading": cell.day != E,
+                "timestamp": stamps[cell.day].isoformat(),
+                "known_at": stamps[cell.day].isoformat(),
+            }
+            for cell in demand
+        ]
+
+    cal = calendar_provider(fetch=fetch)
+    if expected_revisions > 1:
+        with pytest.raises(RowProviderError, match="row timestamps overlap partition order"):
+            list(cal.registration.provider().acquire(cells, target_dir=tmp_path))
+    exports = []
+    for start, end in windows:
+        doc = export_window(
+            cal.provider_id,
+            cap,
+            start=start,
+            end=end,
+            providers=providers_map(cal),
+            sources={cap: [cal.provider_id]},
+            lake_dir=root / str(start),
+        )
+        rid = doc["chunks"][0]["revisions"][0]["record"]["revision_id"]
+        exports.append(
+            LakeExport(doc, {rid: max(stamps.values())}, "UTC", "boolean", "v1", "identity")
+        )
+    pin = publish_snapshot(
+        root,
+        exports,
+        cells,
+        cutover=Cutover("test", cap, None, days[-1], cal.provider_id, "later"),
+        parent=None,
+    )
+    role = {"root": str(root), "pin": pin, "scope": _cells(cells)}
+    req = replace(
+        request_for(tmp_path, monkeypatch, root, pin, next(iter(cells))),
+        demands={cap: cells},
+        lake_snapshots={},
+        context=AdmissionContext(),
+        manifest=write_bundle_manifest(tmp_path / "bundle.json", {cap: role}),
+        read_policy="strict_local",
+    )
+    result = admit_capabilities(req)
+    revisions = result.capability(cap).result.revisions
+    assert len(revisions) == expected_revisions
+    assert frozenset().union(*(item.scope for item in revisions)) == cells
+    assert sum(len(item.scope) for item in revisions) == len(cells)
+    if expected_revisions > 1:
+        assert _plan_segments(revisions) == [("merge", tuple(revisions))]
+    events = list(result.iter_events(cap))
+    assert [at for at, _ in events] == sorted(stamps.values())
+    assert {row["day"]: (at, row["known_at"], row["is_trading"]) for at, row in events} == {
+        day: (stamp, stamp.isoformat(), day != E) for day, stamp in stamps.items()
+    }
+    with pytest.raises(AdmissionError, match="cutoff"):
+        admit_capabilities(replace(req, context=AdmissionContext(cutoff=FETCH)))

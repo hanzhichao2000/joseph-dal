@@ -42,7 +42,9 @@ from joseph_dal.row_provider import (
 )
 from joseph_dal.row_store import (
     BOUNDARY_PATH,
+    _cell_day,
     _pack,
+    _partition_path,
     _timestamp,
     coverage_from_manifest,
     iter_rows,
@@ -467,6 +469,33 @@ class RowMemorySource:
             yield cell, _timestamp(cell, row), shaped
 
 
+def _calendar_runs(
+    pairs: list[tuple[CoverageCell, Row]], empty: frozenset[CoverageCell]
+) -> Iterator[tuple[list[tuple[CoverageCell, Row]], frozenset[CoverageCell]]]:
+    """Keep whole civil months together, including months with only empty cells."""
+    months: dict[str, list[tuple[CoverageCell, Row]]] = {}
+    empty_months: dict[str, set[CoverageCell]] = {}
+    for pair in pairs:
+        months.setdefault(_partition_path(_cell_day(pair[0])), []).append(pair)
+    for cell in empty:
+        empty_months.setdefault(_partition_path(_cell_day(cell)), set()).add(cell)
+
+    run: list[tuple[CoverageCell, Row]] = []
+    run_empty: set[CoverageCell] = set()
+    last: datetime | None = None
+    for path in sorted(months.keys() | empty_months.keys()):
+        if path in months:
+            stamps = [_timestamp(*pair) for pair in months[path]]
+            if last is not None and min(stamps) < last:
+                yield run, frozenset(run_empty)
+                run, run_empty = [], set()
+            last = max(stamps)
+            run.extend(months[path])
+        run_empty.update(empty_months.get(path, ()))
+    # The destination hash includes fetch order. Preserve it for unsplit snapshots.
+    yield (pairs, empty) if len(run) == len(pairs) else (run, frozenset(run_empty))
+
+
 def register_row_provider(
     spec: RowProviderSpec,
     *,
@@ -712,6 +741,36 @@ def register_row_provider(
 
                 funding_zero_payload = _encode_funding_zero_days(funding_zero_days)
             boundary = date.max if self.single_revision else week()
+            runs = (
+                _calendar_runs(pairs, empty)
+                if snapshot and spec.capability_id == "trading-calendar"
+                else iter([(pairs, empty)])
+            )
+            for rows, run_empty in runs:
+                scope = gaps
+                if len(rows) != len(pairs):
+                    scope = frozenset(cell for cell, _ in rows) | run_empty
+                export = _Export(
+                    spec,
+                    schema_version,
+                    rows,
+                    boundary,
+                    schema.conditional_fields,
+                    run_empty,
+                    completeness,
+                    catalog_members,
+                    catalog_evidence,
+                    funding_zero_payload,
+                )
+                yield self._publish(target_dir, scope, export)
+
+        def _publish(
+            self, target_dir: Path, gaps: frozenset[CoverageCell], export: _Export
+        ) -> Path:
+            pairs, empty, boundary = export.pairs, export.empty, export.boundary
+            completeness = export.completeness
+            catalog_members, catalog_evidence = export.catalog_members, export.catalog_evidence
+            funding_zero_payload = export.funding_zero_days
             row_identity: Any = None
             if self.single_revision:
                 digest = hashlib.sha256()
@@ -827,21 +886,9 @@ def register_row_provider(
                 expected = published.get(key)
                 if expected is not None and destination.exists():
                     admit_receipt_file(destination, "receipt.json", expected)
-                    yield destination
-                    return
+                    return destination
             record = publish_revision(
-                _Export(
-                    spec,
-                    schema_version,
-                    pairs,
-                    boundary,
-                    schema.conditional_fields,
-                    empty,
-                    completeness,
-                    catalog_members,
-                    catalog_evidence,
-                    funding_zero_payload,
-                ),
+                export,
                 spec.capability_id,
                 None,
                 destination,
@@ -851,7 +898,7 @@ def register_row_provider(
                 if len(published) >= 128:
                     published.clear()
                 published[key] = record
-            yield destination
+            return destination
 
     module = ModuleType("row_provider_registration")
     vars(module)["DAL_PROVIDERS"] = {spec.provider_id: Provider}
